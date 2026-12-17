@@ -172,6 +172,8 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
+    /// SolidFill uses the original pixel format even after a separate alpha update.
+    pixel_format: PixelFormat,
     /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
     /// starting transparent, and an XRGB surface's once an Alpha codec command, or a copy of
     /// pixels that had alpha, set it, starting from opaque.
@@ -524,6 +526,7 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
+                pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
             },
         );
@@ -701,9 +704,16 @@ impl Compositor {
         Ok(composited)
     }
 
-    /// Fill each rectangle of a surface with a solid, opaque color (`SolidFill`).
+    /// Fill each rectangle using the target surface's pixel format (MS-RDPEGFX 3.3.5.4).
     pub(crate) fn solid_fill(&mut self, surface_id: u16, color: &Color, rects: &[ExclusiveRectangle]) {
-        let px = [color.r, color.g, color.b, 0xFF];
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return;
+        };
+        let alpha = match surface.pixel_format {
+            PixelFormat::ARgb => color.xa,
+            PixelFormat::XRgb => 0xFF,
+        };
+        let px = [color.r, color.g, color.b, alpha];
         for rect in rects {
             let x = rect.left;
             let y = rect.top;
@@ -1757,6 +1767,34 @@ mod tests {
             [0x10, 0x20, 0x30, 0x80, 0x40, 0x50, 0x60, 0x00],
             "the Alpha codec's pixel shows, the color-only one stays transparent"
         );
+    }
+
+    // oracle: spec MS-RDPEGFX §§2.2.1.3, 3.2.5.4 and 3.3.5.4 (SolidFill uses the target pixel format).
+    #[test]
+    fn solid_fill_uses_the_created_pixel_format_even_after_an_alpha_update() {
+        for (format, expected) in [(PixelFormat::ARgb, 0x40), (PixelFormat::XRgb, 0xFF)] {
+            let mut c = Compositor::default();
+            c.create_surface(1, 1, 1, format);
+            c.map_surface_to_window(1, 7, (1, 1), (1, 1));
+            c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0x00, 0x00, 0x80])
+                .unwrap();
+            c.solid_fill(
+                1,
+                &Color {
+                    r: 0x11,
+                    g: 0x22,
+                    b: 0x33,
+                    xa: 0x40,
+                },
+                &[rect(0, 0, 1, 1)],
+            );
+            c.end_frame();
+            let updates = c.drain_window_updates();
+            assert_eq!(
+                updates.last().expect("a window update").data,
+                [0x11, 0x22, 0x33, expected]
+            );
+        }
     }
 
     /// An XRGB window surface stays opaque where the server drew nothing.
