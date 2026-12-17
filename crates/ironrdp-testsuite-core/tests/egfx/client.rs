@@ -10,7 +10,8 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type, Color,
     CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu,
     MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, Point, RawCapabilitySet, ResetGraphicsPdu,
-    SolidFillPdu, StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu, encode_avc420_bitmap_stream,
+    SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
+    encode_avc420_bitmap_stream,
 };
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
 use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed};
@@ -2041,6 +2042,118 @@ fn scaled_window_mapping_scales_dirty_regions_to_the_target_size() {
     // Source pixel (1, 1) covers target pixels (2..4, 2..4) at a 2x scale.
     assert_eq!(updates[0].region, rect(2, 2, 4, 4));
     assert_eq!(updates[0].data, FILL_RGBA.repeat(4));
+}
+
+fn scroll_window(client: &mut GraphicsPipelineClient, from: u16, to: u16) {
+    let scroll = GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+        source_surface_id: 1,
+        destination_surface_id: 1,
+        source_rectangle: rect(3, from, 250, from + 4),
+        destination_points: vec![Point { x: 3, y: to }],
+    });
+    client.process(0, &encode_for_process(&scroll)).expect("scroll");
+}
+
+// oracle: mutant a constant row displacement on a fractional mapping or a later paint hidden by the scroll
+#[test]
+fn retained_window_scroll_samples_previous_rows_before_later_paints() {
+    let mut client = setup_active_client_with_surface(None, 1, 256, 160);
+    let mapping = GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+        surface_id: 1,
+        window_id: 7,
+        mapped_width: 256,
+        mapped_height: 160,
+        target_width: 256,
+        target_height: 256,
+    });
+    client.process(0, &encode_for_process(&mapping)).expect("map");
+    let end = encode_for_process(&GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }));
+    client.process(0, &end).expect("commit mapping");
+    let subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+
+    // The first eight target rows sample source rows 0, 0, 1, 1, 2, 3, 3, 4.
+    scroll_window(&mut client, 1, 0);
+    client.process(0, &end).expect("commit upward scroll");
+    let updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].region, rect(3, 0, 250, 7));
+    assert_eq!(updates[0].scroll_rows, [2, 2, 4, 4, 5, 7, 7]);
+    assert!(updates[0].data.is_empty());
+
+    scroll_window(&mut client, 1, 0);
+    let fill = GfxPdu::SolidFill(SolidFillPdu {
+        surface_id: 1,
+        fill_pixel: FILL_COLOR,
+        rectangles: vec![rect(5, 0, 6, 1)],
+    });
+    client
+        .process(0, &encode_for_process(&fill))
+        .expect("paint inside the scroll");
+    client.process(0, &end).expect("commit corrected scroll");
+    let updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].region, rect(3, 0, 250, 7));
+    assert!(updates[0].scroll_rows.is_empty());
+    for row in updates[0].data.chunks_exact(247 * 4).take(2) {
+        assert_eq!(&row[8..12], &FILL_RGBA);
+    }
+    assert_eq!(updates[0].data.len(), 247 * 7 * 4);
+
+    scroll_window(&mut client, 0, 1);
+    client.process(0, &end).expect("commit downward scroll");
+    let updates = client.drain_window_updates();
+    assert_eq!(updates[0].region, rect(3, 2, 250, 8));
+    assert_eq!(updates[0].scroll_rows, [0, 0, 2, 4, 4, 5]);
+
+    drop(subscription);
+    scroll_window(&mut client, 1, 0);
+    client.process(0, &end).expect("commit after dropping the bitmap");
+    let updates = client.drain_window_updates();
+    assert_eq!(updates[0].data.len(), 247 * 7 * 4);
+    assert!(updates[0].scroll_rows.is_empty());
+}
+
+// oracle: mutant invalidating the replacement's bitmap on full paint or deletion of its predecessor
+#[test]
+fn retained_scroll_survives_full_repaints_and_deletion_of_previous_surface() {
+    let mut client = setup_active_client_with_surface(None, 2, 256, 256);
+    map_and_settle(&mut client, map_to_window(2, 7, (256, 256)));
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+    send_all(
+        &mut client,
+        &[create_surface(1, 256, 256), map_to_window(1, 7, (256, 256)), end],
+    );
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("replacement");
+    fill_frame(&mut client, 1, rect(0, 0, 256, 256));
+    assert_eq!(client.drain_window_updates()[0].data.len(), 256 * 256 * 4);
+    send_all(&mut client, &[delete_surface(2)]);
+    scroll_window(&mut client, 1, 0);
+    send_all(&mut client, &[GfxPdu::EndFrame(EndFramePdu { frame_id: 2 })]);
+    assert_eq!(client.drain_window_updates()[0].scroll_rows, [1, 2, 3, 4]);
+}
+
+// oracle: mutant substituting rows from an out-of-date bitmap after a write or a remap
+#[test]
+fn retained_scroll_falls_back_after_same_frame_writes_and_remaps() {
+    let mut client = setup_active_client_with_surface(None, 1, 256, 256);
+    let map = encode_for_process(&map_to_window(1, 7, (256, 256)));
+    let end = encode_for_process(&GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }));
+    client.process(0, &map).expect("map");
+    client.process(0, &end).expect("commit mapping");
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+    scroll_window(&mut client, 0, 1);
+    scroll_window(&mut client, 1, 2);
+    client.process(0, &end).expect("commit both");
+    let updates = client.drain_window_updates();
+    assert_eq!(updates[0].scroll_rows, [0, 1, 2, 3]);
+    assert_eq!(updates[1].data.len(), 247 * 4 * 4);
+
+    scroll_window(&mut client, 1, 0);
+    client.process(0, &map).expect("remap");
+    client.process(0, &end).expect("commit remap");
+    let updates = client.drain_window_updates();
+    assert!(updates.iter().all(|u| u.scroll_rows.is_empty()));
+    assert_eq!(updates.last().expect("repaint").data.len(), 256 * 256 * 4);
 }
 
 // oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/gdi/gfx.c (gdi_MapSurfaceToWindow refuses a mapped area larger than the surface)

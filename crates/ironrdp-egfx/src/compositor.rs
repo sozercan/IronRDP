@@ -17,6 +17,7 @@
 //! so a drained region is ready to blit without conversion.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 
 use ironrdp_graphics::alpha::{self, AlphaDecodeError, AlphaRun};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -71,7 +72,8 @@ pub struct OutputUpdate {
 /// [2.2.2.20] RDPGFX_MAP_SURFACE_TO_WINDOW_PDU or
 /// [2.2.2.23] RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU instead of to the graphics
 /// output. `region` is in window coordinates, relative to the window's top-left
-/// corner, and `data` is tightly-packed RGBA8888 for it. The alpha channel is opaque
+/// corner. Unless the consumer opted into [row copies](Self::track_scrolls),
+/// `data` is tightly-packed RGBA8888 for it. The alpha channel is opaque
 /// unless the server set the surface's alpha with the Alpha codec, because [3.3.5.1]
 /// ignores the alpha of every other codec for window-mapped surfaces.
 ///
@@ -80,6 +82,10 @@ pub struct OutputUpdate {
 /// [3.3.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/3fdfcd8d-ec4f-4b7a-8e0d-0385a840ec81
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "The opt-in handle is private to the compositor and must not be synthesized by clients"
+)]
 pub struct WindowUpdate {
     /// The RAIL window the surface is mapped to.
     pub window_id: u64,
@@ -89,8 +95,20 @@ pub struct WindowUpdate {
     pub height: u16,
     /// Changed region, in window coordinates.
     pub region: ExclusiveRectangle,
-    /// RGBA8888 pixels for `region`, row-major.
+    /// RGBA8888 pixels for `region`, row-major. Empty for a row copy.
     pub data: Vec<u8>,
+    /// For a vertical scroll, the absolute source row for each destination row,
+    /// in order from top to bottom. Read from the previous bitmap at the same X.
+    /// Empty for a pixel update.
+    pub scroll_rows: Vec<u16>,
+    offer: Weak<()>,
+}
+
+/// Retain this with the window bitmap to accept row copies after a full paint.
+/// Dropping it stops future copies. Already queued copies still arrive in order.
+#[derive(Debug)]
+pub struct WindowScrollSubscription {
+    _lifetime: Arc<()>,
 }
 
 impl WindowUpdate {
@@ -103,6 +121,26 @@ impl WindowUpdate {
             height,
             region,
             data,
+            scroll_rows: Vec::new(),
+            offer: Weak::new(),
+        }
+    }
+
+    /// Opt into compact vertical scrolls after retaining this complete paint.
+    /// The consumer must apply all subsequent updates for this window in order.
+    /// Other consumers continue receiving ordinary pixel data.
+    pub fn track_scrolls(&self) -> Option<WindowScrollSubscription> {
+        Some(WindowScrollSubscription {
+            _lifetime: self.offer.upgrade()?,
+        })
+    }
+
+    // Charge row copies as the equivalent paint to keep queued work bounded.
+    fn charge(&self) -> usize {
+        if self.scroll_rows.is_empty() {
+            self.data.len()
+        } else {
+            usize::from(self.region.right - self.region.left) * self.scroll_rows.len() * BYTES_PER_PIXEL
         }
     }
 }
@@ -119,6 +157,8 @@ struct DirtyRegion {
     surface_id: u16,
     /// Already clipped to the surface, so materialization can trust it.
     rect: ExclusiveRectangle,
+    /// First change in this frame, reading the previous frame's rows.
+    scroll_from: Option<u16>,
 }
 
 /// A persistent client surface: a pixel canvas and its optional output mapping.
@@ -191,6 +231,41 @@ struct OutputMapping {
 }
 
 impl Surface {
+    /// Read a target-space window region from the final surface.
+    fn window_pixels(&self, window: WindowMapping, region: &ExclusiveRectangle) -> Vec<u8> {
+        let target_width = u32::from(window.target_width);
+        let target_height = u32::from(window.target_height);
+        let mut data = if window.target_width == window.mapped_width && window.target_height == window.mapped_height {
+            copy_region(
+                &self.data,
+                self.width,
+                region.left,
+                region.top,
+                region.right - region.left,
+                region.bottom - region.top,
+            )
+        } else {
+            copy_scaled_region(
+                &self.data,
+                self.width,
+                (window.mapped_width, window.mapped_height),
+                OutputMapping {
+                    origin: (0, 0),
+                    target_width,
+                    target_height,
+                },
+                region,
+            )
+        };
+        // MS-RDPEGFX 3.3.5.1: only the Alpha codec gives a window-mapped surface its alpha.
+        if !self.has_alpha {
+            for pixel in data.chunks_exact_mut(BYTES_PER_PIXEL) {
+                pixel[3] = 0xFF;
+            }
+        }
+        data
+    }
+
     /// Sets [`Self::has_alpha`], keeping its invariant.
     fn admit_alpha(&mut self) {
         if !self.has_alpha {
@@ -265,6 +340,9 @@ pub(crate) struct Compositor {
     small_bitmap_cache: bool,
     /// Window deltas from completed frames, awaiting drain.
     ready_windows: Vec<WindowUpdate>,
+    /// The mapping holds one strong reference. Only a consumer retaining a
+    /// full paint holds another. Undelivered updates have weak references.
+    scrolls: BTreeMap<u64, (u16, Arc<()>)>,
 }
 
 impl Compositor {
@@ -331,7 +409,7 @@ impl Compositor {
         // The charge is counted again from what the reset keeps.
         let kept_bytes = self.surfaces.values().map(|surface| surface.data.len()).sum::<usize>()
             + self.reserved_bytes
-            + self.ready_windows.iter().map(|update| update.data.len()).sum::<usize>()
+            + self.ready_windows.iter().map(WindowUpdate::charge).sum::<usize>()
             + self.frame.len() * size_of::<DirtyRegion>();
         // Within the 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server
         // creates after the reset. A server that filled the cache past the cap could otherwise
@@ -427,9 +505,7 @@ impl Compositor {
         // Release first: `BTreeMap::insert` drops any surface already under this id,
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
-        if let Some(previous) = self.surfaces.remove(&id) {
-            self.release(previous.data.len());
-        }
+        self.delete_surface(id);
 
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
             return;
@@ -458,8 +534,21 @@ impl Compositor {
         self.surfaces.contains_key(&id)
     }
 
+    // A remap or a missed update invalidates the consumer's previous bitmap.
+    fn forget_scrolls(&mut self, id: u16) {
+        if let Some(mapping) = self.surfaces.get(&id).and_then(|s| s.window)
+            && self
+                .scrolls
+                .get(&mapping.window_id)
+                .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.scrolls.remove(&mapping.window_id);
+        }
+    }
+
     /// Handle `DeleteSurface`.
     pub(crate) fn delete_surface(&mut self, id: u16) {
+        self.forget_scrolls(id);
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
         }
@@ -485,6 +574,7 @@ impl Compositor {
         target_width: u32,
         target_height: u32,
     ) {
+        self.forget_scrolls(id);
         let mapping = OutputMapping {
             origin: (origin_x, origin_y),
             target_width,
@@ -524,6 +614,15 @@ impl Compositor {
             );
             return;
         };
+        if let Some(previous) = surface.window
+            && self
+                .scrolls
+                .get(&previous.window_id)
+                .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.scrolls.remove(&previous.window_id);
+        }
+        self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
         // The mapped area becomes visible in its window.
@@ -662,7 +761,23 @@ impl Compositor {
                 let to = usize::from(point.y + row) * stride + usize::from(point.x) * BYTES_PER_PIXEL;
                 src.data.copy_within(from..from + bytes, to);
             }
+            // Only the first write can safely read from the previous frame.
+            // Upscaling represents every source row at least once in the target.
+            let can_scroll = self.frame.is_empty()
+                && point.x == src_rect.left
+                && point.y != src_rect.top
+                && src.window.is_some_and(|m| {
+                    m.mapped_height <= m.target_height
+                        && src_rect.top + h <= m.mapped_height
+                        && self
+                            .scrolls
+                            .get(&m.window_id)
+                            .is_some_and(|(id, offer)| *id == src_id && Arc::strong_count(offer) > 1)
+                });
             self.record_dirty(dst_id, point.x, point.y, w, h);
+            if can_scroll && let Some(dirty) = self.frame.first_mut() {
+                dirty.scroll_from = Some(src_rect.top);
+            }
             return;
         }
         // Multiple destinations must all see the original source.
@@ -856,8 +971,24 @@ impl Compositor {
         // Released before materializing so the pixel copies can spend the budget the
         // metadata was holding.
         self.release(frame.len() * size_of::<DirtyRegion>());
-        for dirty in frame {
-            self.materialize(&dirty);
+        let start = self.ready_windows.len();
+        for dirty in &frame {
+            self.materialize(dirty);
+        }
+
+        // Only the first write can be a scroll. A later refused paint invalidates
+        // the retained image and may overlap that scroll. Its original charge
+        // already covers a complete pixel copy of the destination.
+        if let Some(first) = frame.first()
+            && first.scroll_from.is_some()
+            && let Some(update) = self.ready_windows.get_mut(start)
+            && !update.scroll_rows.is_empty()
+            && !self.scrolls.contains_key(&update.window_id)
+            && let Some(surface) = self.surfaces.get(&first.surface_id)
+            && let Some(window) = surface.window
+        {
+            update.scroll_rows = Vec::new();
+            update.data = surface.window_pixels(window, &update.region);
         }
     }
 
@@ -872,7 +1003,7 @@ impl Compositor {
     /// Take all committed window updates, leaving the pending set empty.
     pub(crate) fn drain_window_updates(&mut self) -> Vec<WindowUpdate> {
         let drained = core::mem::take(&mut self.ready_windows);
-        let released = drained.iter().map(|update| update.data.len()).sum();
+        let released = drained.iter().map(WindowUpdate::charge).sum();
         self.release(released);
         drained
     }
@@ -998,41 +1129,65 @@ impl Compositor {
         let Some(len) = pixel_data_len(w, h) else {
             return;
         };
-        if len == 0 || !self.charge(len) {
+        if len == 0 {
+            return;
+        }
+        if !self.charge(len) {
+            self.scrolls.remove(&window.window_id);
+            return;
+        }
+
+        if self
+            .scrolls
+            .get(&window.window_id)
+            .is_some_and(|(id, _)| *id != dirty.surface_id)
+        {
+            self.scrolls.remove(&window.window_id);
+        }
+        if let Some(top) = dirty.scroll_from
+            && let Some((_, offer)) = self.scrolls.get(&window.window_id)
+            && Arc::strong_count(offer) > 1
+        {
+            // Invert the exact nearest-neighbor sampling grid. A fixed target
+            // offset would shift repeated rows at fractional scale factors.
+            let mut rows = Vec::with_capacity(usize::from(h));
+            for y in region.top..region.bottom {
+                let sampled = u32::from(y) * u32::from(window.mapped_height) / target_height;
+                let original = sampled + u32::from(top) - u32::from(source.top);
+                let row = (original * target_height).div_ceil(u32::from(window.mapped_height));
+                rows.push(u16::try_from(row).unwrap_or(u16::MAX));
+            }
+            self.ready_windows.push(WindowUpdate {
+                window_id: window.window_id,
+                width: window.target_width,
+                height: window.target_height,
+                region,
+                scroll_rows: rows,
+                data: Vec::new(),
+                offer: Weak::new(),
+            });
             return;
         }
         let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
             self.release(len);
             return;
         };
-        let mut data = if window.target_width == window.mapped_width && window.target_height == window.mapped_height {
-            copy_region(&surface.data, surface.width, source.left, source.top, w, h)
-        } else {
-            copy_scaled_region(
-                &surface.data,
-                surface.width,
-                (window.mapped_width, window.mapped_height),
-                OutputMapping {
-                    origin: (0, 0),
-                    target_width,
-                    target_height,
-                },
-                &region,
-            )
-        };
-        // MS-RDPEGFX 3.3.5.1: only the Alpha codec gives a window-mapped surface its alpha.
-        if !surface.has_alpha {
-            for pixel in data.chunks_exact_mut(BYTES_PER_PIXEL) {
-                pixel[3] = 0xFF;
-            }
-        }
-        self.ready_windows.push(WindowUpdate {
-            window_id: window.window_id,
-            width: window.target_width,
-            height: window.target_height,
+        let data = surface.window_pixels(window, &region);
+        let mut update = WindowUpdate::new(
+            window.window_id,
+            window.target_width,
+            window.target_height,
             region,
             data,
-        });
+        );
+        if w == window.target_width && h == window.target_height && len >= 256 * 1024 {
+            let (_, offer) = self
+                .scrolls
+                .entry(window.window_id)
+                .or_insert_with(|| (dirty.surface_id, Arc::new(())));
+            update.offer = Arc::downgrade(offer);
+        }
+        self.ready_windows.push(update);
     }
 
     /// Record that a surface-space rectangle changed, for materialization at
@@ -1063,22 +1218,30 @@ impl Compositor {
         // deferral addresses: a PDU naming the same rectangle 65,535 times collapses
         // to a single entry. Comparing against only the previous entry keeps this
         // O(1); it is a repeat filter, not region coalescing.
-        if let Some(last) = self.frame.last() {
-            if last.surface_id == surface_id && covers(&last.rect, &rect) {
-                return;
-            }
+        if let Some(last) = self.frame.last_mut()
+            && last.surface_id == surface_id
+            && covers(&last.rect, &rect)
+        {
+            // A covered correction must fit in the original paint budget.
+            // Read final pixels at EndFrame instead of queuing two deltas.
+            last.scroll_from = None;
+            return;
         }
 
         // The filter above only collapses consecutive repeats, so alternating
         // rectangles still land one entry each and the frame stays open until the
         // peer sends `EndFrame`. Charging the entry puts that growth under the same
-        // ceiling as the pixel buffers: `RDPGFX_POINT16` is four bytes on the wire
-        // against ten resident here, so an uncharged queue would let a peer trade
-        // its own bandwidth for 2.5 times as much of the client's memory.
+        // ceiling as the pixel buffers. The entry is larger than the four-byte
+        // `RDPGFX_POINT16` that can create it.
         if !self.charge(size_of::<DirtyRegion>()) {
+            self.forget_scrolls(surface_id);
             return;
         }
-        self.frame.push(DirtyRegion { surface_id, rect });
+        self.frame.push(DirtyRegion {
+            surface_id,
+            rect,
+            scroll_from: None,
+        });
     }
 }
 
@@ -1416,26 +1579,31 @@ mod tests {
     fn measure_window_scroll() {
         use std::time::Instant;
 
-        let mut c = Compositor::default();
-        c.create_surface(1, 2112, 2176, PixelFormat::XRgb);
-        c.map_surface_to_window(1, 7, (2080, 2117), (2112, 2176));
-        c.end_frame();
-        drop(c.drain_window_updates());
-        let mut samples = Vec::new();
-        for _ in 0..61 {
-            let start = Instant::now();
-            c.surface_to_surface(1, 1, &rect(24, 214, 2044, 2098), &[Point { x: 24, y: 164 }]);
+        for compact in [false, true] {
+            let mut c = Compositor::default();
+            c.create_surface(1, 2112, 2176, PixelFormat::XRgb);
+            c.map_surface_to_window(1, 7, (2080, 2117), (2112, 2176));
             c.end_frame();
-            let updates = c.drain_window_updates();
-            samples.push(start.elapsed());
-            assert_eq!(updates.len(), 1);
-            core::hint::black_box(updates);
+            let initial = c.drain_window_updates();
+            let _subscription = compact.then(|| initial[0].track_scrolls().expect("full paint"));
+            drop(initial);
+            let mut samples = Vec::new();
+            for _ in 0..61 {
+                let start = Instant::now();
+                c.surface_to_surface(1, 1, &rect(24, 214, 2044, 2098), &[Point { x: 24, y: 164 }]);
+                c.end_frame();
+                let updates = c.drain_window_updates();
+                samples.push(start.elapsed());
+                assert_eq!(updates.len(), 1);
+                assert_eq!(!updates[0].scroll_rows.is_empty(), compact);
+                core::hint::black_box(updates);
+            }
+            samples.sort();
+            eprintln!(
+                "RemoteApp scroll (compact={compact}), median {:?}, p95 {:?}",
+                samples[30], samples[57]
+            );
         }
-        samples.sort();
-        eprintln!(
-            "RemoteApp scroll to window pixels, median {:?}, p95 {:?}",
-            samples[30], samples[57]
-        );
     }
 
     /// A translucent bitmap on a window-mapped surface drains one window update
@@ -2432,6 +2600,31 @@ mod tests {
         c.end_frame();
 
         assert!(c.drain_output().is_empty());
+    }
+
+    // oracle: mutant leaving stale scrolled pixels when an overlapping correction exceeds the remaining budget
+    #[test]
+    fn scroll_preserves_final_pixels_when_a_later_paint_exceeds_the_budget() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 256, 256, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (256, 256), (256, 256));
+        c.end_frame();
+        let _subscription = c.drain_window_updates()[0].track_scrolls().expect("full paint");
+        // Leave space for the scroll alone. Only the private compositor can
+        // set this exact budget without allocating hundreds of megabytes.
+        let bytes = 200 * 100 * BYTES_PER_PIXEL;
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - bytes;
+        assert!(c.reserve_for_surface(1, reserve));
+        c.surface_to_surface(1, 1, &rect(0, 10, 200, 110), &[Point { x: 0, y: 0 }]);
+        c.apply_bitmap(1, &rect(199, 0, 201, 1), &[1, 2, 3, 0, 4, 5, 6, 0]);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].scroll_rows.is_empty());
+        assert_eq!(updates[0].data.len(), bytes);
+        assert_eq!(&updates[0].data[796..800], &[1, 2, 3, 255]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - bytes);
     }
 
     /// Distinct rectangles still materialize one copy each, so the queue is
