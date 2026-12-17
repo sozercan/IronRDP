@@ -628,9 +628,7 @@ impl Compositor {
         src_rect: &ExclusiveRectangle,
         dst_points: &[Point],
     ) {
-        // Read the source region into an owned tile first, so a scroll within one
-        // surface (src_id == dst_id) reads pre-move pixels and never aliases.
-        let Some(src) = self.surfaces.get(&src_id) else {
+        let Some(src) = self.surfaces.get_mut(&src_id) else {
             return;
         };
         // Clamp the copy to the source surface: the tile is exactly the valid
@@ -646,6 +644,28 @@ impl Compositor {
             .bottom
             .saturating_sub(src_rect.top)
             .min(src.height.saturating_sub(src_rect.top));
+        // A single in-place scroll needs no intermediate tile. Copy rows
+        // in overlap-safe order; copy_within handles horizontal overlap.
+        if src_id == dst_id
+            && let [point] = dst_points
+        {
+            let w = w.min(src.width.saturating_sub(point.x));
+            let h = h.min(src.height.saturating_sub(point.y));
+            if w == 0 || h == 0 {
+                return;
+            }
+            let stride = usize::from(src.width) * BYTES_PER_PIXEL;
+            let bytes = usize::from(w) * BYTES_PER_PIXEL;
+            for i in 0..h {
+                let row = if point.y > src_rect.top { h - 1 - i } else { i };
+                let from = usize::from(src_rect.top + row) * stride + usize::from(src_rect.left) * BYTES_PER_PIXEL;
+                let to = usize::from(point.y + row) * stride + usize::from(point.x) * BYTES_PER_PIXEL;
+                src.data.copy_within(from..from + bytes, to);
+            }
+            self.record_dirty(dst_id, point.x, point.y, w, h);
+            return;
+        }
+        // Multiple destinations must all see the original source.
         let mut tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
         let tile_has_alpha = src.has_alpha;
 
@@ -1131,7 +1151,6 @@ fn copy_scaled_region(
     let Some(len) = pixel_data_len(width, height) else {
         return Vec::new();
     };
-    let mut out = vec![0; len];
     let target_left = u32::from(output_rect.left).saturating_sub(mapping.origin.0);
     let target_top = u32::from(output_rect.top).saturating_sub(mapping.origin.1);
     let source_column_offsets = (0..width)
@@ -1145,18 +1164,53 @@ fn copy_scaled_region(
         })
         .collect::<Vec<_>>();
 
+    // Slight scaling to a tile boundary produces long runs of adjacent
+    // samples. Copy these in bulk without changing the server's sampling
+    // grid. Keep the per-pixel path for small tiles and short runs.
+    let mut runs: Vec<core::ops::Range<usize>> = Vec::new();
+    let max_runs = usize::from(width) / 8;
+    if max_runs > 0 {
+        for &offset in &source_column_offsets {
+            if let Some(last) = runs.last_mut().filter(|r| r.end == offset) {
+                last.end += BYTES_PER_PIXEL;
+            } else if runs.len() == max_runs {
+                runs.clear();
+                break;
+            } else {
+                runs.push(offset..offset + BYTES_PER_PIXEL);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(len);
     for y in 0..height {
         let source_y = u16::try_from(
             (u64::from(target_top) + u64::from(y)) * u64::from(src_height) / u64::from(mapping.target_height),
         )
         .unwrap_or(u16::MAX);
         let source_row_offset = usize::from(source_y) * usize::from(stride_width) * BYTES_PER_PIXEL;
-        for x in 0..width {
-            let source_offset = source_row_offset + source_column_offsets[usize::from(x)];
-            let target_offset = (usize::from(y) * usize::from(width) + usize::from(x)) * BYTES_PER_PIXEL;
-            if source_offset + BYTES_PER_PIXEL <= src.len() {
-                out[target_offset..target_offset + BYTES_PER_PIXEL]
-                    .copy_from_slice(&src[source_offset..source_offset + BYTES_PER_PIXEL]);
+        if !runs.is_empty() {
+            for range in &runs {
+                let start = source_row_offset + range.start;
+                let end = source_row_offset + range.end;
+                if let Some(bytes) = src.get(start..end) {
+                    out.extend_from_slice(bytes);
+                } else {
+                    for offset in (start..end).step_by(BYTES_PER_PIXEL) {
+                        out.extend_from_slice(
+                            src.get(offset..offset + BYTES_PER_PIXEL)
+                                .unwrap_or(&[0; BYTES_PER_PIXEL]),
+                        );
+                    }
+                }
+            }
+        } else {
+            for &column in &source_column_offsets {
+                let offset = source_row_offset + column;
+                out.extend_from_slice(
+                    src.get(offset..offset + BYTES_PER_PIXEL)
+                        .unwrap_or(&[0; BYTES_PER_PIXEL]),
+                );
             }
         }
     }
@@ -1274,6 +1328,114 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    // oracle: mutant treating a tile-aligned target as padding and skipping genuine scaling
+    #[test]
+    fn scaled_windows_match_the_wire_sampling_grid_including_partial_updates() {
+        for (w, h, tw, th) in [
+            (205, 205, 256, 256),
+            (249, 243, 256, 256),
+            (123, 59, 128, 64),
+            (128, 64, 127, 63),
+        ] {
+            let mut c = Compositor::default();
+            c.create_surface(1, 256, 256, PixelFormat::XRgb);
+            let data: Vec<u8> = (0..=255u8)
+                .flat_map(|y| (0..=255u8).flat_map(move |x| [x, y, 0, 255]))
+                .collect();
+            c.apply_bitmap(1, &rect(0, 0, 256, 256), &data);
+            c.map_surface_to_window(1, 7, (w, h), (tw, th));
+            for partial in [false, true] {
+                if partial {
+                    c.record_dirty(1, 17, 11, 239, 245);
+                }
+                c.end_frame();
+                let updates = c.drain_window_updates();
+                assert_eq!(updates.len(), 1);
+                let update = &updates[0];
+                assert_eq!((u32::from(update.width), u32::from(update.height)), (tw, th));
+                let x0 = if partial { (17 * tw).div_ceil(w) } else { 0 };
+                let y0 = if partial { (11 * th).div_ceil(h) } else { 0 };
+                let region = &update.region;
+                assert_eq!(
+                    [region.left, region.top, region.right, region.bottom].map(u32::from),
+                    [x0, y0, tw, th]
+                );
+                let expected = (y0..th).flat_map(|y| {
+                    (x0..tw).flat_map(move |x| {
+                        [
+                            u8::try_from(x * w / tw).expect("source column"),
+                            u8::try_from(y * h / th).expect("source row"),
+                            0,
+                            255,
+                        ]
+                    })
+                });
+                assert!(update.data.iter().copied().eq(expected));
+            }
+        }
+    }
+
+    // oracle: mutant copying overlapping rows in the wrong order or failing to clip a destination
+    #[test]
+    fn in_place_scroll_matches_a_snapshot_in_both_directions_and_at_clipped_edges() {
+        let source: Vec<u8> = (0..80).collect();
+        for (sx, sy, dx, dy) in [(0, 0, 1, 1), (1, 1, 0, 0), (0, 0, 1, 0), (1, 0, 0, 2), (0, 0, 7, 3)] {
+            let mut c = Compositor::default();
+            c.create_surface(1, 5, 4, PixelFormat::ARgb);
+            c.surfaces.get_mut(&1).unwrap().data.clone_from(&source);
+            c.surface_to_surface(1, 1, &rect(sx, sy, 6, 5), &[Point { x: dx, y: dy }]);
+            let mut expected = source.clone();
+            for row in 0..4 - sy.max(dy) {
+                for col in 0..5u16.saturating_sub(sx.max(dx)) {
+                    let from = usize::from((sy + row) * 5 + sx + col) * 4;
+                    let to = usize::from((dy + row) * 5 + dx + col) * 4;
+                    expected[to..to + 4].copy_from_slice(&source[from..from + 4]);
+                }
+            }
+            assert_eq!(c.surfaces[&1].data, expected);
+        }
+    }
+
+    // oracle: mutant reading the first destination as the source of the second copy
+    #[test]
+    fn multiple_destinations_copy_the_original_pixels() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 5, 1, PixelFormat::XRgb);
+        let surface = c.surfaces.get_mut(&1).unwrap();
+        surface.data = (1..=5).flat_map(|v| [v; 4]).collect();
+        c.surface_to_surface(1, 1, &rect(0, 0, 2, 1), &[Point { x: 1, y: 0 }, Point { x: 3, y: 0 }]);
+        let values: Vec<_> = c.surfaces[&1].data.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(values, [1, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "release benchmark for a RemoteApp scroll on a Retina screen"]
+    #[expect(clippy::print_stderr, reason = "The opt-in benchmark reports its measured timings")]
+    fn measure_window_scroll() {
+        use std::time::Instant;
+
+        let mut c = Compositor::default();
+        c.create_surface(1, 2112, 2176, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (2080, 2117), (2112, 2176));
+        c.end_frame();
+        drop(c.drain_window_updates());
+        let mut samples = Vec::new();
+        for _ in 0..61 {
+            let start = Instant::now();
+            c.surface_to_surface(1, 1, &rect(24, 214, 2044, 2098), &[Point { x: 24, y: 164 }]);
+            c.end_frame();
+            let updates = c.drain_window_updates();
+            samples.push(start.elapsed());
+            assert_eq!(updates.len(), 1);
+            core::hint::black_box(updates);
+        }
+        samples.sort();
+        eprintln!(
+            "RemoteApp scroll to window pixels, median {:?}, p95 {:?}",
+            samples[30], samples[57]
+        );
     }
 
     /// A translucent bitmap on a window-mapped surface drains one window update
