@@ -2113,6 +2113,80 @@ fn retained_window_scroll_samples_previous_rows_before_later_paints() {
     assert!(updates[0].scroll_rows.is_empty());
 }
 
+// oracle: mutant repainting every row for a one-pixel correction or copying from a row changed in this frame
+#[test]
+fn retained_scroll_keeps_independent_paints_and_small_corrections() {
+    let mut client = setup_active_client_with_surface(None, 1, 512, 512);
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+    send_all(&mut client, &[map_to_window(1, 7, (512, 512)), end.clone()]);
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+    let paint = |y| {
+        GfxPdu::SolidFill(SolidFillPdu {
+            surface_id: 1,
+            fill_pixel: FILL_COLOR,
+            rectangles: vec![rect(4, y, 5, y + 1)],
+        })
+    };
+    let scroll = GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+        source_surface_id: 1,
+        destination_surface_id: 1,
+        source_rectangle: rect(0, 32, 512, 512),
+        destination_points: vec![Point { x: 0, y: 16 }],
+    });
+
+    send_all(&mut client, &[paint(0), scroll.clone(), end.clone()]);
+    let updates = client.drain_window_updates();
+    assert_eq!(updates[0].scroll_rows, (32..512).collect::<Vec<u16>>());
+    assert_eq!(updates[1].region, rect(4, 0, 5, 1));
+    assert_eq!(updates[1].data, FILL_RGBA);
+
+    send_all(&mut client, &[scroll.clone(), paint(100), end.clone()]);
+    let updates = client.drain_window_updates();
+    assert_eq!(updates[0].scroll_rows, (32..512).collect::<Vec<u16>>());
+    assert_eq!(updates[1].region, rect(4, 100, 5, 101));
+    assert_eq!(updates[1].data, FILL_RGBA);
+
+    send_all(&mut client, &[paint(500), scroll, end]);
+    let updates = client.drain_window_updates();
+    assert!(updates.iter().all(|u| u.scroll_rows.is_empty()));
+    let copy = updates.iter().find(|u| u.region.top == 16).expect("paint");
+    let at = ((500 - 32) * 512 + 4) * 4;
+    assert_eq!(&copy.data[at..at + 4], &FILL_RGBA);
+}
+
+// oracle: mutant emitting one update per tile or overwriting the untouched column between runs
+#[test]
+fn shuffled_window_tiles_keep_the_gap_and_the_final_color() {
+    let mut client = setup_active_client_with_surface(None, 1, 512, 512);
+    map_and_settle(&mut client, map_to_window(1, 7, (512, 512)));
+    let tiles = (0..8).rev().flat_map(|column| {
+        let x = column * 32 + u16::from(column >= 4);
+        (0..8).map(move |row| rect(x, row * 32, x + 32, row * 32 + 32))
+    });
+    let fill = GfxPdu::SolidFill(SolidFillPdu {
+        surface_id: 1,
+        fill_pixel: FILL_COLOR,
+        rectangles: tiles.collect(),
+    });
+    let repaint = GfxPdu::SolidFill(SolidFillPdu {
+        surface_id: 1,
+        fill_pixel: Color { r: 99, ..FILL_COLOR },
+        rectangles: vec![rect(0, 0, 32, 32)],
+    });
+    send_all(
+        &mut client,
+        &[fill, repaint, GfxPdu::EndFrame(EndFramePdu { frame_id: 1 })],
+    );
+    let mut updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 2);
+    updates.sort_by_key(|u| u.region.left);
+    assert_eq!(updates[0].region, rect(0, 0, 128, 256));
+    assert_eq!(updates[1].region, rect(129, 0, 257, 256));
+    assert_eq!(&updates[0].data[..4], &[99, 0x22, 0x33, 255]);
+    assert_eq!(&updates[0].data[128..132], &FILL_RGBA);
+    assert_eq!(updates[1].data, FILL_RGBA.repeat(128 * 256));
+}
+
 // oracle: mutant invalidating the replacement's bitmap on full paint or deletion of its predecessor
 #[test]
 fn retained_scroll_survives_full_repaints_and_deletion_of_previous_surface() {

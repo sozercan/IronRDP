@@ -27,6 +27,8 @@ use crate::cache::{CACHE_BYTES, CachedBitmap, SMALL_CACHE_BYTES};
 use crate::pdu::{Color, PixelFormat, Point};
 
 const BYTES_PER_PIXEL: usize = 4;
+/// Bound the search for independent paints before a scroll.
+const MAX_SCROLL_PREFIX: usize = 64;
 
 /// Upper bound on a surface edge, in pixels.
 ///
@@ -157,7 +159,7 @@ struct DirtyRegion {
     surface_id: u16,
     /// Already clipped to the surface, so materialization can trust it.
     rect: ExclusiveRectangle,
-    /// First change in this frame, reading the previous frame's rows.
+    /// A candidate for reading rows from the previous frame before applying the paints.
     scroll_from: Option<u16>,
 }
 
@@ -195,6 +197,19 @@ struct WindowMapping {
 }
 
 impl WindowMapping {
+    /// Clip source edges before scaling so adjacent tiles share their target edge.
+    fn target_rect(self, source: &ExclusiveRectangle) -> ExclusiveRectangle {
+        let edge = |value: u16, mapped, target: u16| {
+            u16::try_from(scaled_edge(value.min(mapped), mapped, u32::from(target))).unwrap_or(target)
+        };
+        ExclusiveRectangle {
+            left: edge(source.left, self.mapped_width, self.target_width),
+            top: edge(source.top, self.mapped_height, self.target_height),
+            right: edge(source.right, self.mapped_width, self.target_width),
+            bottom: edge(source.bottom, self.mapped_height, self.target_height),
+        }
+    }
+
     /// Validates a mapping against its surface size.
     ///
     /// INVARIANT: every dimension of a returned mapping is nonzero, the mapped area
@@ -771,12 +786,22 @@ impl Compositor {
                 let to = usize::from(point.y + row) * stride + usize::from(point.x) * BYTES_PER_PIXEL;
                 src.data.copy_within(from..from + bytes, to);
             }
-            // Only the first write can safely read from the previous frame.
-            // Upscaling represents every source row at least once in the target.
-            let can_scroll = self.frame.is_empty()
+            // A toolbar repaint can precede a scroll without changing any of its source rows.
+            // Bound the scan and keep at most one row copy at the head of a frame.
+            let prior = self.frame.len();
+            let can_scroll = prior <= MAX_SCROLL_PREFIX
                 && point.x == src_rect.left
                 && point.y != src_rect.top
+                && self.frame.iter().all(|d| {
+                    d.surface_id == src_id
+                        && d.scroll_from.is_none()
+                        && (d.rect.bottom <= src_rect.top
+                            || src_rect.bottom <= d.rect.top
+                            || d.rect.right <= src_rect.left
+                            || src_rect.right <= d.rect.left)
+                })
                 && src.window.is_some_and(|m| {
+                    // Upscaling represents every source row at least once in the target.
                     m.mapped_height <= m.target_height
                         && src_rect.top + h <= m.mapped_height
                         && self
@@ -785,8 +810,8 @@ impl Compositor {
                             .is_some_and(|(id, offer)| *id == src_id && Arc::strong_count(offer) > 1)
                 });
             self.record_dirty(dst_id, point.x, point.y, w, h);
-            if can_scroll && let Some(dirty) = self.frame.first_mut() {
-                dirty.scroll_from = Some(src_rect.top);
+            if can_scroll && self.frame.len() == prior + 1 {
+                self.frame[prior].scroll_from = Some(src_rect.top);
             }
             return;
         }
@@ -971,19 +996,59 @@ impl Compositor {
         }
     }
 
+    /// Preserve delivery order when the budget could refuse any of the paints.
+    /// Overlaps cost bytes for every occurrence until the tiles have been joined.
+    fn window_paints_fit(&self, paints: &[DirtyRegion]) -> bool {
+        let Some(window) = self.surfaces.get(&paints[0].surface_id).and_then(|s| s.window) else {
+            return false;
+        };
+        paints
+            .iter()
+            .try_fold(MAX_COMPOSITOR_BYTES - self.allocated_bytes, |remaining, d| {
+                let r = window.target_rect(&d.rect);
+                remaining.checked_sub(pixel_data_len(r.right - r.left, r.bottom - r.top)?)
+            })
+            .is_some()
+    }
+
     /// Commit the current frame's deltas (`EndFrame`), making them drainable.
     ///
     /// The pixels are read here rather than when each command ran, so a surface
     /// deleted or remapped mid-frame contributes nothing: its output region is
     /// repainted by whatever maps there next.
     pub(crate) fn end_frame(&mut self) {
-        let frame = core::mem::take(&mut self.frame);
+        let mut frame = core::mem::take(&mut self.frame);
         // Released before materializing so the pixel copies can spend the budget the
         // metadata was holding.
         self.release(frame.len() * size_of::<DirtyRegion>());
         let start = self.ready_windows.len();
-        for dirty in &frame {
-            self.materialize(dirty);
+        // Emit the copy before independent paints, which read the final canvas even where they overlap its destination.
+        if let Some(index) = frame
+            .iter()
+            .take(MAX_SCROLL_PREFIX + 1)
+            .position(|d| d.scroll_from.is_some())
+            && index != 0
+        {
+            if self.window_paints_fit(&frame[..=index]) {
+                frame[..=index].rotate_right(1);
+            } else {
+                frame[index].scroll_from = None;
+            }
+        }
+        // Cache hits can arrive in slot order rather than screen order.
+        // Only paints from the same window surface read the same final canvas.
+        // Keep copies, surface changes and frame boundaries as ordering barriers.
+        for run in frame
+            .chunk_by_mut(|a, b| a.surface_id == b.surface_id && a.scroll_from.is_none() && b.scroll_from.is_none())
+        {
+            let paints = if run.len() >= 8 && self.window_paints_fit(run) {
+                merge_window_tiles(run)
+            } else {
+                &*run
+            };
+            for dirty in paints {
+                self.materialize(dirty);
+            }
         }
 
         // Only the first write can be a scroll. A later refused paint invalidates
@@ -1112,28 +1177,8 @@ impl Compositor {
     /// Copy the pixels for one dirty region of a window-mapped surface into the
     /// drainable window queue, clipped to the mapped area.
     fn materialize_window(&mut self, dirty: &DirtyRegion, window: WindowMapping) {
-        let source = ExclusiveRectangle {
-            left: dirty.rect.left.min(window.mapped_width),
-            top: dirty.rect.top.min(window.mapped_height),
-            right: dirty.rect.right.min(window.mapped_width),
-            bottom: dirty.rect.bottom.min(window.mapped_height),
-        };
-        if !(source.left < source.right && source.top < source.bottom) {
-            return;
-        }
-        let target_width = u32::from(window.target_width);
+        let region = window.target_rect(&dirty.rect);
         let target_height = u32::from(window.target_height);
-        // `scaled_edge` returns at most its target length, which fits in `u16`
-        // per the `WindowMapping::new` invariant, so the conversion never saturates.
-        let edge = |source_edge, source_length, target_length| {
-            u16::try_from(scaled_edge(source_edge, source_length, target_length)).unwrap_or(u16::MAX)
-        };
-        let region = ExclusiveRectangle {
-            left: edge(source.left, window.mapped_width, target_width),
-            top: edge(source.top, window.mapped_height, target_height),
-            right: edge(source.right, window.mapped_width, target_width),
-            bottom: edge(source.bottom, window.mapped_height, target_height),
-        };
         let w = region.right.saturating_sub(region.left);
         let h = region.bottom.saturating_sub(region.top);
         let Some(len) = pixel_data_len(w, h) else {
@@ -1163,7 +1208,7 @@ impl Compositor {
             let mut rows = Vec::with_capacity(usize::from(h));
             for y in region.top..region.bottom {
                 let sampled = u32::from(y) * u32::from(window.mapped_height) / target_height;
-                let original = sampled + u32::from(top) - u32::from(source.top);
+                let original = sampled + u32::from(top) - u32::from(dirty.rect.top);
                 let row = (original * target_height).div_ceil(u32::from(window.mapped_height));
                 rows.push(u16::try_from(row).unwrap_or(u16::MAX));
             }
@@ -1232,10 +1277,13 @@ impl Compositor {
             && last.surface_id == surface_id
             && covers(&last.rect, &rect)
         {
-            // A covered correction must fit in the original paint budget.
-            // Read final pixels at EndFrame instead of queuing two deltas.
-            last.scroll_from = None;
-            return;
+            // A small correction inside a large scroll is cheaper as a separate paint.
+            // If it cannot be queued, EndFrame falls back to the final bitmap.
+            let area = |r: &ExclusiveRectangle| u32::from(r.right - r.left) * u32::from(r.bottom - r.top);
+            if last.scroll_from.is_none() || area(&last.rect) < 64 * 64 || area(&rect) * 2 >= area(&last.rect) {
+                last.scroll_from = None;
+                return;
+            }
         }
 
         // The filter above only collapses consecutive repeats, so alternating
@@ -1253,6 +1301,38 @@ impl Compositor {
             scroll_from: None,
         });
     }
+}
+
+/// Join complete rows, then stack rows of equal width, in the existing frame allocation.
+/// The two passes preserve the exact union, including gaps, at every mapping scale.
+fn merge_window_tiles(mut tiles: &mut [DirtyRegion]) -> &[DirtyRegion] {
+    for vertical in [false, true] {
+        let edges = |r: &ExclusiveRectangle| {
+            if vertical {
+                (r.left, r.right, r.top, r.bottom)
+            } else {
+                (r.top, r.bottom, r.left, r.right)
+            }
+        };
+        tiles.sort_unstable_by_key(|tile| edges(&tile.rect));
+        let mut last = 0;
+        for next in 1..tiles.len() {
+            let (start, end, _, limit) = edges(&tiles[last].rect);
+            let (a, b, from, to) = edges(&tiles[next].rect);
+            if (start, end) == (a, b) && from <= limit {
+                if vertical {
+                    tiles[last].rect.bottom = limit.max(to);
+                } else {
+                    tiles[last].rect.right = limit.max(to);
+                }
+            } else {
+                last += 1;
+                tiles.swap(last, next);
+            }
+        }
+        tiles = &mut tiles[..=last];
+    }
+    tiles
 }
 
 /// Whether `outer` fully contains `inner`, both in the exclusive convention.
@@ -2638,6 +2718,26 @@ mod tests {
         c.end_frame();
 
         assert!(c.drain_output().is_empty());
+    }
+
+    // oracle: mutant sorting overlapping paints under a budget that only fits one complete window
+    #[test]
+    fn window_tiles_preserve_paint_order_when_the_run_exceeds_the_budget() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 256, 256, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (256, 256), (512, 512));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        // Only the private compositor can set this exact budget without allocating hundreds of megabytes.
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - 512 * 512 * BYTES_PER_PIXEL;
+        assert!(c.reserve_for_surface(1, reserve));
+        c.record_dirty(1, 128, 0, 128, 256);
+        for i in 0..8 {
+            c.record_dirty(1, i, 0, 128 - i, 240 + i);
+        }
+        c.end_frame();
+        let updates = c.drain_window_updates();
+        assert_eq!(updates[0].region, rect(256, 0, 512, 512));
     }
 
     // oracle: mutant leaving stale scrolled pixels when an overlapping correction exceeds the remaining budget
