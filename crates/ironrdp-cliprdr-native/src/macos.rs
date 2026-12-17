@@ -251,14 +251,11 @@ impl MacClipboard {
 
     fn handle_event(&mut self, event: BackendEvent) {
         match event {
-            BackendEvent::Ready => {
-                self.ready = true;
-                // SAFETY: Construction requires the main thread and `MacClipboard` is not Send.
-                let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-                // SAFETY: The retained pasteboard is accessed on the main thread.
-                self.last_change_count = Some(unsafe { pasteboard.changeCount() });
+            BackendEvent::Ready => self.ready = true,
+            BackendEvent::RequestFormatList => {
+                self.begin_format_list(pasteboard_change_count());
+                self.advertise_local();
             }
-            BackendEvent::RequestFormatList => self.advertise_local(),
             BackendEvent::NegotiatedCapabilities(capabilities) => {
                 self.capabilities = capabilities;
                 debug!(?capabilities, "macOS CLIPRDR capabilities negotiated");
@@ -321,28 +318,28 @@ impl MacClipboard {
         self.request_next_remote_format();
     }
 
+    fn begin_format_list(&mut self, change_count: isize) {
+        // A new channel can reuse this bridge. Capture the baseline before sending
+        // formats so a copy made while waiting for Ready is picked up by the next poll.
+        self.ready = false;
+        self.record_pasteboard_change(change_count);
+    }
+
     fn poll_pasteboard(&mut self) {
-        if !self.ready {
-            return;
+        if self.ready && self.record_pasteboard_change(pasteboard_change_count()) {
+            self.advertise_local();
+        }
+    }
+
+    fn record_pasteboard_change(&mut self, change_count: isize) -> bool {
+        if self.last_change_count == Some(change_count) {
+            return false;
         }
 
-        // SAFETY: Construction requires the main thread and `MacClipboard` is not Send.
-        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-        // SAFETY: The retained pasteboard is accessed on the main thread.
-        let change_count = unsafe { pasteboard.changeCount() };
-        let Some(previous) = self.last_change_count else {
-            self.last_change_count = Some(change_count);
-            return;
-        };
-        if previous == change_count {
-            return;
-        }
-
-        // The change was not one of our own writes: the user or another app
-        // replaced the clipboard content. Never clear it on exit.
+        // Another application replaced the clipboard. Never clear its contents on exit.
         self.owns_pasteboard = false;
         self.last_change_count = Some(change_count);
-        self.advertise_local();
+        true
     }
 
     fn advertise_local(&mut self) {
@@ -351,6 +348,13 @@ impl MacClipboard {
         self.remote_pending = None;
         self.remote_pending_since = None;
         self.local_files.clear();
+
+        if self.owns_pasteboard {
+            // Do not offer the previous channel's remote data back on reconnect.
+            self.proxy
+                .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+            return;
+        }
 
         let mut roots = read_local_files()
             .into_iter()
@@ -379,6 +383,15 @@ impl MacClipboard {
     }
 
     fn advertise_local_files(&mut self, roots: &[PathBuf]) -> bool {
+        if !self.ready && !roots.is_empty() {
+            // Only a regular format list can initialize CLIPRDR. Rescan after Ready
+            // instead of holding on to paths the user may have replaced by then.
+            self.last_change_count = None;
+            self.proxy
+                .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+            return true;
+        }
+
         let entries = match build_local_file_list(roots) {
             Ok(entries) => entries,
             Err(error) => {
@@ -1487,6 +1500,13 @@ fn decode_unicode_text(bytes: &[u8]) -> Option<String> {
     Some(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+fn pasteboard_change_count() -> isize {
+    // SAFETY: This helper is called only by a `MacClipboard` on the main thread.
+    let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+    // SAFETY: The retained pasteboard is accessed on the main thread.
+    unsafe { pasteboard.changeCount() }
+}
+
 fn read_local_text() -> Option<String> {
     // SAFETY: This helper is called only by a `MacClipboard` on the main thread.
     let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
@@ -2131,7 +2151,23 @@ pub mod test_support {
             self.clipboard.next_stream_id = Some(id);
         }
 
+        pub fn start_with_files(&mut self, roots: &[PathBuf]) {
+            self.clipboard.begin_format_list(1);
+            self.clipboard.advertise_local_files(roots);
+        }
+
+        pub fn ready(&mut self) {
+            self.clipboard.handle_event(super::BackendEvent::Ready);
+        }
+
+        pub fn poll_files(&mut self, change_count: isize, roots: &[PathBuf]) {
+            if self.clipboard.ready && self.clipboard.record_pasteboard_change(change_count) {
+                self.clipboard.advertise_local_files(roots);
+            }
+        }
+
         pub fn advertise_files(&mut self, roots: &[PathBuf]) -> bool {
+            self.ready();
             self.clipboard.advertise_local_files(roots)
         }
 

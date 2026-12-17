@@ -64,6 +64,32 @@ fn idle_clipboard_keeps_a_slow_poll_and_active_work_uses_a_short_poll() {
 }
 
 #[test]
+fn files_at_sign_in_wait_for_channel_readiness() {
+    // oracle: reference Windows backend defers file offers until on_ready.
+    let root = TestDir::new("initial-file");
+    let path = root.0.join("initial.txt");
+    fs::write(&path, b"initial").expect("create test file");
+    let (mut clipboard, messages) = clipboard();
+    let files = [path];
+    clipboard.start_with_files(&files);
+    clipboard.poll_files(1, &files);
+    assert!(matches!(
+        messages.try_recv().expect("initial format list"),
+        ClipboardMessage::SendInitiateCopy(formats) if formats.is_empty()
+    ));
+    assert!(messages.try_recv().is_err());
+
+    clipboard.ready();
+    clipboard.poll_files(1, &files);
+    clipboard.poll_files(1, &files);
+    assert!(matches!(
+        messages.try_recv().expect("deferred file offer"),
+        ClipboardMessage::SendInitiateFileCopy(files) if files.len() == 1 && files[0].name == "initial.txt"
+    ));
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
 fn oversized_folder_is_not_silently_truncated() {
     // oracle: mutant silently truncating oversized folder offers.
     let root = TestDir::new("oversized");
