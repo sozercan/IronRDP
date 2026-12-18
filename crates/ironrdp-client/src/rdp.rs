@@ -1,6 +1,5 @@
 use core::net::SocketAddr;
 use core::num::{NonZeroU16, NonZeroUsize};
-#[cfg(feature = "gateway")]
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "location")]
@@ -1404,7 +1403,12 @@ impl ResizeQueue {
 
 // ── RdpClient ─────────────────────────────────────────────────────────────────
 
+type DirectStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
+type OpenStream = Pin<Box<dyn Future<Output = io::Result<(DirectStream, SocketAddr)>> + Send>>;
+type DirectStreamFactory = dyn Fn() -> OpenStream + Send + Sync;
+
 pub struct RdpClient {
+    direct_stream_factory: Option<Box<DirectStreamFactory>>,
     config: Config,
     output_event_sender: crate::output_channel::OutputEventSender,
     input_event_sender: RdpInputSender,
@@ -1432,6 +1436,7 @@ impl RdpClient {
         ) = RdpInputSender::channel_with_close_signal(RDP_INPUT_EVENT_QUEUE_CAPACITY);
         Self {
             config,
+            direct_stream_factory: None,
             output_event_sender,
             input_event_sender,
             input_event_receiver,
@@ -1446,6 +1451,27 @@ impl RdpClient {
             #[cfg(feature = "rdpdr")]
             rdpdr_backend_factory: None,
         }
+    }
+
+    /// Supply a fresh byte stream and local client address for each direct connection attempt.
+    /// The destination still identifies the server for TLS and CredSSP.
+    /// The factory owns routing and timeouts. Its failure never falls back to TCP.
+    /// Server redirection and other transports cannot be combined with this fixed route.
+    #[must_use]
+    pub fn with_direct_stream_factory<F, Fut, S>(mut self, open: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<(S, SocketAddr)>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        self.direct_stream_factory = Some(Box::new(move || {
+            let stream = open();
+            Box::pin(async move {
+                let (stream, addr) = stream.await?;
+                Ok((Box::new(stream) as DirectStream, addr))
+            })
+        }));
+        self
     }
 
     /// Supplies a CLIPRDR backend whose owner remains on the embedding application's event-loop
@@ -1513,6 +1539,15 @@ impl RdpClient {
     pub async fn run(mut self) {
         if *self.close_receiver.borrow_and_update() {
             self.emit_user_initiated_termination();
+            return;
+        }
+
+        if self.direct_stream_factory.is_some() && !matches!(self.config.transport, Transport::Direct) {
+            let _ = self
+                .send_output_event(RdpOutputEvent::ConnectionFailure(ironrdp_connector::general_err!(
+                    "a custom stream requires direct transport"
+                )))
+                .await;
             return;
         }
 
@@ -1687,6 +1722,7 @@ impl RdpClient {
                 Transport::Direct => match Box::pin(cancelable_operation(
                     connect_direct(
                         &self.config,
+                        self.direct_stream_factory.as_deref(),
                         &self.input_event_sender,
                         &self.output_event_sender,
                         cliprdr_factory,
@@ -1755,6 +1791,7 @@ impl RdpClient {
                             &mut self.close_receiver,
                             connect_direct(
                                 direct_config,
+                                None,
                                 &self.input_event_sender,
                                 &self.output_event_sender,
                                 cliprdr_factory,
@@ -2154,6 +2191,11 @@ impl RdpClient {
         redirection: &ServerRedirectionPdu,
         server_redirections: &mut u32,
     ) -> ConnectorResult<bool> {
+        if self.direct_stream_factory.is_some() {
+            return Err(ironrdp_connector::general_err!(
+                "a custom stream cannot follow server redirection"
+            ));
+        }
         if crate::redirection::MAX_SERVER_REDIRECTIONS <= *server_redirections {
             return Err(ironrdp_connector::reason_err!(
                 "Redirect",
@@ -3802,15 +3844,35 @@ async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Resul
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address"))))
 }
 
-/// Direct TCP → TLS connection (no gateway).
+/// Direct connection over TCP or a caller-provided stream.
 async fn connect_direct(
     config: &Config,
+    factory: Option<&DirectStreamFactory>,
     input_sender: &RdpInputSender,
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
+    if let Some(open) = factory {
+        let (stream, client_addr) = open()
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("open stream", e))?;
+        let connector = build_connector(
+            config,
+            client_addr,
+            (input_sender, output_event_sender),
+            cliprdr_factory,
+            rdpdr_factory,
+            RdpdrDevicePolicy::ALLOW_ALL,
+            true,
+            false,
+            auto_reconnect_cookie,
+        )?;
+        let framed = ironrdp_tokio::TokioFramed::new(stream);
+        return Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await;
+    }
+
     #[cfg(feature = "nano")]
     if let Some((stream, client_addr)) = crate::nano_bridge::open(config).await {
         let connector = build_connector(

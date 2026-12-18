@@ -10494,6 +10494,29 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
     );
 }
 
+// oracle: A caller-supplied tunnel is the only route to the configured destination, even if the tunnel fails.
+#[tokio::test]
+async fn direct_stream_factory_failure_never_dials_the_destination() {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = shutdown_test_client_config(listener.local_addr().unwrap(), USERNAME, PASSWORD, false);
+    let (tx, mut rx) = ironrdp_client::output_channel::output_channel(4);
+    let client = RdpClient::new(config, tx).with_direct_stream_factory(|| async {
+        Err::<(tokio::io::DuplexStream, SocketAddr), _>(std::io::Error::other("tunnel unavailable"))
+    });
+    // A direct connection would deliver the initial RDP request to the wrong service.
+    tokio::select! {
+        _ = listener.accept() => panic!("the client bypassed the tunnel"),
+        () = client.run() => {}
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the tunnel failure did not end the attempt"),
+    }
+    let Some(RdpOutputEvent::ConnectionFailure(error)) = rx.recv().await else {
+        panic!("missing tunnel failure");
+    };
+    assert!(format!("{error:?}").contains("tunnel unavailable"));
+}
+
 fn shutdown_test_client_config(
     address: SocketAddr,
     username: &str,
