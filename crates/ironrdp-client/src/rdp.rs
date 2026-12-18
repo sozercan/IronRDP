@@ -720,40 +720,39 @@ impl LocationRequest {
 ///
 /// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
 /// does not receive them.
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
-#[derive(Debug)]
 pub struct DvcInstanceMessages {
     channel_id: u32,
     messages: Vec<SvcMessage>,
-    /// Cleared when the instance closes, on the session loop.
-    open: Arc<AtomicBool>,
+    current: Box<dyn FnOnce() -> bool + Send + Sync>,
 }
 
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
+impl core::fmt::Debug for DvcInstanceMessages {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DvcInstanceMessages")
+            .field("channel_id", &self.channel_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DvcInstanceMessages {
+    #[cfg(any(
+        feature = "sound",
+        feature = "twain",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
     pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
         Self {
             channel_id,
             messages,
-            open,
+            current: Box::new(move || open.load(Ordering::Acquire)),
         }
     }
 
     /// Returns the channel ID and the messages, or `None` once the instance has closed.
     pub(crate) fn into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
-        self.open
-            .load(Ordering::Acquire)
-            .then_some((self.channel_id, self.messages))
+        (self.current)().then_some((self.channel_id, self.messages))
     }
 
     /// Returns what the session sends for these messages: the channel ID and the messages, or `None` once the
@@ -799,12 +798,6 @@ pub enum RdpInputEvent {
     },
     /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
     /// instance has closed, even if the server has since reused its channel ID.
-    #[cfg(any(
-        feature = "twain",
-        feature = "teams-webrtc",
-        feature = "teams-slimcore",
-        all(windows, feature = "teams-webview")
-    ))]
     SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
@@ -1009,6 +1002,22 @@ impl RdpInputSender {
         self.input_sender.try_send(event)
     }
 
+    /// Queue a response without blocking, checking that it is still current on the session loop.
+    ///
+    /// The predicate must be nonblocking and reject a closed channel even if its ID has been reused.
+    pub fn try_send_dvc(
+        &self,
+        channel_id: u32,
+        messages: Vec<SvcMessage>,
+        current: impl FnOnce() -> bool + Send + Sync + 'static,
+    ) -> Result<(), mpsc::error::TrySendError<RdpInputEvent>> {
+        self.try_send(RdpInputEvent::SendDvcInstanceMessages(DvcInstanceMessages {
+            channel_id,
+            messages,
+            current: Box::new(current),
+        }))
+    }
+
     /// Reserves capacity for ordinary input without blocking.
     ///
     /// Callers that maintain local input state can reserve first, then update that state only after
@@ -1032,7 +1041,7 @@ impl RdpInputSender {
     /// # Panics
     ///
     /// Panics when called from an asynchronous execution context.
-    #[cfg(any(feature = "twain", all(windows, feature = "easy-print")))]
+    #[cfg(any(feature = "sound", feature = "twain", all(windows, feature = "easy-print")))]
     pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.blocking_send(event).is_ok()
     }
@@ -3227,7 +3236,7 @@ fn build_connector(
 
     // Attach user-defined DVC channels from the extension registry.
     for attach_dvc in &config.extensions.dvc_channels {
-        attach_dvc(&mut drdynvc, &config.properties);
+        attach_dvc(&mut drdynvc, &config.properties, input_sender);
     }
 
     // MS-RDPEVOR video optimized remoting.
@@ -3276,10 +3285,10 @@ fn build_connector(
     // AUDIO_INPUT (MS-RDPEAI) microphone capture DVC.
     #[cfg(feature = "sound")]
     if config.channels.audio_capture {
-        drdynvc = drdynvc.with_listener(crate::audio::AudioInputListener {
-            sender: input_sender.clone(),
-            config: config.channels.audio.clone(),
-        });
+        drdynvc = drdynvc.with_listener(crate::audio::AudioInputListener::new(
+            input_sender.clone(),
+            config.channels.audio.clone(),
+        ));
     }
 
     // URBDRC (MS-RDPEUSB) USB device redirection.
@@ -5310,16 +5319,10 @@ fn urbdrc_iteration(
 }
 
 /// Sends the messages of a dynamic channel instance, or drops them when the instance closed while they waited.
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
 fn dvc_instance_iteration(messages: DvcInstanceMessages) -> SessionResult<ActiveSessionIteration> {
     Ok(match messages.into_open() {
         Some((channel_id, messages)) => {
-            trace!(channel_id, ?messages, "Send DVC messages");
+            trace!(channel_id, count = messages.len(), "Send DVC messages");
             ActiveSessionIteration::dvc(DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?)
         }
         None => {
@@ -6155,12 +6158,6 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
-                    #[cfg(any(
-                        feature = "twain",
-                        feature = "teams-webrtc",
-                        feature = "teams-slimcore",
-                        all(windows, feature = "teams-webview")
-                    ))]
                     RdpInputEvent::SendDvcInstanceMessages(messages) => dvc_instance_iteration(messages)?,
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,

@@ -401,3 +401,137 @@ fn malformed_aac_frames_leave_the_backend_usable() {
     let _ = backend.playback_latency();
     backend.close();
 }
+
+// oracle: regression, opening the microphone stalled the session and capture filled the ordinary input queue.
+#[tokio::test]
+async fn microphone_open_and_capture_do_not_block_the_session_or_outlive_the_channel() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    use ironrdp_client::audio::__test_audio_input;
+    use ironrdp_client::rdp::{DvcInstanceMessages, RdpInputEvent, RdpInputSender};
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+    use ironrdp_pdu::PduResult;
+    use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler};
+    use ironrdp_rdpeai::pdu::{
+        FormatChangePdu, FormatsPdu, OpenPdu, OpenReplyPdu, RdpeaiPdu, Version, VersionPdu, pcm_format,
+    };
+
+    struct DelayedMic {
+        formats: Vec<AudioFormat>,
+        release: mpsc::Receiver<()>,
+        sink: Option<AudioPacketSink>,
+    }
+
+    impl RdpeaiCaptureHandler for DelayedMic {
+        fn supported_formats(&self) -> &[AudioFormat] {
+            &self.formats
+        }
+
+        fn open(&mut self, _: &AudioFormat, _: &AudioFormat, _: usize, mut sink: AudioPacketSink) -> i32 {
+            // This sample arrives before the Open reply and must never reach Windows.
+            sink(vec![1; 4]);
+            if self.release.recv_timeout(Duration::from_secs(5)).is_err() {
+                return OpenReplyPdu::E_FAIL;
+            }
+            self.sink = Some(sink);
+            OpenReplyPdu::S_OK
+        }
+
+        fn set_format(&mut self, _: &AudioFormat, _: usize) -> bool {
+            false
+        }
+
+        fn set_format_ordered(
+            &mut self,
+            _: &AudioFormat,
+            _: usize,
+            confirm: &mut dyn FnMut() -> PduResult<()>,
+        ) -> PduResult<bool> {
+            // Fill the uplink with old-format audio before changing format.
+            for _ in 0..32 {
+                self.sink.as_mut().unwrap()(vec![2; 4]);
+            }
+            confirm()?;
+            Ok(true)
+        }
+
+        fn close(&mut self) {
+            self.sink = None;
+        }
+    }
+
+    fn replies(event: DvcInstanceMessages) -> Vec<RdpeaiPdu> {
+        let (id, messages) = event.__test_into_open().unwrap();
+        assert_eq!(id, 3);
+        messages
+            .iter()
+            .map(|message| {
+                let encoded = message.encode_unframed_pdu().unwrap();
+                let DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(data)) = decode(&encoded).unwrap() else {
+                    unreachable!();
+                };
+                decode(data.data()).unwrap()
+            })
+            .collect()
+    }
+
+    async fn next(receiver: &mut tokio::sync::mpsc::Receiver<RdpInputEvent>) -> DvcInstanceMessages {
+        let Some(RdpInputEvent::SendDvcInstanceMessages(batch)) =
+            tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+        else {
+            unreachable!();
+        };
+        batch
+    }
+
+    let (release, wait) = mpsc::channel();
+    let formats = vec![pcm_format(1, 16_000, 16), pcm_format(1, 48_000, 16)];
+    let backend = DelayedMic {
+        formats: formats.clone(),
+        release: wait,
+        sink: None,
+    };
+    let (sender, mut receiver) = RdpInputSender::channel(16);
+    let mut channel = __test_audio_input(3, sender, Box::new(backend)).unwrap();
+    channel.start(3).unwrap();
+    let version = RdpeaiPdu::Version(VersionPdu::new(Version::V1));
+    let change = RdpeaiPdu::FormatChange(FormatChangePdu::new(1));
+    for request in [
+        version.clone(),
+        RdpeaiPdu::Formats(FormatsPdu::server(formats.clone())),
+        RdpeaiPdu::Open(OpenPdu {
+            frames_per_packet: 2,
+            initial_format: 0,
+            capture_format: formats[0].clone(),
+        }),
+        change.clone(),
+    ] {
+        assert!(channel.process(3, &encode_vec(&request).unwrap()).unwrap().is_empty());
+    }
+    // The session can still deliver replies and process input while the device is opening.
+    assert_eq!(replies(next(&mut receiver).await), [version]);
+    assert_eq!(
+        replies(next(&mut receiver).await),
+        [RdpeaiPdu::DataIncoming, RdpeaiPdu::Formats(FormatsPdu::client(formats))]
+    );
+    assert!(receiver.is_empty());
+    release.send(()).unwrap();
+    assert_eq!(
+        replies(next(&mut receiver).await),
+        [
+            RdpeaiPdu::FormatChange(FormatChangePdu::new(0)),
+            RdpeaiPdu::OpenReply(OpenReplyPdu::ok()),
+        ]
+    );
+    let mut samples = Vec::new();
+    for _ in 0..4 {
+        samples.push(next(&mut receiver).await);
+    }
+    assert_eq!(replies(next(&mut receiver).await), [change]);
+    channel.close(3);
+    assert!(samples.into_iter().all(|batch| batch.__test_into_open().is_none()));
+}

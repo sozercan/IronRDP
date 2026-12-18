@@ -27,7 +27,8 @@ pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
 
 type StaticChannelFn = Arc<dyn Fn(&mut ironrdp_connector::ClientConnector, &PropertySet) + Send + Sync>;
-type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + Send + Sync>;
+type DvcChannelFn =
+    Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet, &crate::rdp::RdpInputSender) + Send + Sync>;
 
 /// Private registry of user-supplied static and dynamic virtual channel factories.
 ///
@@ -2785,6 +2786,21 @@ impl ConfigBuilder {
         self
     }
 
+    /// Register coordinated listeners for each connection attempt.
+    ///
+    /// Unlike [`Self::with_dvc`], this also supports channels opened multiple times concurrently
+    /// and asynchronous replies through [`crate::rdp::RdpInputSender::try_send_dvc`].
+    #[must_use]
+    pub fn with_dvc_setup<F>(mut self, setup: F) -> Self
+    where
+        F: Fn(&mut ironrdp_dvc::DrdynvcClient, &crate::rdp::RdpInputSender) + Send + Sync + 'static,
+    {
+        self.extensions
+            .dvc_channels
+            .push(Arc::new(move |client, _, sender| setup(client, sender)));
+        self
+    }
+
     /// Register a factory for a user-defined dynamic virtual channel.
     ///
     /// `factory` is called once per connection attempt with the shared (read-only) [`PropertySet`],
@@ -2796,7 +2812,7 @@ impl ConfigBuilder {
         F: Fn(&PropertySet) -> Option<P> + Send + Sync + 'static,
         P: ironrdp_dvc::DvcClientProcessor + 'static,
     {
-        let cb: DvcChannelFn = Arc::new(move |drdynvc, ps| {
+        let cb: DvcChannelFn = Arc::new(move |drdynvc, ps, _| {
             if let Some(processor) = factory(ps) {
                 drdynvc.attach_dynamic_channel(processor);
             }

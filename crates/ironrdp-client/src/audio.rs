@@ -7,21 +7,26 @@
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
-use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor};
-use ironrdp_pdu::pdu_other_err;
+use ironrdp_core::impl_as_any;
+use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp_pdu::{PduResult, pdu_other_err};
+use ironrdp_rdpeai::client::{RdpeaiCaptureHandler, RdpeaiClient};
 use ironrdp_rdpsnd::client::{Clock, DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME, RdpsndClientHandler, RdpsndDvcState};
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, VolumePdu};
 use ironrdp_rdpsnd_native::capture::CaptureConfig;
 use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
 pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, list_devices};
-use ironrdp_rdpsnd_native::{DeviceSelector, RdpeaiCaptureBackend};
+use ironrdp_rdpsnd_native::{CaptureStopSignal, DeviceSelector, RdpeaiCaptureBackend};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::warn;
 
-use crate::rdp::{RdpInputEvent, RdpInputSender};
+use crate::rdp::{DvcInstanceMessages, RdpInputEvent, RdpInputSender};
 
 /// `.rdp` property naming the audio output device (IronRDP extension).
 pub const OUTPUT_DEVICE_PROPERTY: &str = "ironrdp_audiooutputdevice";
@@ -145,18 +150,22 @@ pub(crate) fn attach_playback(
         .with_dynamic_channel_factory(LOSSY_DVC_CHANNEL_NAME, move || lossy.lossy_channel())
 }
 
-/// Listener that hands out a fresh [`ironrdp_rdpeai::client::RdpeaiClient`] on every
-/// `DVC Create Request` for the AUDIO_INPUT channel.
-///
-/// Windows opens and closes the AUDIO_INPUT (MS-RDPEAI) dynamic virtual channel repeatedly
-/// over the lifetime of a session, as applications on the remote side grab and release the
-/// microphone. Registering this channel via `with_dynamic_channel` would hand the same
-/// `RdpeaiClient` back on every open. `with_listener` + this factory recreates the processor
-/// (and the underlying capture backend/cpal stream) on every open, matching how the RDPEWA
-/// listener is wired.
+/// Every new microphone channel gets a fresh capture device and cancellation signal.
 pub(crate) struct AudioInputListener {
-    pub(crate) sender: RdpInputSender,
-    pub(crate) config: AudioConfig,
+    sender: RdpInputSender,
+    config: AudioConfig,
+    workers: Arc<Semaphore>,
+}
+
+impl AudioInputListener {
+    pub(crate) fn new(sender: RdpInputSender, config: AudioConfig) -> Self {
+        // Allow a reopen while the previous device is stopping, but bound slow or stuck device opens.
+        Self {
+            sender,
+            config,
+            workers: Arc::new(Semaphore::new(2)),
+        }
+    }
 }
 
 impl DvcChannelListener for AudioInputListener {
@@ -164,20 +173,178 @@ impl DvcChannelListener for AudioInputListener {
         ironrdp_rdpeai::CHANNEL_NAME
     }
 
-    fn create(&mut self, _channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
-        let sender = self.sender.clone();
-        Some(Box::new(ironrdp_rdpeai::client::RdpeaiClient::new(
-            Box::new(RdpeaiCaptureBackend::with_config(self.config.capture())),
-            input_uplink(sender),
-        )))
+    fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
+        let slot = Arc::clone(&self.workers).try_acquire_owned().ok()?;
+        let backend = RdpeaiCaptureBackend::with_config(self.config.capture());
+        let stop = backend.stop_signal();
+        AudioInput::spawn(channel_id, self.sender.clone(), Box::new(backend), stop, slot)
     }
 
     fn is_available(&self) -> bool {
-        true
+        self.workers.available_permits() != 0
     }
 }
 
-/// Sends the capture data of an audio input channel through the session's input queue.
+/// The session never waits for the recording device, including on channel close.
+struct AudioInput {
+    requests: Option<mpsc::SyncSender<Vec<u8>>>,
+    open: Arc<AtomicBool>,
+    stop: CaptureStopSignal,
+}
+
+impl AudioInput {
+    fn spawn(
+        channel_id: u32,
+        sender: RdpInputSender,
+        backend: Box<dyn RdpeaiCaptureHandler>,
+        stop: CaptureStopSignal,
+        slot: OwnedSemaphorePermit,
+    ) -> Option<Box<dyn DvcClientProcessor>> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let open = Arc::new(AtomicBool::new(true));
+        let processor = Self {
+            requests: Some(tx),
+            open: Arc::clone(&open),
+            stop,
+        };
+        let result = std::thread::Builder::new().name("rdpeai".to_owned()).spawn(move || {
+            let _slot = slot;
+            if let Err(error) = run_capture(channel_id, &sender, backend, &open, rx) {
+                warn!(%error, "Failed to process microphone request");
+            }
+        });
+        if let Err(error) = result {
+            warn!(%error, "Could not start microphone worker");
+            return None;
+        }
+        Some(Box::new(processor))
+    }
+
+    fn stop(&mut self) {
+        self.open.store(false, Ordering::Release);
+        self.stop.request_stop();
+        self.requests = None;
+    }
+}
+
+impl Drop for AudioInput {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl_as_any!(AudioInput);
+
+impl DvcClientProcessor for AudioInput {}
+
+impl DvcProcessor for AudioInput {
+    fn channel_name(&self) -> &str {
+        ironrdp_rdpeai::CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        // Only version, format and recording control messages are expected from the server.
+        Some(256 * 1024)
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.requests
+            .as_ref()
+            .ok_or_else(|| pdu_other_err!("microphone channel closed"))?
+            .try_send(payload.to_vec())
+            .map_err(|_| pdu_other_err!("microphone control queue unavailable"))?;
+        Ok(Vec::new())
+    }
+
+    fn close(&mut self, _channel_id: u32) {
+        self.stop();
+    }
+}
+
+/// Keep control replies ordered with data without making the device callback wait for queue space.
+fn run_capture(
+    channel_id: u32,
+    sender: &RdpInputSender,
+    backend: Box<dyn RdpeaiCaptureHandler>,
+    open: &Arc<AtomicBool>,
+    requests: mpsc::Receiver<Vec<u8>>,
+) -> PduResult<()> {
+    // Each server request produces at most one batch, potentially under the native format-change lock.
+    // Stage it there and wait for space only once the device lock has been released.
+    let reply = Arc::new(Mutex::new(None));
+    let pending = Arc::clone(&reply);
+    let current = Arc::clone(open);
+    let control = Box::new(move |id, messages| {
+        let batch = DvcInstanceMessages::new(id, messages, Arc::clone(&current));
+        *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(RdpInputEvent::SendDvcInstanceMessages(batch));
+        Ok(())
+    });
+
+    let packets = Arc::new(Semaphore::new(4));
+    let input = sender.clone();
+    let current = Arc::clone(open);
+    let pending = Arc::clone(&reply);
+    let mut client = RdpeaiClient::new(backend, control)
+        .with_ordered_replies()
+        .with_packet_uplink(Box::new(move |id, messages| {
+            // Discard samples that could overtake a confirmation or fill the shared input queue.
+            let Ok(reply) = pending.try_lock() else { return Ok(()) };
+            if reply.is_some() || !current.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Ok(slot) = Arc::clone(&packets).try_acquire_owned() else {
+                return Ok(());
+            };
+            let deadline = Instant::now() + Duration::from_millis(60);
+            let open = Arc::clone(&current);
+            input
+                .try_send_dvc(id, messages, move || {
+                    drop(slot);
+                    open.load(Ordering::Acquire) && Instant::now() < deadline
+                })
+                .map_err(|_| pdu_other_err!("send audio input messages to the event loop"))
+        }));
+
+    client.start(channel_id)?;
+    for request in requests {
+        if !open.load(Ordering::Acquire) {
+            break;
+        }
+        let result = client.process(channel_id, &request);
+        let mut pending = reply.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(event) = pending.take()
+            && !sender.blocking_send(event)
+        {
+            break;
+        }
+        drop(pending);
+        if let Err(error) = result {
+            client.close(channel_id);
+            return Err(error);
+        }
+    }
+    client.close(channel_id);
+    Ok(())
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_audio_input(
+    channel_id: u32,
+    sender: RdpInputSender,
+    backend: Box<dyn RdpeaiCaptureHandler>,
+) -> Option<Box<dyn DvcClientProcessor>> {
+    let stop = RdpeaiCaptureBackend::new().stop_signal();
+    let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().ok()?;
+    AudioInput::spawn(channel_id, sender, backend, stop, slot)
+}
+
+/// Sends capture data from the separate audio endpoint redirection channels.
+#[cfg(feature = "audio-endpoints")]
 pub(crate) fn input_uplink(sender: RdpInputSender) -> ironrdp_rdpeai::client::DvcUplink {
     Box::new(move |channel_id, messages| {
         sender

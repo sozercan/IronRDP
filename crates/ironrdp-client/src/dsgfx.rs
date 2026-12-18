@@ -1002,7 +1002,7 @@ pub(crate) async fn attach(config: &mut Config, connection: &DirectStreamConnect
     config
         .extensions
         .dvc_channels
-        .push(Arc::new(move |drdynvc: &mut DrdynvcClient, _: &PropertySet| {
+        .push(Arc::new(move |drdynvc: &mut DrdynvcClient, _: &PropertySet, _| {
             drdynvc.attach_dynamic_channel(DirectStreamGraphicsChannel::new(
                 Arc::clone(&media),
                 vec![video.channel.clone()],
