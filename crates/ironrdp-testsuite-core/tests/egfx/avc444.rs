@@ -419,7 +419,13 @@ fn views_recombine_into_the_original_picture(#[case] layout: Avc444Layout) {
     let mut combined = Yuv444Frame::new(WIDTH, HEIGHT);
     combined.apply_main_view(&main, &[full_rect()]);
     let subsampled = combined.to_rgba(&full_rect());
-    combined.apply_auxiliary_view(layout, &auxiliary, &[full_rect()]);
+    // Both cuts split AVC444v2 groups of four columns without splitting a chroma pair.
+    let strips = [(0, 2), (2, 18), (18, WIDTH)].map(|(left, right)| ExclusiveRectangle {
+        left,
+        right,
+        ..full_rect()
+    });
+    combined.apply_auxiliary_view(layout, &auxiliary, &strips);
     let recombined = combined.to_rgba(&full_rect());
 
     let difference = max_difference(&recombined, &original);
@@ -651,6 +657,35 @@ fn recoverable_checkerboard(seed: usize, width: usize, height: usize) -> Vec<u8>
         rgba[corner..corner + 3].fill(128);
     }
     rgba
+}
+
+// oracle: spec MS-RDPEGFX §3.3.8.3.1
+proptest! {
+    /// A crop can start in the middle of a chroma pair and end on the first sample of another.
+    #[test]
+    fn avc420_converts_clipped_regions_of_padded_planes_exactly(
+        (width, height, rect) in picture_and_rectangle(),
+        palette in any::<[u8; 32]>(),
+    ) {
+        let (stride, half) = (usize::from(width) + 3, usize::from(width.div_ceil(2)) + 1);
+        let plane = |offset: usize, size| palette.iter().copied().cycle().skip(offset).take(size).collect::<Vec<_>>();
+        let y = plane(0, stride * usize::from(height));
+        let u = plane(7, half * usize::from(height.div_ceil(2)));
+        let v = plane(13, u.len());
+        let view = Yuv420Frame::new(width, height, y.clone(), stride, u.clone(), v.clone(), half).expect("valid strides");
+        let mut expected = Vec::new();
+        for row in usize::from(rect.top)..usize::from(rect.bottom.min(height)) {
+            for col in usize::from(rect.left)..usize::from(rect.right.min(width)) {
+                let luma = 256 * i32::from(y[row * stride + col]);
+                let chroma = (row / 2) * half + col / 2;
+                let (cb, cr) = (i32::from(u[chroma]) - 128, i32::from(v[chroma]) - 128);
+                let rgb = [luma + 403 * cr, luma - 48 * cb - 120 * cr, luma + 475 * cb];
+                expected.extend(rgb.map(|c| u8::try_from((c >> 8).clamp(0, 255)).expect("clamped")));
+                expected.push(255);
+            }
+        }
+        prop_assert_eq!(view.region_to_rgba(&rect), expected);
+    }
 }
 
 proptest! {

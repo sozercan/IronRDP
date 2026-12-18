@@ -100,6 +100,7 @@ enum State {
 pub struct RdpeaiClient {
     handler: Box<dyn RdpeaiCaptureHandler>,
     uplink: Arc<Mutex<DvcUplink>>,
+    packet_uplink: Option<Arc<Mutex<DvcUplink>>>,
     state: State,
     channel_id: Option<u32>,
     /// Negotiated format list (client reply order); Open/FormatChange indices refer here.
@@ -119,6 +120,7 @@ impl RdpeaiClient {
         Self {
             handler,
             uplink: Arc::new(Mutex::new(uplink)),
+            packet_uplink: None,
             state: State::WaitVersion,
             channel_id: None,
             negotiated_formats: Vec::new(),
@@ -146,9 +148,17 @@ impl RdpeaiClient {
         self
     }
 
+    /// Use a distinct callback for captured packets so they can expire without dropping control replies.
+    /// Both callbacks must enqueue on the same ordered transport when using [`Self::with_ordered_replies`].
+    #[must_use]
+    pub fn with_packet_uplink(mut self, uplink: DvcUplink) -> Self {
+        self.packet_uplink = Some(Arc::new(Mutex::new(uplink)));
+        self
+    }
+
     fn build_packet_sink(&self) -> AudioPacketSink {
         let channel_id = self.channel_id.expect("open only after start");
-        let uplink = Arc::clone(&self.uplink);
+        let uplink = Arc::clone(self.packet_uplink.as_ref().unwrap_or(&self.uplink));
         let epoch = Arc::clone(&self.capture_epoch);
         let expected = epoch.load(Ordering::Acquire);
         let open = self.pending_open.clone();

@@ -449,7 +449,17 @@ fn channels_of_one_device_share_activation_and_streams() {
 fn overlapping_sample_requests_are_answered_on_their_own_channels() {
     let uplink = Uplink::new();
     let device = negotiated_device(ProtocolVersion::V2);
-    let mut listener = device.listener(|| Some(FakeCamera::new()), uplink.callback());
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::clone(&queued);
+    let send_to = uplink.callback();
+    let mut listener = device.listener_with_requests(
+        || Some(FakeCamera::new()),
+        move |request, messages| {
+            let id = request.channel_id();
+            replies.lock().unwrap().push(request);
+            send_to(id, messages)
+        },
+    );
     let mut first = listener.create(20).unwrap();
     let mut second = listener.create(21).unwrap();
     first.start(20).unwrap();
@@ -479,6 +489,19 @@ fn overlapping_sample_requests_are_answered_on_their_own_channels() {
     assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
     let channels: Vec<u32> = uplink.take().into_iter().map(|(channel_id, _)| channel_id).collect();
     assert_eq!(channels, [21, 20]);
+
+    // oracle: closing one channel cancels only its requests, including when its ID is reused.
+    assert_eq!(send(&mut second, 21, DevicePdu::SampleRequest(0)), None);
+    assert_eq!(send(&mut first, 20, DevicePdu::SampleRequest(0)), None);
+    second.close(21);
+    second.start(21).unwrap();
+    assert_eq!(sink.pending_requests(0), 1);
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert_eq!(uplink.take()[0].0, 20);
+    assert!(!queued.lock().unwrap()[0].is_current());
+    assert!(queued.lock().unwrap()[1].is_current());
+    first.close(20);
+    assert!(queued.lock().unwrap().iter().all(|request| !request.is_current()));
 }
 
 #[test]

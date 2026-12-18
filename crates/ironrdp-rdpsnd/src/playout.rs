@@ -12,6 +12,8 @@
 //!   lagging behind video for the rest of the session. Audio already buffered when playback starts
 //!   (for example while the device was opening) is played rather than discarded, and drift
 //!   correction drains it.
+//!   Below 100 ms, a burst outside the tolerance band after an underrun is trimmed to leave the
+//!   target queued after the first device period, keeping a cushion for the next wave block.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -42,6 +44,7 @@ pub enum Period {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Buffering,
+    Rebuffering,
     Playing,
 }
 
@@ -58,6 +61,8 @@ pub struct PlayoutController {
     /// playback drains.
     ceiling: usize,
     state: State,
+    /// Interactive playback trims stale frames on recovery, but preserves the start of a sound.
+    trim_on_resume: bool,
     /// Smoothed buffer level, in frames scaled by `2^LEVEL_FRACTION_BITS`.
     level: u64,
     /// While buffering: the level seen in the previous period, and how long it has not changed, in
@@ -79,6 +84,7 @@ impl PlayoutController {
     /// resilience to network jitter.
     pub fn new(sample_rate: u32, target: Duration) -> Self {
         let frames = |duration: Duration| frames_in(duration, sample_rate);
+        let trim_on_resume = target < Duration::from_millis(100);
         let target = frames(target).max(1);
         let tolerance = (target / 4).max(frames(Duration::from_millis(10)));
         let backlog = target.max(frames(Duration::from_millis(200)));
@@ -88,6 +94,7 @@ impl PlayoutController {
             resync_level: target + tolerance + backlog,
             ceiling: target + tolerance + backlog,
             state: State::Buffering,
+            trim_on_resume,
             level: 0,
             buffering_level: 0,
             buffering_stalled: 0,
@@ -101,7 +108,7 @@ impl PlayoutController {
 
     /// Returns whether the controller is building up the buffer rather than playing.
     pub fn is_buffering(&self) -> bool {
-        self.state == State::Buffering
+        self.state != State::Playing
     }
 
     /// Decides what to do with a device period of `requested` frames when `buffered` frames are
@@ -109,7 +116,7 @@ impl PlayoutController {
     ///
     /// The returned frame counts never exceed `buffered`.
     pub fn next_period(&mut self, buffered: usize, requested: usize) -> Period {
-        if self.state == State::Buffering {
+        if self.is_buffering() {
             if buffered < self.target.max(requested) {
                 // A sound shorter than the target never fills the buffer: play what arrived once
                 // nothing more has come for as long as the target.
@@ -125,13 +132,17 @@ impl PlayoutController {
             }
             self.buffering_level = 0;
             self.buffering_stalled = 0;
+            let resume = self.state == State::Rebuffering;
             self.state = State::Playing;
+            if resume && self.trim_on_resume && self.target.saturating_add(self.tolerance.max(requested)) < buffered {
+                return self.resync(buffered, requested);
+            }
             self.level = scaled(buffered);
             self.ceiling = self.resync_level.max(buffered + self.tolerance);
         }
 
         if buffered < requested {
-            self.state = State::Buffering;
+            self.state = State::Rebuffering;
             return Period::Underrun { consume: buffered };
         }
 
@@ -150,13 +161,7 @@ impl PlayoutController {
             .max(self.ceiling.min(level_frames.saturating_add(self.tolerance)));
 
         if self.ceiling < buffered {
-            let skip = buffered - requested - self.target.min(buffered - requested);
-            self.level = scaled(self.target + requested);
-            self.ceiling = self.resync_level;
-            return Period::Play {
-                skip,
-                consume: requested,
-            };
+            return self.resync(buffered, requested);
         }
 
         let correction = (requested / DRIFT_CORRECTION_DIVISOR).max(1);
@@ -168,6 +173,18 @@ impl PlayoutController {
             requested
         };
         Period::Play { skip: 0, consume }
+    }
+
+    // Keep the target queued after serving this callback. Counting the current period as part
+    // of the cushion can cause another underrun before the next large wave block arrives.
+    fn resync(&mut self, buffered: usize, requested: usize) -> Period {
+        let ready = self.target.saturating_add(requested);
+        self.level = scaled(ready);
+        self.ceiling = self.resync_level;
+        Period::Play {
+            skip: buffered.saturating_sub(ready),
+            consume: requested,
+        }
     }
 }
 

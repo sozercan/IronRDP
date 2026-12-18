@@ -27,7 +27,8 @@ pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
 
 type StaticChannelFn = Arc<dyn Fn(&mut ironrdp_connector::ClientConnector, &PropertySet) + Send + Sync>;
-type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + Send + Sync>;
+type DvcChannelFn =
+    Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet, &crate::rdp::RdpInputSender) + Send + Sync>;
 
 /// Private registry of user-supplied static and dynamic virtual channel factories.
 ///
@@ -139,6 +140,7 @@ pub struct Config {
     /// The Windows 365 redirection policy building applied.
     #[cfg(feature = "w365")]
     pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
+    pub(crate) background_graphics: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -1268,6 +1270,7 @@ pub struct ConfigBuilder {
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
     graphics_pipeline: Option<bool>,
+    background_graphics: bool,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
     #[cfg(feature = "vmconnect")]
@@ -2033,6 +2036,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Process RemoteApp graphics messages on a separate worker with synchronous decoders.
+    /// This is opt-in for TCP sessions so that slow frames do not stall input and audio.
+    #[must_use]
+    pub fn with_background_graphics(mut self, enabled: bool) -> Self {
+        self.background_graphics = enabled;
+        self
+    }
+
     /// Keep the graphics pipeline's bitmap cache in `path` across sessions, or only in memory with
     /// `None` (the default). [`crate::egfx_cache::default_cache_path`] gives a per-user location.
     ///
@@ -2785,6 +2796,21 @@ impl ConfigBuilder {
         self
     }
 
+    /// Register coordinated listeners for each connection attempt.
+    ///
+    /// Unlike [`Self::with_dvc`], this also supports channels opened multiple times concurrently
+    /// and asynchronous replies through [`crate::rdp::RdpInputSender::try_send_dvc`].
+    #[must_use]
+    pub fn with_dvc_setup<F>(mut self, setup: F) -> Self
+    where
+        F: Fn(&mut ironrdp_dvc::DrdynvcClient, &crate::rdp::RdpInputSender) + Send + Sync + 'static,
+    {
+        self.extensions
+            .dvc_channels
+            .push(Arc::new(move |client, _, sender| setup(client, sender)));
+        self
+    }
+
     /// Register a factory for a user-defined dynamic virtual channel.
     ///
     /// `factory` is called once per connection attempt with the shared (read-only) [`PropertySet`],
@@ -2796,7 +2822,7 @@ impl ConfigBuilder {
         F: Fn(&PropertySet) -> Option<P> + Send + Sync + 'static,
         P: ironrdp_dvc::DvcClientProcessor + 'static,
     {
-        let cb: DvcChannelFn = Arc::new(move |drdynvc, ps| {
+        let cb: DvcChannelFn = Arc::new(move |drdynvc, ps, _| {
             if let Some(processor) = factory(ps) {
                 drdynvc.attach_dynamic_channel(processor);
             }
@@ -3509,6 +3535,7 @@ impl ConfigBuilder {
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
+            background_graphics: self.background_graphics,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,

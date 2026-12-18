@@ -188,6 +188,22 @@ impl Yuv420Frame {
         Ok(())
     }
 
+    /// Prepares tightly packed Y, U and V planes for a decoder to overwrite in place.
+    /// Previous contents are unspecified. The chroma planes round both dimensions up by half.
+    pub fn packed_planes_mut(&mut self, width: u16, height: u16) -> (&mut [u8], &mut [u8], &mut [u8]) {
+        let stride = usize::from(width);
+        let chroma_stride = stride.div_ceil(2);
+        let chroma_len = chroma_stride * usize::from(height.div_ceil(2));
+        self.y.resize(stride * usize::from(height), 0);
+        self.u.resize(chroma_len, 0);
+        self.v.resize(chroma_len, 0);
+        self.width = width;
+        self.height = height;
+        self.luma_stride = stride;
+        self.chroma_stride = chroma_stride;
+        (&mut self.y, &mut self.u, &mut self.v)
+    }
+
     /// Picture width in pixels.
     pub fn width(&self) -> u16 {
         self.width
@@ -236,16 +252,12 @@ impl Yuv420Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self) -> DecodedFrame {
-        let (width, height) = (usize::from(self.width), usize::from(self.height));
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for row in 0..height {
-            let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
-                break;
-            };
-            for (col, &y) in y.iter().enumerate() {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y, u[col / 2], v[col / 2]));
-            }
-        }
+        let rgba = self.region_to_rgba(&ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        });
         DecodedFrame::new(rgba, u32::from(self.width), u32::from(self.height))
     }
 
@@ -259,14 +271,24 @@ impl Yuv420Frame {
         if !(left < right && top < bottom) {
             return Vec::new();
         }
-        let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
-        for row in top..bottom {
-            let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
-                break;
-            };
-            for col in left..right {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]));
+        let width = right - left;
+        let mut rgba = vec![0; width * (bottom - top) * 4];
+        // Expand chroma once for each pair of rows, then convert three contiguous planes.
+        // An odd left edge starts on the second pixel sharing the first sample.
+        let offset = left % 2;
+        let span = width + offset;
+        let mut chroma = vec![0; span * 2];
+        let (cb, cr) = chroma.split_at_mut(span);
+        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(width * 4)) {
+            if row == top || row.is_multiple_of(2) {
+                let (Some(u), Some(v)) = (self.u_row(row / 2), self.v_row(row / 2)) else {
+                    break;
+                };
+                crate::avc444::repeat_chroma(cb, &u[left / 2..]);
+                crate::avc444::repeat_chroma(cr, &v[left / 2..]);
             }
+            let line = row * self.luma_stride;
+            crate::avc444::convert_row(&self.y[line + left..line + right], &cb[offset..], &cr[offset..], out);
         }
         rgba
     }

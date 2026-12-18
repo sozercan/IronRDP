@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -28,6 +28,32 @@ pub const MAX_PENDING_SAMPLE_REQUESTS: u32 = 64;
 /// Captured samples are produced outside the DVC processing call, so their Sample Responses are
 /// sent through this callback instead of being returned from [`DvcProcessor::process`].
 pub type SampleUplink = Arc<dyn Fn(u32, Vec<SvcMessage>) -> PduResult<()> + Send + Sync>;
+
+/// A queued reply is valid only while both the requesting channel and stream are current.
+#[derive(Clone)]
+pub struct SampleRequest {
+    channel_id: u32,
+    channel: Weak<()>,
+    stream: Weak<SampleSinkInner>,
+}
+
+impl SampleRequest {
+    /// The dynamic channel on which the server requested this sample.
+    pub fn channel_id(&self) -> u32 {
+        self.channel_id
+    }
+
+    /// Check on the session thread before writing the reply, since Windows can reuse channel IDs.
+    pub fn is_current(&self) -> bool {
+        self.channel.strong_count() != 0
+            && self
+                .stream
+                .upgrade()
+                .is_some_and(|stream| stream.active.load(Ordering::Acquire))
+    }
+}
+
+type GuardedUplink = Arc<dyn Fn(SampleRequest, Vec<SvcMessage>) -> PduResult<()> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnumerationState {
@@ -111,6 +137,16 @@ impl RedirectedDevice {
         B: CameraBackend,
         F: FnMut() -> Option<B> + Send + 'static,
     {
+        self.listener_with_requests(factory, move |request, messages| uplink(request.channel_id, messages))
+    }
+
+    /// Like [`Self::listener`], but lets a queued uplink recheck [`SampleRequest::is_current`] before delivery.
+    pub fn listener_with_requests<B, F, U>(&self, factory: F, uplink: U) -> DeviceChannelListener<B>
+    where
+        B: CameraBackend,
+        F: FnMut() -> Option<B> + Send + 'static,
+        U: Fn(SampleRequest, Vec<SvcMessage>) -> PduResult<()> + Send + Sync + 'static,
+    {
         DeviceChannelListener {
             device: self.clone(),
             state: Arc::new(spin::Mutex::new(DeviceState {
@@ -121,7 +157,7 @@ impl RedirectedDevice {
                 open_channels: 0,
             })),
             factory: Box::new(factory),
-            uplink,
+            uplink: Arc::new(uplink),
         }
     }
 }
@@ -419,14 +455,14 @@ struct SinkStream {
     media_type: MediaType,
     /// Channels of the unanswered Sample Requests, oldest first. Each response goes to the
     /// channel of the request it answers.
-    requests: spin::Mutex<VecDeque<u32>>,
+    requests: spin::Mutex<VecDeque<SampleRequest>>,
 }
 
 struct SampleSinkInner {
     version: ProtocolVersion,
     active: AtomicBool,
     streams: Vec<SinkStream>,
-    uplink: SampleUplink,
+    uplink: GuardedUplink,
 }
 
 /// Delivery handle for the streams selected by one Start Streams Request.
@@ -448,7 +484,7 @@ impl core::fmt::Debug for SampleSink {
 }
 
 impl SampleSink {
-    fn new(version: ProtocolVersion, streams: &[StartStreamInfo], uplink: SampleUplink) -> Self {
+    fn new(version: ProtocolVersion, streams: &[StartStreamInfo], uplink: GuardedUplink) -> Self {
         Self {
             inner: Arc::new(SampleSinkInner {
                 version,
@@ -517,30 +553,37 @@ impl SampleSink {
         if !self.is_active() {
             return SampleDelivery::Stopped;
         }
-        let Some(channel_id) = stream.requests.lock().pop_front() else {
+        let Some(request) = stream.requests.lock().pop_front() else {
             return SampleDelivery::NotRequested;
         };
         let message = DeviceMessage::new(self.inner.version, pdu);
-        let result = encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
+        let result = encode_dvc_messages(request.channel_id, vec![Box::new(message)], ChannelFlags::empty())
             .map_err(|error| encode_err!(error))
-            .and_then(|messages| (self.inner.uplink)(channel_id, messages));
+            .and_then(|messages| (self.inner.uplink)(request.clone(), messages));
         match result {
             Ok(()) => SampleDelivery::Sent,
             Err(error) => {
                 trace!(%error, "Camera sample was not accepted by the session");
-                stream.requests.lock().push_front(channel_id);
+                let mut requests = stream.requests.lock();
+                if request.is_current() {
+                    requests.push_front(request);
+                }
                 SampleDelivery::Failed
             }
         }
     }
 
-    fn request(&self, stream_index: u8, channel_id: u32) -> Result<(), ErrorCode> {
+    fn request(&self, stream_index: u8, channel_id: u32, channel: &Arc<()>) -> Result<(), ErrorCode> {
         let stream = self.stream(stream_index).ok_or(ErrorCode::InvalidStreamNumber)?;
         let mut requests = stream.requests.lock();
         if MAX_PENDING_SAMPLE_REQUESTS <= u32::try_from(requests.len()).unwrap_or(u32::MAX) {
             return Err(ErrorCode::InvalidRequest);
         }
-        requests.push_back(channel_id);
+        requests.push_back(SampleRequest {
+            channel_id,
+            channel: Arc::downgrade(channel),
+            stream: Arc::downgrade(&self.inner),
+        });
         Ok(())
     }
 
@@ -624,9 +667,10 @@ pub struct DeviceClient<B> {
     session: Arc<SessionShared>,
     advertised: Arc<AtomicBool>,
     device: SharedDevice<B>,
-    uplink: SampleUplink,
+    uplink: GuardedUplink,
     version: ProtocolVersion,
     channel_id: Option<u32>,
+    lifetime: Arc<()>,
 }
 
 impl<B> DeviceClient<B>
@@ -644,10 +688,14 @@ where
             sink: None,
             open_channels: 0,
         }));
-        Self::with_device(device, state, uplink)
+        Self::with_device(
+            device,
+            state,
+            Arc::new(move |request, messages| uplink(request.channel_id, messages)),
+        )
     }
 
-    fn with_device(device: &RedirectedDevice, state: SharedDevice<B>, uplink: SampleUplink) -> Self {
+    fn with_device(device: &RedirectedDevice, state: SharedDevice<B>, uplink: GuardedUplink) -> Self {
         Self {
             channel_name: device.descriptor.channel_name.clone(),
             session: Arc::clone(&device.session),
@@ -656,6 +704,7 @@ where
             uplink,
             version: ProtocolVersion::V1,
             channel_id: None,
+            lifetime: Arc::new(()),
         }
     }
 
@@ -782,7 +831,7 @@ where
                     });
                 };
                 // Samples answer on the channel that asked for them.
-                return match sink.request(stream_index, channel_id) {
+                return match sink.request(stream_index, channel_id, &self.lifetime) {
                     Ok(()) => {
                         backend.sample_requested(stream_index);
                         None
@@ -828,6 +877,15 @@ where
             return;
         };
         let mut state = self.device.lock();
+        self.lifetime = Arc::new(());
+        if let Some(sink) = &state.sink {
+            for stream in &sink.inner.streams {
+                stream
+                    .requests
+                    .lock()
+                    .retain(|request| request.channel_id != channel_id);
+            }
+        }
         state.open_channels = state.open_channels.saturating_sub(1);
         let held = state.held_by(channel_id);
         // Shutting down sees the activations being released, so the backend still learns about them.
@@ -1032,7 +1090,7 @@ pub struct DeviceChannelListener<B> {
     device: RedirectedDevice,
     state: SharedDevice<B>,
     factory: Box<dyn FnMut() -> Option<B> + Send>,
-    uplink: SampleUplink,
+    uplink: GuardedUplink,
 }
 
 impl<B> DvcChannelListener for DeviceChannelListener<B>

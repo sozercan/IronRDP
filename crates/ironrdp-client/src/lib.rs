@@ -31,12 +31,23 @@ pub mod avd_nano;
 mod avd_nano;
 #[cfg(feature = "nano-side")]
 pub mod avd_nano_side;
+#[cfg_attr(
+    not(feature = "__test"),
+    expect(
+        unreachable_pub,
+        reason = "The shared test suite alone can drive the worker directly."
+    )
+)]
+mod background_graphics;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
 #[cfg(feature = "w365")]
 pub mod cloud_pc_policy;
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub use background_graphics::GraphicsWorker;
 pub mod config;
 #[cfg(feature = "dsgfx")]
 pub mod dsgfx;

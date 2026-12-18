@@ -719,40 +719,39 @@ impl LocationRequest {
 ///
 /// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
 /// does not receive them.
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
-#[derive(Debug)]
 pub struct DvcInstanceMessages {
     channel_id: u32,
     messages: Vec<SvcMessage>,
-    /// Cleared when the instance closes, on the session loop.
-    open: Arc<AtomicBool>,
+    current: Box<dyn FnOnce() -> bool + Send + Sync>,
 }
 
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
+impl core::fmt::Debug for DvcInstanceMessages {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DvcInstanceMessages")
+            .field("channel_id", &self.channel_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DvcInstanceMessages {
+    #[cfg(any(
+        feature = "sound",
+        feature = "twain",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
     pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
         Self {
             channel_id,
             messages,
-            open,
+            current: Box::new(move || open.load(Ordering::Acquire)),
         }
     }
 
     /// Returns the channel ID and the messages, or `None` once the instance has closed.
     pub(crate) fn into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
-        self.open
-            .load(Ordering::Acquire)
-            .then_some((self.channel_id, self.messages))
+        (self.current)().then_some((self.channel_id, self.messages))
     }
 
     /// Returns what the session sends for these messages: the channel ID and the messages, or `None` once the
@@ -798,12 +797,6 @@ pub enum RdpInputEvent {
     },
     /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
     /// instance has closed, even if the server has since reused its channel ID.
-    #[cfg(any(
-        feature = "twain",
-        feature = "teams-webrtc",
-        feature = "teams-slimcore",
-        all(windows, feature = "teams-webview")
-    ))]
     SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
@@ -1008,6 +1001,22 @@ impl RdpInputSender {
         self.input_sender.try_send(event)
     }
 
+    /// Queue a response without blocking, checking that it is still current on the session loop.
+    ///
+    /// The predicate must be nonblocking and reject a closed channel even if its ID has been reused.
+    pub fn try_send_dvc(
+        &self,
+        channel_id: u32,
+        messages: Vec<SvcMessage>,
+        current: impl FnOnce() -> bool + Send + Sync + 'static,
+    ) -> Result<(), mpsc::error::TrySendError<RdpInputEvent>> {
+        self.try_send(RdpInputEvent::SendDvcInstanceMessages(DvcInstanceMessages {
+            channel_id,
+            messages,
+            current: Box::new(current),
+        }))
+    }
+
     /// Reserves capacity for ordinary input without blocking.
     ///
     /// Callers that maintain local input state can reserve first, then update that state only after
@@ -1031,7 +1040,7 @@ impl RdpInputSender {
     /// # Panics
     ///
     /// Panics when called from an asynchronous execution context.
-    #[cfg(any(feature = "twain", all(windows, feature = "easy-print")))]
+    #[cfg(any(feature = "sound", feature = "twain", all(windows, feature = "easy-print")))]
     pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.blocking_send(event).is_ok()
     }
@@ -2967,24 +2976,35 @@ fn build_connector(
             config.channels.max_touch_contacts,
             CsReadyFlags::ENABLE_MULTIPEN_INJECTION,
             RdpInputProtocolVersion::V300,
-        ))
-        .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
-            #[cfg(feature = "dsgfx")]
-            {
-                egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+        ));
+    let graphics = {
+        let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+        #[cfg(feature = "dsgfx")]
+        {
+            egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+        }
+        if let Some(decoders) = h264_decoders.cloned() {
+            egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
+        }
+        match &config.channels.egfx_persistent_cache {
+            Some(path) => {
+                debug!(path = %path.display(), "Using a persistent graphics cache");
+                egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
             }
-            if let Some(decoders) = h264_decoders.cloned() {
-                egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
-            }
-            match &config.channels.egfx_persistent_cache {
-                Some(path) => {
-                    debug!(path = %path.display(), "Using a persistent graphics cache");
-                    egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
-                }
-                None => egfx,
-            }
-        });
+            None => egfx,
+        }
+    };
+    if config.background_graphics
+        && config.connector.remote_application_mode
+        && config.connector.support_dyn_vc_gfx_protocol
+        && !enable_udp
+    {
+        let worker = crate::background_graphics::GraphicsWorker::new(graphics)
+            .map_err(|error| ironrdp_connector::custom_err!("start graphics worker", error))?;
+        drdynvc.attach_dynamic_channel(worker);
+    } else {
+        drdynvc.attach_dynamic_channel(graphics);
+    }
 
     if config.channels.mouse_cursor {
         drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpemsc::MouseCursorClient::new());
@@ -3270,7 +3290,7 @@ fn build_connector(
 
     // Attach user-defined DVC channels from the extension registry.
     for attach_dvc in &config.extensions.dvc_channels {
-        attach_dvc(&mut drdynvc, &config.properties);
+        attach_dvc(&mut drdynvc, &config.properties, input_sender);
     }
 
     // MS-RDPEVOR video optimized remoting.
@@ -3319,10 +3339,10 @@ fn build_connector(
     // AUDIO_INPUT (MS-RDPEAI) microphone capture DVC.
     #[cfg(feature = "sound")]
     if config.channels.audio_capture {
-        drdynvc = drdynvc.with_listener(crate::audio::AudioInputListener {
-            sender: input_sender.clone(),
-            config: config.channels.audio.clone(),
-        });
+        drdynvc = drdynvc.with_listener(crate::audio::AudioInputListener::new(
+            input_sender.clone(),
+            config.channels.audio.clone(),
+        ));
     }
 
     // URBDRC (MS-RDPEUSB) USB device redirection.
@@ -5395,16 +5415,10 @@ fn urbdrc_iteration(
 }
 
 /// Sends the messages of a dynamic channel instance, or drops them when the instance closed while they waited.
-#[cfg(any(
-    feature = "twain",
-    feature = "teams-webrtc",
-    feature = "teams-slimcore",
-    all(windows, feature = "teams-webview")
-))]
 fn dvc_instance_iteration(messages: DvcInstanceMessages) -> SessionResult<ActiveSessionIteration> {
     Ok(match messages.into_open() {
         Some((channel_id, messages)) => {
-            trace!(channel_id, ?messages, "Send DVC messages");
+            trace!(channel_id, count = messages.len(), "Send DVC messages");
             ActiveSessionIteration::dvc(DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?)
         }
         None => {
@@ -5818,6 +5832,7 @@ async fn active_session(
     #[cfg(any(feature = "tsmf", feature = "mmr"))]
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
+    let mut after_graphics = None;
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
@@ -5888,10 +5903,16 @@ async fn active_session(
         } else {
             None
         };
+        let mut received_from_server = false;
+        let graphics = active_stage.get_dvc::<crate::background_graphics::GraphicsWorker>();
+        let pending = graphics.as_ref().is_some_and(|gfx| gfx.processor().pending());
+        let can_read = after_graphics.is_none() && !graphics.is_some_and(|gfx| gfx.processor().full());
         let mut iteration = if let Some(outputs) = initial_outputs.take() {
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
             iteration
+        } else if !pending && let Some(outputs) = after_graphics.take() {
+            ActiveSessionIteration::outputs(outputs)
         } else {
             #[cfg(feature = "udp")]
             if active_stage.reliable_udp_dvc_tunnel_in_use() && udp_tunnel.transport.is_none() {
@@ -5913,7 +5934,18 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu() => {
+                completed = crate::background_graphics::completion(&mut active_stage), if pending => {
+                    received_from_server = true;
+                    let (batch, graphics) = completed?;
+                    let outputs = active_stage.present_graphics_output(&mut image, graphics)?;
+                    if batch.messages().is_empty() {
+                        ActiveSessionIteration::outputs(outputs)
+                    } else {
+                        ActiveSessionIteration::with_outputs(batch, outputs)
+                    }
+                }
+                frame = reader.read_pdu(), if can_read => {
+                    received_from_server = true;
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         Err(error)
@@ -5957,32 +5989,6 @@ async fn active_session(
                             *reconnect_attempt = 0;
                         }
                     }
-                    if *reconnect_attempt != 0
-                        && outputs.iter().any(|output| {
-                            matches!(
-                                output,
-                                ActiveStageOutput::SaveSessionInfo { .. }
-                                    | ActiveStageOutput::GraphicsUpdate(_)
-                                    | ActiveStageOutput::PointerDefault
-                                    | ActiveStageOutput::PointerHidden
-                                    | ActiveStageOutput::PointerPosition { .. }
-                                    | ActiveStageOutput::PointerBitmap(_)
-                            )
-                        })
-                    {
-                        if !send_active_output_event(
-                            output_event_sender,
-                            RdpOutputEvent::AutoReconnected,
-                            close_receiver,
-                        )
-                        .await?
-                        {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
-                        }
-                        *reconnect_attempt = 0;
-                    }
                     if active_stage.take_bitmap_recovery_request() {
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
@@ -5992,6 +5998,16 @@ async fn active_session(
                         )?;
                         malformed_bitmap_redraw_queued = !redraw_frames.is_empty();
                         outputs.extend(redraw_frames.into_iter().map(ActiveStageOutput::ResponseFrame));
+                    }
+                    // A delete or a new activation must not overtake a paint of the old window.
+                    // Wait only at these boundaries, while still servicing input and outbound media.
+                    if pending {
+                        let ordered: Vec<_> = outputs.extract_if(.., |output| {
+                            matches!(output, ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::DeactivateAll)
+                        }).collect();
+                        if !ordered.is_empty() {
+                            after_graphics = Some(ordered);
+                        }
                     }
                     ActiveSessionIteration::outputs(outputs).with_channel(rdpdr_deferred)
                 }
@@ -6240,12 +6256,6 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
-                    #[cfg(any(
-                        feature = "twain",
-                        feature = "teams-webrtc",
-                        feature = "teams-slimcore",
-                        all(windows, feature = "teams-webview")
-                    ))]
                     RdpInputEvent::SendDvcInstanceMessages(messages) => dvc_instance_iteration(messages)?,
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
@@ -6634,6 +6644,29 @@ async fn active_session(
                 }
             }
         };
+
+        if received_from_server
+            && *reconnect_attempt != 0
+            && iteration.outputs.iter().any(|output| {
+                matches!(
+                    output,
+                    ActiveStageOutput::SaveSessionInfo { .. }
+                        | ActiveStageOutput::GraphicsUpdate(_)
+                        | ActiveStageOutput::WindowSurfaceUpdates(_)
+                        | ActiveStageOutput::PointerDefault
+                        | ActiveStageOutput::PointerHidden
+                        | ActiveStageOutput::PointerPosition { .. }
+                        | ActiveStageOutput::PointerBitmap(_)
+                )
+            })
+        {
+            if !send_active_output_event(output_event_sender, RdpOutputEvent::AutoReconnected, close_receiver).await? {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+            *reconnect_attempt = 0;
+        }
 
         #[cfg(feature = "telemetry")]
         {
