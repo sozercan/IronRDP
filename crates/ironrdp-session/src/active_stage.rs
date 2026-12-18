@@ -7,7 +7,7 @@ use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMoni
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessageBatch, DynamicChannelMut, DynamicChannelRef};
 use ironrdp_egfx::client::GraphicsPipelineClient;
-use ironrdp_egfx::compositor::WindowUpdate;
+use ironrdp_egfx::compositor::{OutputUpdate, WindowUpdate};
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::gcc::{ChannelName, Monitor};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
@@ -411,19 +411,39 @@ impl ActiveStage {
         &mut self,
         image: &mut DecodedImage,
     ) -> SessionResult<(Option<InclusiveRectangle>, Vec<WindowUpdate>)> {
-        let Some(composited) = self
-            .get_dvc_mut::<GraphicsPipelineClient>()
-            .map(|mut gfx| composite_graphics_pipeline(gfx.processor_mut(), image))
-            .transpose()?
-        else {
+        let Some(mut gfx) = self.get_dvc_mut::<GraphicsPipelineClient>() else {
             return Ok((None, Vec::new()));
         };
+        let output = GraphicsOutput::drain(gfx.processor_mut());
+        self.apply_graphics_output(image, output)
+    }
+
+    fn apply_graphics_output(
+        &mut self,
+        image: &mut DecodedImage,
+        output: GraphicsOutput,
+    ) -> SessionResult<(Option<InclusiveRectangle>, Vec<WindowUpdate>)> {
+        let composited = output.composite(image)?;
         if composited.reset {
             self.graphics_output_needs_full_refresh = true;
             self.graphics_output_reset = Some((image.width(), image.height()));
         }
         self.damage_regions.extend(composited.regions);
         Ok((composited.region, composited.window_updates))
+    }
+
+    /// Applies one ordered batch from a graphics pipeline running outside the active stage.
+    /// Only the session touches the desktop image, including the software pointer and resize state.
+    pub fn present_graphics_output(
+        &mut self,
+        image: &mut DecodedImage,
+        output: GraphicsOutput,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.damage_regions.clear();
+        let (region, windows) = self.apply_graphics_output(image, output)?;
+        let mut outputs = Vec::new();
+        self.push_graphics_updates(image, &mut outputs, region, windows);
+        Ok(outputs)
     }
 
     /// Takes the latest accepted graphics-output reset, even before its first frame arrives.
@@ -831,6 +851,17 @@ impl ActiveStage {
         stage_outputs: &mut Vec<ActiveStageOutput>,
     ) -> SessionResult<()> {
         let (region, window_updates) = self.drain_graphics_pipeline(image)?;
+        self.push_graphics_updates(image, stage_outputs, region, window_updates);
+        Ok(())
+    }
+
+    fn push_graphics_updates(
+        &mut self,
+        image: &DecodedImage,
+        stage_outputs: &mut Vec<ActiveStageOutput>,
+        region: Option<InclusiveRectangle>,
+        window_updates: Vec<WindowUpdate>,
+    ) {
         if let Some(region) = region {
             stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
         }
@@ -838,7 +869,6 @@ impl ActiveStage {
             stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
         }
         self.widen_to_full_refresh(image, stage_outputs);
-        Ok(())
     }
 
     /// Prepares a resize request for routing over TCP or a Soft-Sync tunnel.
@@ -1436,18 +1466,41 @@ pub fn composite_graphics_pipeline(
     gfx: &mut GraphicsPipelineClient,
     image: &mut DecodedImage,
 ) -> SessionResult<CompositedGraphics> {
-    let output_reset = gfx.take_output_reset();
-    if let Some((width, height)) = output_reset {
-        image.reset_preserving_pointer(width, height)?;
+    GraphicsOutput::drain(gfx).composite(image)
+}
+
+/// Completed display changes from one graphics pipeline message, before composition into the desktop.
+#[derive(Debug)]
+pub struct GraphicsOutput {
+    reset: Option<(u16, u16)>,
+    desktop: Vec<OutputUpdate>,
+    windows: Vec<WindowUpdate>,
+}
+
+impl GraphicsOutput {
+    /// Drains a pipeline without borrowing the session image.
+    /// Present each batch once, in order, with [`ActiveStage::present_graphics_output`].
+    pub fn drain(gfx: &mut GraphicsPipelineClient) -> Self {
+        Self {
+            reset: gfx.take_output_reset(),
+            desktop: gfx.drain_output(),
+            windows: gfx.drain_window_updates(),
+        }
     }
-    let (region, regions) =
-        composite_graphics_updates(image, gfx.drain_output().into_iter().map(|u| (u.region, u.data)))?;
-    Ok(CompositedGraphics {
-        reset: output_reset.is_some(),
-        region,
-        regions,
-        window_updates: gfx.drain_window_updates(),
-    })
+
+    fn composite(self, image: &mut DecodedImage) -> SessionResult<CompositedGraphics> {
+        if let Some((width, height)) = self.reset {
+            image.reset_preserving_pointer(width, height)?;
+        }
+        let (region, regions) =
+            composite_graphics_updates(image, self.desktop.into_iter().map(|u| (u.region, u.data)))?;
+        Ok(CompositedGraphics {
+            reset: self.reset.is_some(),
+            region,
+            regions,
+            window_updates: self.windows,
+        })
+    }
 }
 
 /// Apply every compositor delta to `image` and return their union and exact applied regions.

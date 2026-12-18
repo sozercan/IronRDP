@@ -22,7 +22,7 @@ use core::fmt;
 #[cfg(feature = "__test")]
 pub use active_stage::composite_graphics_updates;
 pub use active_stage::{
-    ActiveStage, ActiveStageBuilder, ActiveStageOutput, CompositedGraphics, GracefulDisconnectReason,
+    ActiveStage, ActiveStageBuilder, ActiveStageOutput, CompositedGraphics, GracefulDisconnectReason, GraphicsOutput,
     composite_graphics_pipeline, encode_fastpath_input,
 };
 pub use fast_path::{BulkDecompressionErrorKind, FastPathBulkDecompressionFailure};

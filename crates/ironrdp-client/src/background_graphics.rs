@@ -1,0 +1,182 @@
+//! Decode one RemoteApp graphics stream in wire order without holding up input and media.
+//! The session owns the desktop and transport. Only complete EGFX messages cross to the worker.
+
+use std::sync::{Arc, Mutex, mpsc as sync};
+
+use ironrdp_core::impl_as_any;
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor};
+use ironrdp_egfx::client::GraphicsPipelineClient;
+use ironrdp_pdu::{PduResult, pdu_other_err};
+use ironrdp_session::{ActiveStage, GraphicsOutput, SessionError, SessionErrorExt as _, SessionResult};
+use tokio::sync::mpsc;
+
+// Pause reads at either limit. The final complete message may itself exceed the byte budget.
+// A response queue of one limits decoded pixels even when the session is busy writing.
+const MESSAGE_LIMIT: usize = 32;
+const BYTE_LIMIT: usize = 8 << 20;
+
+type Completed = (DvcMessageBatch, GraphicsOutput);
+
+struct Open {
+    id: u32,
+    commands: sync::Receiver<Vec<u8>>,
+    completed: mpsc::Sender<(usize, SessionResult<Completed>)>,
+}
+
+impl Open {
+    fn run(self, gfx: &mut GraphicsPipelineClient) {
+        if self.completed.is_closed() {
+            return;
+        }
+        let mut command: Option<Vec<u8>> = None;
+        loop {
+            let replies = match &command {
+                None => gfx.start(self.id),
+                Some(bytes) => gfx.process(self.id, bytes),
+            };
+            let result = replies.map_err(SessionError::pdu).and_then(|messages| {
+                let messages = ironrdp_dvc::encode_dvc_messages(self.id, messages, ironrdp_svc::ChannelFlags::empty())
+                    .map_err(SessionError::encode)?;
+                let batch = DvcMessageBatch::try_new(self.id, messages).map_err(SessionError::pdu)?;
+                Ok((batch, GraphicsOutput::drain(gfx)))
+            });
+            let size = command.as_ref().map_or(0, Vec::len);
+            drop(command);
+            let failed = result.is_err();
+            if self.completed.blocking_send((size, result)).is_err() || failed {
+                break;
+            }
+            let Ok(next) = self.commands.recv() else {
+                break;
+            };
+            if self.completed.is_closed() {
+                break;
+            }
+            command = Some(next);
+        }
+        gfx.close(self.id);
+    }
+}
+
+struct Channel {
+    commands: sync::SyncSender<Vec<u8>>,
+    completed: mpsc::Receiver<(usize, SessionResult<Completed>)>,
+    pending: usize,
+    bytes: usize,
+}
+
+/// The two queues belong to one opening, so a late return cannot reach a reused channel ID.
+pub struct GraphicsWorker {
+    open: Arc<Mutex<Option<Open>>>,
+    wake: sync::SyncSender<()>,
+    channel: Option<Channel>,
+}
+
+impl GraphicsWorker {
+    pub fn new(mut graphics: GraphicsPipelineClient) -> std::io::Result<Self> {
+        let (wake, rx) = sync::sync_channel(1);
+        let open = Arc::new(Mutex::new(None::<Open>));
+        let next = Arc::clone(&open);
+        std::thread::Builder::new().name("rdpgfx".to_owned()).spawn(move || {
+            for () in rx {
+                let pending = next.lock().expect("graphics open slot").take();
+                if let Some(open) = pending {
+                    open.run(&mut graphics);
+                }
+            }
+        })?;
+        Ok(Self {
+            open,
+            wake,
+            channel: None,
+        })
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.channel.as_ref().is_some_and(|channel| channel.pending != 0)
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(|channel| channel.pending >= MESSAGE_LIMIT || channel.bytes >= BYTE_LIMIT)
+    }
+
+    // Receiver::recv is cancellation safe. A different select branch consumes no completion.
+    pub async fn next(&mut self) -> SessionResult<Completed> {
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or_else(|| SessionError::general("graphics channel closed"))?;
+        let (size, result) = channel
+            .completed
+            .recv()
+            .await
+            .ok_or_else(|| SessionError::general("graphics worker stopped"))?;
+        channel.pending -= 1;
+        channel.bytes -= size;
+        result
+    }
+}
+
+impl_as_any!(GraphicsWorker);
+impl DvcClientProcessor for GraphicsWorker {}
+
+impl DvcProcessor for GraphicsWorker {
+    fn channel_name(&self) -> &str {
+        ironrdp_egfx::CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        // Bound reassembly and the owned copy, allowing a full uncompressed 8K display.
+        Some(128 << 20)
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        let (commands, rx) = sync::sync_channel(MESSAGE_LIMIT);
+        let (tx, completed) = mpsc::channel(1);
+        // Several opens can be superseded during a single slow frame.
+        // There is only one live channel, so an outstanding wake also covers a replacement.
+        *self.open.lock().expect("graphics open slot") = Some(Open {
+            id: channel_id,
+            commands: rx,
+            completed: tx,
+        });
+        if let Err(sync::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+            return Err(pdu_other_err!("graphics worker stopped"));
+        }
+        self.channel = Some(Channel {
+            commands,
+            completed,
+            pending: 1,
+            bytes: 0,
+        });
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or_else(|| pdu_other_err!("graphics channel closed"))?;
+        channel
+            .commands
+            .try_send(payload.to_vec())
+            .map_err(|_| pdu_other_err!("graphics worker unavailable"))?;
+        channel.pending += 1;
+        channel.bytes += payload.len();
+        Ok(Vec::new())
+    }
+
+    fn close(&mut self, _channel_id: u32) {
+        // Dropping both ends wakes a worker waiting either to send a frame or to receive more data.
+        self.channel = None;
+    }
+}
+
+pub(crate) async fn completion(stage: &mut ActiveStage) -> SessionResult<Completed> {
+    match stage.get_dvc_mut::<GraphicsWorker>() {
+        Some(mut worker) => worker.processor_mut().next().await,
+        None => core::future::pending().await,
+    }
+}

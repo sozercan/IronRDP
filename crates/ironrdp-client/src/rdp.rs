@@ -2933,24 +2933,35 @@ fn build_connector(
             config.channels.max_touch_contacts,
             CsReadyFlags::ENABLE_MULTIPEN_INJECTION,
             RdpInputProtocolVersion::V300,
-        ))
-        .with_dynamic_channel({
-            let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
-            #[cfg(feature = "dsgfx")]
-            {
-                egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+        ));
+    let graphics = {
+        let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+        #[cfg(feature = "dsgfx")]
+        {
+            egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
+        }
+        if let Some(decoders) = h264_decoders.cloned() {
+            egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
+        }
+        match &config.channels.egfx_persistent_cache {
+            Some(path) => {
+                debug!(path = %path.display(), "Using a persistent graphics cache");
+                egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
             }
-            if let Some(decoders) = h264_decoders.cloned() {
-                egfx = egfx.with_h264_decoder_factory(Box::new(move || decoders.create()));
-            }
-            match &config.channels.egfx_persistent_cache {
-                Some(path) => {
-                    debug!(path = %path.display(), "Using a persistent graphics cache");
-                    egfx.with_persistent_cache(Box::new(crate::egfx_cache::FilePersistentCache::new(path)))
-                }
-                None => egfx,
-            }
-        });
+            None => egfx,
+        }
+    };
+    if config.background_graphics
+        && config.connector.remote_application_mode
+        && config.connector.support_dyn_vc_gfx_protocol
+        && !enable_udp
+    {
+        let worker = crate::background_graphics::GraphicsWorker::new(graphics)
+            .map_err(|error| ironrdp_connector::custom_err!("start graphics worker", error))?;
+        drdynvc.attach_dynamic_channel(worker);
+    } else {
+        drdynvc.attach_dynamic_channel(graphics);
+    }
 
     if config.channels.mouse_cursor {
         drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpemsc::MouseCursorClient::new());
@@ -5736,6 +5747,7 @@ async fn active_session(
     #[cfg(any(feature = "tsmf", feature = "mmr"))]
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
+    let mut after_graphics = None;
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
@@ -5806,10 +5818,16 @@ async fn active_session(
         } else {
             None
         };
+        let mut received_from_server = false;
+        let graphics = active_stage.get_dvc::<crate::background_graphics::GraphicsWorker>();
+        let pending = graphics.as_ref().is_some_and(|gfx| gfx.processor().pending());
+        let can_read = after_graphics.is_none() && !graphics.is_some_and(|gfx| gfx.processor().full());
         let mut iteration = if let Some(outputs) = initial_outputs.take() {
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
             iteration
+        } else if !pending && let Some(outputs) = after_graphics.take() {
+            ActiveSessionIteration::outputs(outputs)
         } else {
             #[cfg(feature = "udp")]
             if active_stage.reliable_udp_dvc_tunnel_in_use() && udp_tunnel.transport.is_none() {
@@ -5831,7 +5849,18 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu() => {
+                completed = crate::background_graphics::completion(&mut active_stage), if pending => {
+                    received_from_server = true;
+                    let (batch, graphics) = completed?;
+                    let outputs = active_stage.present_graphics_output(&mut image, graphics)?;
+                    if batch.messages().is_empty() {
+                        ActiveSessionIteration::outputs(outputs)
+                    } else {
+                        ActiveSessionIteration::with_outputs(batch, outputs)
+                    }
+                }
+                frame = reader.read_pdu(), if can_read => {
+                    received_from_server = true;
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         Err(error)
@@ -5875,32 +5904,6 @@ async fn active_session(
                             *reconnect_attempt = 0;
                         }
                     }
-                    if *reconnect_attempt != 0
-                        && outputs.iter().any(|output| {
-                            matches!(
-                                output,
-                                ActiveStageOutput::SaveSessionInfo { .. }
-                                    | ActiveStageOutput::GraphicsUpdate(_)
-                                    | ActiveStageOutput::PointerDefault
-                                    | ActiveStageOutput::PointerHidden
-                                    | ActiveStageOutput::PointerPosition { .. }
-                                    | ActiveStageOutput::PointerBitmap(_)
-                            )
-                        })
-                    {
-                        if !send_active_output_event(
-                            output_event_sender,
-                            RdpOutputEvent::AutoReconnected,
-                            close_receiver,
-                        )
-                        .await?
-                        {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
-                        }
-                        *reconnect_attempt = 0;
-                    }
                     if active_stage.take_bitmap_recovery_request() {
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
@@ -5910,6 +5913,16 @@ async fn active_session(
                         )?;
                         malformed_bitmap_redraw_queued = !redraw_frames.is_empty();
                         outputs.extend(redraw_frames.into_iter().map(ActiveStageOutput::ResponseFrame));
+                    }
+                    // A delete or a new activation must not overtake a paint of the old window.
+                    // Wait only at these boundaries, while still servicing input and outbound media.
+                    if pending {
+                        let ordered: Vec<_> = outputs.extract_if(.., |output| {
+                            matches!(output, ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::DeactivateAll)
+                        }).collect();
+                        if !ordered.is_empty() {
+                            after_graphics = Some(ordered);
+                        }
                     }
                     ActiveSessionIteration::outputs(outputs).with_channel(rdpdr_deferred)
                 }
@@ -6546,6 +6559,29 @@ async fn active_session(
                 }
             }
         };
+
+        if received_from_server
+            && *reconnect_attempt != 0
+            && iteration.outputs.iter().any(|output| {
+                matches!(
+                    output,
+                    ActiveStageOutput::SaveSessionInfo { .. }
+                        | ActiveStageOutput::GraphicsUpdate(_)
+                        | ActiveStageOutput::WindowSurfaceUpdates(_)
+                        | ActiveStageOutput::PointerDefault
+                        | ActiveStageOutput::PointerHidden
+                        | ActiveStageOutput::PointerPosition { .. }
+                        | ActiveStageOutput::PointerBitmap(_)
+                )
+            })
+        {
+            if !send_active_output_event(output_event_sender, RdpOutputEvent::AutoReconnected, close_receiver).await? {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+            *reconnect_attempt = 0;
+        }
 
         #[cfg(feature = "telemetry")]
         {

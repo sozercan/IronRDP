@@ -140,6 +140,7 @@ pub struct Config {
     /// The Windows 365 redirection policy building applied.
     #[cfg(feature = "w365")]
     pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
+    pub(crate) background_graphics: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -1269,6 +1270,7 @@ pub struct ConfigBuilder {
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
     graphics_pipeline: Option<bool>,
+    background_graphics: bool,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
     #[cfg(feature = "vmconnect")]
@@ -2031,6 +2033,14 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_graphics_pipeline(mut self, enabled: bool) -> Self {
         self.graphics_pipeline = Some(enabled);
+        self
+    }
+
+    /// Process RemoteApp graphics messages on a separate worker with synchronous decoders.
+    /// This is opt-in for TCP sessions so that slow frames do not stall input and audio.
+    #[must_use]
+    pub fn with_background_graphics(mut self, enabled: bool) -> Self {
+        self.background_graphics = enabled;
         self
     }
 
@@ -3525,6 +3535,7 @@ impl ConfigBuilder {
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
+            background_graphics: self.background_graphics,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
