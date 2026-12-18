@@ -2,7 +2,7 @@
 //! the local print system.
 //!
 //! The channel announces one virtual printer to the server (MS-RDPEPC). When
-//! the user prints to it, the server-side PostScript driver renders the job and
+//! the user prints to it, the server-side printer driver renders the job and
 //! pushes the bytes down as a create / write... / close sequence on that
 //! device. The job is spooled to a temporary file while it streams. On close,
 //! a worker thread hands it to `lp` or saves it in the configured folder, so a
@@ -14,6 +14,7 @@ use std::io::{Read, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,14 +39,28 @@ const SUBMISSION_QUEUE_CAPACITY: usize = 16;
 const LP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where a finished job goes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PrintTarget {
+    /// Ask Windows to render PDF for the CUPS default queue using Microsoft Print to PDF.
+    /// The nonblocking callback reports failed submissions and may outlive the session.
+    DefaultPdfPrinter(Arc<dyn Fn() + Send + Sync>),
     /// The CUPS default destination (`lp` with no `-d`).
     DefaultPrinter,
     /// A named CUPS destination.
     Printer(String),
     /// A directory: each job becomes `RDP print <timestamp>.ps` inside it.
     Folder(PathBuf),
+}
+
+impl core::fmt::Debug for PrintTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::DefaultPdfPrinter(_) => f.write_str("DefaultPdfPrinter"),
+            Self::DefaultPrinter => f.write_str("DefaultPrinter"),
+            Self::Printer(name) => f.debug_tuple("Printer").field(name).finish(),
+            Self::Folder(dir) => f.debug_tuple("Folder").field(dir).finish(),
+        }
+    }
 }
 
 /// One job in flight: the server opened the printer and is writing.
@@ -194,8 +209,11 @@ impl PrinterSpooler {
         if bytes == 0 {
             debug!(?spool, "Empty print job discarded");
             let _ = std::fs::remove_file(spool);
-        } else {
-            self.queue_submission(FinishedJob { spool, bytes });
+        } else if !self.queue_submission(FinishedJob { spool, bytes }) {
+            if let PrintTarget::DefaultPdfPrinter(failed) = &self.target {
+                failed();
+            }
+            return close_response(request, NtStatus::UNSUCCESSFUL);
         }
         close_response(request, NtStatus::SUCCESS)
     }
@@ -209,27 +227,29 @@ impl PrinterSpooler {
         }
     }
 
-    fn queue_submission(&mut self, job: FinishedJob) {
+    fn queue_submission(&mut self, job: FinishedJob) -> bool {
         if self.submitter.is_none() {
             let Some(spool_dir) = self.spool_dir.clone() else {
-                return;
+                return false;
             };
             match Submitter::spawn(self.target.clone(), spool_dir) {
                 Ok(submitter) => self.submitter = Some(submitter),
                 Err(error) => {
                     warn!(%error, "Could not start the print submission thread; the print job is discarded");
                     let _ = std::fs::remove_file(job.spool);
-                    return;
+                    return false;
                 }
             }
         }
         let Some(submitter) = &self.submitter else {
-            return;
+            return false;
         };
         if let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) = submitter.jobs.try_send(job) {
             warn!(spool = ?job.spool, "Could not queue the print job for submission; it is discarded");
             let _ = std::fs::remove_file(job.spool);
+            return false;
         }
+        true
     }
 
     fn open_spool(&mut self, file_id: u32) -> std::io::Result<Job> {
@@ -243,7 +263,12 @@ impl PrinterSpooler {
             .spool_dir
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing spool directory"))?;
-        let spool = dir.join(format!("{file_id}.ps"));
+        let extension = if matches!(self.target, PrintTarget::DefaultPdfPrinter(_)) {
+            "pdf"
+        } else {
+            "ps"
+        };
+        let spool = dir.join(format!("{file_id}.{extension}"));
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -271,17 +296,43 @@ impl Submitter {
         let (jobs, queue) = sync_channel(SUBMISSION_QUEUE_CAPACITY);
         let thread = std::thread::Builder::new()
             .name("ironrdp-print-submit".to_owned())
-            .spawn(move || submit_jobs(&target, &spool_dir, queue))?;
+            .spawn(move || submit_jobs(&target, &spool_dir, queue, print))?;
         Ok(Self { jobs, thread })
     }
 }
 
 /// Submits queued jobs until the spooler is gone, then removes the spool directory.
-fn submit_jobs(target: &PrintTarget, spool_dir: &Path, queue: Receiver<FinishedJob>) {
+fn submit_jobs(
+    target: &PrintTarget,
+    spool_dir: &Path,
+    queue: Receiver<FinishedJob>,
+    print: impl Fn(&FinishedJob, &mut Command) -> bool,
+) {
     for job in queue {
         match target {
-            PrintTarget::DefaultPrinter => print(&job, None),
-            PrintTarget::Printer(name) => print(&job, Some(name)),
+            PrintTarget::DefaultPdfPrinter(failed) => {
+                // Do not submit an unexpected spool format as raw printer data.
+                let mut header = [0; 5];
+                if File::open(&job.spool)
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .is_err()
+                    || &header != b"%PDF-"
+                {
+                    warn!("Expected a PDF print job from the server");
+                    failed();
+                } else if !print(
+                    &job,
+                    Command::new("/usr/bin/lp").args(["-o", "document-format=application/pdf"]),
+                ) {
+                    failed();
+                }
+            }
+            PrintTarget::DefaultPrinter => {
+                print(&job, &mut Command::new("lp"));
+            }
+            PrintTarget::Printer(name) => {
+                print(&job, Command::new("lp").arg("-d").arg(name));
+            }
             PrintTarget::Folder(dir) => save(&job.spool, dir),
         }
         let _ = std::fs::remove_file(&job.spool);
@@ -290,11 +341,7 @@ fn submit_jobs(target: &PrintTarget, spool_dir: &Path, queue: Receiver<FinishedJ
 }
 
 /// Hands the job to `lp`, killing it if it has not accepted the job within [`LP_TIMEOUT`].
-fn print(job: &FinishedJob, destination: Option<&str>) {
-    let mut command = Command::new("lp");
-    if let Some(name) = destination {
-        command.arg("-d").arg(name);
-    }
+fn print(job: &FinishedJob, command: &mut Command) -> bool {
     command
         .arg("-t")
         .arg("RDP print job")
@@ -306,7 +353,7 @@ fn print(job: &FinishedJob, destination: Option<&str>) {
         Ok(child) => child,
         Err(error) => {
             warn!(%error, "lp is not available; the print job is discarded");
-            return;
+            return false;
         }
     };
     // The pipes are drained while lp runs, so output beyond the pipe buffer cannot block it.
@@ -321,13 +368,13 @@ fn print(job: &FinishedJob, destination: Option<&str>) {
                 let _ = child.kill();
                 let _ = child.wait();
                 warn!(timeout = ?LP_TIMEOUT, "lp did not accept the print job in time; the job is discarded");
-                return;
+                return false;
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 warn!(%error, "Could not wait for lp; the print job is discarded");
-                return;
+                return false;
             }
         }
     };
@@ -338,6 +385,7 @@ fn print(job: &FinishedJob, destination: Option<&str>) {
     } else {
         warn!("lp refused the print job ({}); the job is discarded", stderr.trim());
     }
+    status.success()
 }
 
 /// Reads `pipe` to its end on a thread of its own. Without the thread, the pipe is dropped,
@@ -477,6 +525,41 @@ mod tests {
             drop(jobs);
             thread.join().expect("submission thread");
         }
+    }
+
+    // oracle: regression, Windows had already closed the job when CUPS refused the submission.
+    #[test]
+    fn pdf_submission_reports_refusal_and_discards_unexpected_formats() {
+        let (fail, failures) = std::sync::mpsc::channel();
+        let target = PrintTarget::DefaultPdfPrinter(Arc::new(move || fail.send(()).unwrap()));
+        let mut spooler = PrinterSpooler::new(target.clone());
+        let (jobs, queue) = sync_channel(3);
+        for data in [b"%PDF-1.7 accepted".as_slice(), b"%!PS-Adobe-3.0", b"%PDF-1.7 refused"] {
+            let id = open_job(&mut spooler);
+            spooler.write(io(id, MajorFunction::Write), data);
+            let job = spooler.jobs.remove(&id).unwrap();
+            jobs.send(FinishedJob {
+                spool: job.spool,
+                bytes: job.bytes,
+            })
+            .unwrap();
+        }
+        drop(jobs);
+        let sent = std::cell::Cell::new(0);
+        let dir = spooler.spool_dir.take().unwrap();
+        submit_jobs(&target, &dir, queue, |job, command| {
+            assert_eq!(job.spool.extension().unwrap(), "pdf");
+            assert!(command.get_args().any(|arg| arg == "document-format=application/pdf"));
+            sent.set(sent.get() + 1);
+            match std::fs::read_to_string(&job.spool).unwrap().as_str() {
+                "%PDF-1.7 accepted" => true,
+                "%PDF-1.7 refused" => false,
+                _ => panic!("unexpected spool data sent to CUPS"),
+            }
+        });
+        assert_eq!(sent.get(), 2);
+        assert_eq!(failures.try_iter().count(), 2);
+        assert!(!dir.exists());
     }
 
     #[test]

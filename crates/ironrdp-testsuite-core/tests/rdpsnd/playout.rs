@@ -282,3 +282,22 @@ fn interactive_playback_recovers_on_the_first_period_after_a_stall() {
     assert_eq!(consume, PERIOD);
     assert!((controller.target() - PERIOD..=controller.target()).contains(&(7_200 - skip - consume)));
 }
+
+// oracle: regression, trimming two 46 ms blocks on resume starved the device when the next block was 8 ms late.
+#[test]
+fn interactive_playback_keeps_enough_audio_for_the_next_block_after_rebuffering() {
+    const CALLBACK: usize = 512;
+    const BLOCK: usize = 46 * 48;
+    let mut controller = PlayoutController::new(RATE, Duration::from_millis(60));
+    controller.next_period(controller.target(), CALLBACK);
+    assert_eq!(controller.next_period(0, CALLBACK), Period::Underrun { consume: 0 });
+
+    // At 48 kHz the device needs six whole callbacks to cover the 54 ms until the next arrival.
+    let mut buffered = 2 * BLOCK;
+    for elapsed in (0..BLOCK + 8 * 48).step_by(CALLBACK) {
+        let Period::Play { skip, consume } = controller.next_period(buffered, CALLBACK) else {
+            panic!("ran out of audio after {elapsed} frames");
+        };
+        buffered -= skip + consume;
+    }
+}

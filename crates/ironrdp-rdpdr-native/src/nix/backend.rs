@@ -341,11 +341,14 @@ impl RdpdrBackendFactory for NixRdpdrBackendFactory {
                     .ok_or(NixRdpdrBackendFactoryError::NoPrinterDeviceId)?;
             }
             backend = backend.with_printer(device_id, target.clone());
-            printer = Some(RdpdrPrinter::new(
-                device_id,
-                name.clone(),
-                DEFAULT_PRINTER_DRIVER_NAME.to_owned(),
-            ));
+            let pdf = matches!(target, PrintTarget::DefaultPdfPrinter(_));
+            let driver = if pdf {
+                MICROSOFT_PRINT_TO_PDF_DRIVER_NAME
+            } else {
+                DEFAULT_PRINTER_DRIVER_NAME
+            };
+            // The PDF submission path cannot accept a cached PostScript driver.
+            printer = Some(RdpdrPrinter::new(device_id, name.clone(), driver.to_owned()).with_explicit_driver(pdf));
         }
 
         let drives = self
@@ -1816,6 +1819,21 @@ mod tests {
         backend.reset().expect("reset");
 
         assert_eq!(open_share(&mut backend).0, NtStatus::SUCCESS);
+    }
+
+    // oracle: regression, a modern Mac queue accepts PDF but cannot convert Windows PostScript jobs.
+    #[test]
+    fn pdf_queue_requires_the_windows_pdf_driver() {
+        let product = NixRdpdrBackendFactory::new(String::new())
+            .with_printer(
+                "Mac Printer".to_owned(),
+                PrintTarget::DefaultPdfPrinter(std::sync::Arc::new(|| {})),
+            )
+            .build_rdpdr_backend()
+            .expect("valid configuration");
+        let printer = product.printer().expect("printer");
+        assert_eq!(printer.driver_name(), "Microsoft Print to PDF");
+        assert!(printer.explicit_driver());
     }
 
     #[test]

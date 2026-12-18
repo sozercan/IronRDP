@@ -154,6 +154,7 @@ pub(crate) fn attach_playback(
 pub(crate) struct AudioInputListener {
     sender: RdpInputSender,
     config: AudioConfig,
+    channels: Arc<Semaphore>,
     workers: Arc<Semaphore>,
 }
 
@@ -163,6 +164,7 @@ impl AudioInputListener {
         Self {
             sender,
             config,
+            channels: Arc::new(Semaphore::new(2)),
             workers: Arc::new(Semaphore::new(2)),
         }
     }
@@ -174,19 +176,20 @@ impl DvcChannelListener for AudioInputListener {
     }
 
     fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
-        let slot = Arc::clone(&self.workers).try_acquire_owned().ok()?;
         let backend = RdpeaiCaptureBackend::with_config(self.config.capture());
         let stop = backend.stop_signal();
-        AudioInput::spawn(channel_id, self.sender.clone(), Box::new(backend), stop, slot)
+        AudioInput::spawn(self, channel_id, Box::new(backend), stop)
     }
 
     fn is_available(&self) -> bool {
-        self.workers.available_permits() != 0
+        self.channels.available_permits() != 0
     }
 }
 
 /// The session never waits for the recording device, including on channel close.
 struct AudioInput {
+    channel: Option<OwnedSemaphorePermit>,
+    waiting: Option<tokio::task::JoinHandle<()>>,
     requests: Option<mpsc::SyncSender<Vec<u8>>>,
     open: Arc<AtomicBool>,
     stop: CaptureStopSignal,
@@ -194,34 +197,61 @@ struct AudioInput {
 
 impl AudioInput {
     fn spawn(
+        listener: &AudioInputListener,
         channel_id: u32,
-        sender: RdpInputSender,
         backend: Box<dyn RdpeaiCaptureHandler>,
         stop: CaptureStopSignal,
-        slot: OwnedSemaphorePermit,
     ) -> Option<Box<dyn DvcClientProcessor>> {
+        // A channel releases its slot on Close, but a slow native device can still own its worker.
+        let channel = Arc::clone(&listener.channels).try_acquire_owned().ok()?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
         let open = Arc::new(AtomicBool::new(true));
-        let processor = Self {
+        let mut processor = Self {
+            channel: Some(channel),
+            waiting: None,
             requests: Some(tx),
             open: Arc::clone(&open),
             stop,
         };
-        let result = std::thread::Builder::new().name("rdpeai".to_owned()).spawn(move || {
-            let _slot = slot;
-            if let Err(error) = run_capture(channel_id, &sender, backend, &open, rx) {
-                warn!(%error, "Failed to process microphone request");
+        let sender = listener.sender.clone();
+        let start = move |slot: OwnedSemaphorePermit| {
+            let result = std::thread::Builder::new().name("rdpeai".to_owned()).spawn(move || {
+                let _slot = slot;
+                if let Err(error) = run_capture(channel_id, &sender, backend, &open, rx) {
+                    warn!(%error, "Failed to process microphone request");
+                }
+            });
+            if let Err(error) = result {
+                warn!(%error, "Could not start microphone worker");
+                return false;
             }
-        });
-        if let Err(error) = result {
-            warn!(%error, "Could not start microphone worker");
-            return None;
+            true
+        };
+        let workers = Arc::clone(&listener.workers);
+        if let Ok(slot) = Arc::clone(&workers).try_acquire_owned() {
+            if !start(slot) {
+                return None;
+            }
+        } else {
+            // Queue negotiation while earlier devices stop, without blocking RDP or spawning extra threads.
+            let current = Arc::clone(&processor.open);
+            processor.waiting = Some(tokio::runtime::Handle::try_current().ok()?.spawn(async move {
+                if let Ok(slot) = workers.acquire_owned().await
+                    && current.load(Ordering::Acquire)
+                {
+                    start(slot);
+                }
+            }));
         }
         Some(Box::new(processor))
     }
 
     fn stop(&mut self) {
         self.open.store(false, Ordering::Release);
+        if let Some(waiting) = self.waiting.take() {
+            waiting.abort();
+        }
+        self.channel = None;
         self.stop.request_stop();
         self.requests = None;
     }
@@ -339,8 +369,8 @@ pub fn __test_audio_input(
     backend: Box<dyn RdpeaiCaptureHandler>,
 ) -> Option<Box<dyn DvcClientProcessor>> {
     let stop = RdpeaiCaptureBackend::new().stop_signal();
-    let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().ok()?;
-    AudioInput::spawn(channel_id, sender, backend, stop, slot)
+    let listener = AudioInputListener::new(sender, AudioConfig::default());
+    AudioInput::spawn(&listener, channel_id, backend, stop)
 }
 
 /// Sends capture data from the separate audio endpoint redirection channels.
@@ -352,4 +382,12 @@ pub(crate) fn input_uplink(sender: RdpInputSender) -> ironrdp_rdpeai::client::Dv
             .map_err(|_| pdu_other_err!("send audio input messages to the event loop"))?;
         Ok(())
     })
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_audio_listener(sender: RdpInputSender) -> (impl DvcChannelListener, Arc<Semaphore>) {
+    let listener = AudioInputListener::new(sender, AudioConfig::default());
+    let workers = Arc::clone(&listener.workers);
+    (listener, workers)
 }

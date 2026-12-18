@@ -532,6 +532,53 @@ async fn microphone_open_and_capture_do_not_block_the_session_or_outlive_the_cha
         samples.push(next(&mut receiver).await);
     }
     assert_eq!(replies(next(&mut receiver).await), [change]);
+    // A stalled session drops expired audio even when the same channel is still open.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(samples.drain(..).all(|batch| batch.__test_into_open().is_none()));
+    let change_back = RdpeaiPdu::FormatChange(FormatChangePdu::new(0));
+    channel.process(3, &encode_vec(&change_back).unwrap()).unwrap();
+    for _ in 0..4 {
+        samples.push(next(&mut receiver).await);
+    }
+    assert_eq!(replies(next(&mut receiver).await), [change_back]);
     channel.close(3);
     assert!(samples.into_iter().all(|batch| batch.__test_into_open().is_none()));
+}
+
+// oracle: regression, Windows can reopen a channel while both earlier devices are still shutting down.
+#[tokio::test]
+async fn microphone_reopen_waits_for_teardown_without_rejecting_the_channel() {
+    use core::time::Duration;
+
+    use ironrdp_client::audio::__test_audio_listener;
+    use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcChannelListener as _;
+    use ironrdp_rdpeai::pdu::{RdpeaiPdu, Version, VersionPdu};
+
+    let (sender, mut receiver) = RdpInputSender::channel(16);
+    let (mut listener, workers) = __test_audio_listener(sender);
+    // Hold both worker slots as a slow device close would, without accessing a microphone.
+    let closing = workers.try_acquire_many(2).unwrap();
+    let version = encode_vec(&RdpeaiPdu::Version(VersionPdu::new(Version::V1))).unwrap();
+    let mut first = listener.create(7).expect("reopen during teardown");
+    first.start(7).unwrap();
+    first.process(7, &version).unwrap();
+    let mut next = listener.create(8).unwrap();
+    assert!(listener.create(9).is_none());
+    first.close(7);
+    next.start(8).unwrap();
+    next.process(8, &version).unwrap();
+    tokio::task::yield_now().await;
+    assert!(receiver.is_empty());
+    drop(closing);
+    let Some(RdpInputEvent::SendDvcInstanceMessages(reply)) =
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("missing microphone negotiation");
+    };
+    assert_eq!(reply.__test_into_open().unwrap().0, 8);
+    next.close(8);
 }
