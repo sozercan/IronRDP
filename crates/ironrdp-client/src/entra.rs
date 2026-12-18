@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::{Zeroize as _, Zeroizing};
 
+#[cfg(feature = "entra-peer")]
+pub use crate::entra_peer::EntraPeer;
+
 const AUTHORITY: &str = "https://login.microsoftonline.com/common";
 const MAX_AUTHORITY_RESPONSE_SIZE: usize = 64 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -66,6 +69,9 @@ impl RdpResource {
 /// Dropping it abandons the attempt and discards the in-memory key and verifier.
 pub struct EntraAuthorization {
     authorization_url: Url,
+    authority: String,
+    #[cfg(feature = "entra-peer")]
+    peer: Option<EntraPeer>,
     client_id: String,
     redirect_uri: Url,
     state: String,
@@ -123,6 +129,9 @@ impl EntraAuthorization {
 
         Ok(Self {
             authorization_url,
+            authority: AUTHORITY.to_owned(),
+            #[cfg(feature = "entra-peer")]
+            peer: None,
             client_id: client_id.to_owned(),
             redirect_uri,
             state,
@@ -131,6 +140,17 @@ impl EntraAuthorization {
             http,
             key,
         })
+    }
+
+    /// Bind authorization, token exchange, and the TLS peer to one enrolled tenant and device.
+    #[cfg(feature = "entra-peer")]
+    #[must_use]
+    pub fn with_peer(mut self, peer: EntraPeer) -> Self {
+        self.authority = format!("https://login.microsoftonline.com/{}", peer.tenant);
+        self.authorization_url
+            .set_path(&format!("/{}/oauth2/v2.0/authorize", peer.tenant));
+        self.peer = Some(peer);
+        self
     }
 
     /// Authorization URL for the embedding application to open in a system browser.
@@ -164,7 +184,7 @@ impl EntraAuthorization {
 
         let response = self
             .http
-            .post(format!("{AUTHORITY}/oauth2/v2.0/token"))
+            .post(format!("{}/oauth2/v2.0/token", self.authority))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(form_body.as_bytes().to_vec())
             .send()
@@ -183,7 +203,9 @@ impl EntraAuthorization {
             http: self.http,
             key: self.key,
             resource_uri: self.resource_uri,
-            authority: AUTHORITY.to_owned(),
+            authority: self.authority,
+            #[cfg(feature = "entra-peer")]
+            peer: self.peer,
         })
     }
 }
@@ -194,6 +216,8 @@ impl EntraAuthorization {
 /// The access token is zeroized when this value is dropped, but the token is not refreshed
 /// automatically; start a new authorization flow after it expires.
 pub struct EntraAuthSession {
+    #[cfg(feature = "entra-peer")]
+    pub(crate) peer: Option<EntraPeer>,
     access_token: Zeroizing<String>,
     expires_at: tokio::time::Instant,
     http: reqwest::Client,
@@ -252,6 +276,8 @@ impl EntraAuthSession {
             key,
             resource_uri,
             authority,
+            #[cfg(feature = "entra-peer")]
+            peer: None,
         })
     }
 

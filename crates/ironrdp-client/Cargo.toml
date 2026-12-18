@@ -146,6 +146,9 @@ entra-auth = [
     "windows/Win32_UI_WindowsAndMessaging",
 ]
 
+# Validate a Microsoft Entra joined PC against an administrator-provided P2P issuer and device identity.
+entra-peer = ["entra-auth", "rustls", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:uuid"]
+
 # RemoteApp over the Microsoft::Windows::RDS::RAIL dynamic channel, registered only when enabled in the configuration.
 rail-dvc = ["ironrdp-rail/dvc"]
 
@@ -279,6 +282,9 @@ smallvec = "1.15"
 url = "2" # public
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["system-proxy"], optional = true } # public
+rustls-pki-types = { version = "1", optional = true }
+rustls-webpki = { version = "0.103", features = ["aws-lc-rs"], optional = true }
+uuid = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 picky = { version = "=7.0.0-rc.31", features = ["time_conversion"], optional = true }
 base64 = { version = "0.22", optional = true }

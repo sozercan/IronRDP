@@ -3128,6 +3128,8 @@ dependencies = [
  "reqwest",
  "rstest",
  "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "smallvec",

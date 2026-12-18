@@ -423,3 +423,61 @@ async fn entra_redirected_connection_rejects_self_signed_target_certificate() {
     );
     server_task.await.expect("server task completed");
 }
+
+// oracle: RFC 5280 §4.1.2.5, §4.2.1.12 and §6.1, Microsoft Entra P2P device CN and tenant DC.
+#[tokio::test]
+async fn enrolled_peer_accepts_rotating_server_keys_only_for_the_same_signed_device() -> anyhow::Result<()> {
+    use ironrdp_client::entra::EntraPeer;
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, date_time_ymd};
+
+    const TENANT: &str = "0fe9ea0a-5d8c-4021-9d17-125a351ad833";
+    const DEVICE: &str = "ec81d6d1-93e1-4a7e-9770-2225115bcbef";
+    let mut signer = CertificateParams::default();
+    signer
+        .distinguished_name
+        .push(DnType::CommonName, "MS-Organization-P2P-Access");
+    let key = KeyPair::generate()?;
+    let root = signer.self_signed(&key)?;
+    let peer = EntraPeer::new(TENANT, DEVICE, root.der())?;
+    let request = EntraAuthorization::begin(
+        "8aa28d12-42ad-4ae8-8ed5-f8a593d77f63",
+        Url::parse("dev.example.client://auth")?,
+        RdpResource::HostName("pc".to_owned()),
+    )
+    .await?
+    .with_peer(peer.clone());
+    assert_eq!(
+        request.authorization_url().path(),
+        format!("/{TENANT}/oauth2/v2.0/authorize")
+    );
+
+    let issuer = Issuer::from_params(&signer, &key);
+    let mut leaf = CertificateParams::new(vec!["192.0.2.1".to_owned()])?;
+    leaf.distinguished_name.push(DnType::CommonName, DEVICE);
+    leaf.distinguished_name
+        .push(DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 25]), TENANT);
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let first = leaf.signed_by(&KeyPair::generate()?, &issuer)?;
+    peer.verify(first.der())?;
+    peer.verify(leaf.signed_by(&KeyPair::generate()?, &issuer)?.der())?;
+    assert!(EntraPeer::new(TENANT, TENANT, root.der())?.verify(first.der()).is_err());
+    assert!(EntraPeer::new(DEVICE, DEVICE, root.der())?.verify(first.der()).is_err());
+    let other = signer.self_signed(&KeyPair::generate()?)?;
+    assert!(
+        EntraPeer::new(TENANT, DEVICE, other.der())?
+            .verify(first.der())
+            .is_err()
+    );
+    let mut expired = leaf.clone();
+    expired.not_after = date_time_ymd(2001, 1, 1);
+    assert!(
+        peer.verify(expired.signed_by(&KeyPair::generate()?, &issuer)?.der())
+            .is_err()
+    );
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    assert!(
+        peer.verify(leaf.signed_by(&KeyPair::generate()?, &issuer)?.der())
+            .is_err()
+    );
+    Ok(())
+}

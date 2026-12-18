@@ -45,6 +45,8 @@ mod easy_print;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;
+#[cfg(feature = "entra-peer")]
+mod entra_peer;
 #[cfg(any(feature = "video", feature = "teams-webrtc"))]
 mod geometry;
 pub mod h264;

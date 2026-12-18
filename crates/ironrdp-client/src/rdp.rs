@@ -1468,7 +1468,8 @@ impl RdpClient {
             let stream = open();
             Box::pin(async move {
                 let (stream, addr) = stream.await?;
-                Ok((Box::new(stream) as DirectStream, addr))
+                let stream: DirectStream = Box::new(stream);
+                Ok((stream, addr))
             })
         }));
         self
@@ -4583,6 +4584,18 @@ where
     // The UDP transport presents the same server certificate, so it is validated the same way.
     let callback =
         redirection_certificate_callback(config).or_else(|| config.certificate_validation_callback().cloned());
+    // Entra joined PCs present a device identity rather than a DNS certificate.
+    // A configured peer is mandatory even when the platform accepts the certificate.
+    #[cfg(feature = "entra-peer")]
+    let peer = config.entra_auth.as_ref().and_then(|auth| auth.peer.as_ref());
+    #[cfg(feature = "entra-peer")]
+    let callback = if let Some(peer) = peer {
+        let peer = peer.clone();
+        let verify: ironrdp_tls::CertificateValidationCallback = Arc::new(move |der, _, _| peer.verify(der).is_ok());
+        Some(verify)
+    } else {
+        callback
+    };
     let tls_upgrade = if let Some(callback) = callback.clone() {
         ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
             initial_stream,
@@ -4600,6 +4613,16 @@ where
         .await
     };
     let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
+    #[cfg(feature = "entra-peer")]
+    if let Some(peer) = peer {
+        use x509_cert::der::Encode as _;
+
+        let der = tls_cert
+            .to_der()
+            .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?;
+        peer.verify(&der)
+            .map_err(|e| ironrdp_connector::reason_err!("Entra peer", "{e}"))?;
+    }
     check_target_certificate(config, || {
         use x509_cert::der::Encode as _;
 
