@@ -500,6 +500,19 @@ async fn enrolled_sign_in_rejects_another_account_or_token_for_another_request()
     let client = "8aa28d12-42ad-4ae8-8ed5-f8a593d77f63";
     let root = rcgen::generate_simple_self_signed(vec!["issuer.example".to_owned()])?;
     let peer = EntraPeer::new(tenant, "ec81d6d1-93e1-4a7e-9770-2225115bcbef", root.cert.der())?;
+    let renewable = EntraAuthorization::begin(
+        client,
+        Url::parse("dev.example.client://auth")?,
+        RdpResource::HostName("pc".to_owned()),
+    )
+    .await?
+    .with_refreshable_peer_account(peer.clone(), "alice@example.com");
+    assert!(
+        renewable
+            .authorization_url()
+            .query_pairs()
+            .any(|(k, v)| k == "scope" && v.split_ascii_whitespace().any(|scope| scope == "offline_access"))
+    );
     let request = EntraAuthorization::begin(
         client,
         Url::parse("dev.example.client://auth")?,
@@ -547,5 +560,90 @@ async fn enrolled_sign_in_rejects_another_account_or_token_for_another_request()
         invalid[key] = other;
         assert!(check(&invalid).is_err(), "must check {key}");
     }
+    Ok(())
+}
+
+// oracle: OAuth 2.0 §6, OpenID Connect Core §12.2 and MS-RDPBCGR §4.11.4.
+#[tokio::test]
+async fn renews_for_the_original_account_with_a_fresh_pop_key_and_rotates_credentials() -> anyhow::Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ironrdp_client::entra::EntraPeer;
+
+    let tenant = "0fe9ea0a-5d8c-4021-9d17-125a351ad833";
+    let client = "8aa28d12-42ad-4ae8-8ed5-f8a593d77f63";
+    let root = rcgen::generate_simple_self_signed(vec!["issuer.example".to_owned()])?;
+    let peer = EntraPeer::new(tenant, "ec81d6d1-93e1-4a7e-9770-2225115bcbef", root.cert.der())?;
+    let begin = || async {
+        let request = EntraAuthorization::begin(
+            client,
+            Url::parse("dev.example.client://auth")?,
+            RdpResource::HostName("pc".to_owned()),
+        )
+        .await?;
+        anyhow::Ok(request.with_refreshable_peer_account(peer.clone(), "alice@example.com"))
+    };
+    let first = begin().await?;
+    let nonce = first
+        .authorization_url()
+        .query_pairs()
+        .find(|(k, _)| k == "nonce")
+        .unwrap()
+        .1;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut claims = serde_json::json!({
+        "iss": format!("https://login.microsoftonline.com/{tenant}/v2.0"), "aud": client,
+        "nonce": nonce, "sub": "user", "nbf": now, "exp": now + 3600, "preferred_username": "alice@example.com"
+    });
+    let response = |claims: &serde_json::Value, replacement: Option<&str>| {
+        serde_json::json!({
+            "token_type": "pop", "access_token": "test-access", "expires_in": 3600,
+            "id_token": format!("header.{}.signature",URL_SAFE_NO_PAD.encode(claims.to_string())),
+            "refresh_token": replacement,
+        })
+        .to_string()
+    };
+    let fields = |form: &str| {
+        url::form_urlencoded::parse(form.as_bytes())
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let (form, auth) = first.__test_exchange(None, &response(&claims, Some("first+token")))?;
+    let mut auth = auth.expect("initial sign-in");
+    let credential = auth.take_refresh_credential().expect("issued credential");
+    assert!(auth.take_refresh_credential().is_none());
+    let profile = auth.profile_id().expect("verified subject");
+    let saved = Some((credential.as_str(), profile));
+    assert!(!format!("{auth:?}").contains("first+token"));
+    let mut absent_nonce = claims.clone();
+    absent_nonce.as_object_mut().unwrap().remove("nonce");
+    let (renewal, renewed) = begin()
+        .await?
+        .__test_exchange(saved, &response(&absent_nonce, Some("second")))?;
+    let params = fields(&renewal);
+    assert_eq!(params["grant_type"], "refresh_token");
+    assert_eq!(params["refresh_token"], "first+token");
+    assert_eq!(params["scope"], fields(&form)["scope"]);
+    assert_ne!(params["req_cnf"], fields(&form)["req_cnf"]);
+    assert!(!params.contains_key("code_verifier"));
+    let mut renewed = renewed.expect("renewed sign-in");
+    assert_eq!(renewed.profile_id(), Some(profile));
+    let next = renewed.take_refresh_credential().expect("rotated credential");
+    let (retry, retained) = begin()
+        .await?
+        .__test_exchange(Some((&next, profile)), &response(&claims, None))?;
+    assert_eq!(fields(&retry)["refresh_token"], "second");
+    assert!(retained.unwrap().take_refresh_credential().as_deref() == Some(&*next));
+    let missing_id = r#"{"token_type":"pop","access_token":"test-access","expires_in":3600}"#;
+    assert!(begin().await?.__test_exchange(saved, missing_id)?.1.is_none());
+    claims["nonce"] = serde_json::json!("wrong-nonce");
+    assert!(begin().await?.__test_exchange(saved, &response(&claims, None)).is_err());
+    absent_nonce["sub"] = serde_json::json!("another-subject");
+    assert!(
+        begin()
+            .await?
+            .__test_exchange(saved, &response(&absent_nonce, None))
+            .is_err()
+    );
     Ok(())
 }

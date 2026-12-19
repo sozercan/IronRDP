@@ -93,6 +93,29 @@ impl fmt::Debug for EntraAuthorization {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Grant<'a> {
+    Code(&'a str),
+    #[cfg(feature = "entra-peer")]
+    Refresh {
+        token: &'a str,
+        nonce: &'a str,
+        profile: &'a str,
+    },
+}
+
+#[cfg(feature = "entra-peer")]
+impl<'a> Grant<'a> {
+    fn refresh(credential: &'a str, profile: &'a str) -> anyhow::Result<Self> {
+        let (nonce, token) = credential.split_once('\n').context("invalid refresh credential")?;
+        ensure!(
+            !nonce.is_empty() && !token.is_empty() && !profile.is_empty(),
+            "incomplete refresh credential"
+        );
+        Ok(Self::Refresh { token, nonce, profile })
+    }
+}
+
 impl EntraAuthorization {
     /// Start an authorization-code flow for an RDP target.
     ///
@@ -162,13 +185,29 @@ impl EntraAuthorization {
     #[cfg(feature = "entra-peer")]
     #[must_use]
     pub fn with_peer_account(self, peer: EntraPeer, username: &str) -> Self {
+        self.bind_account(peer, username, false)
+    }
+
+    /// Also request offline access for a client with secure local credential storage.
+    /// The tenant can still require interactive authorization.
+    #[cfg(feature = "entra-peer")]
+    #[must_use]
+    pub fn with_refreshable_peer_account(self, peer: EntraPeer, username: &str) -> Self {
+        self.bind_account(peer, username, true)
+    }
+
+    #[cfg(feature = "entra-peer")]
+    fn bind_account(self, peer: EntraPeer, username: &str, offline: bool) -> Self {
         let mut request = self.with_peer(peer);
         let nonce = URL_SAFE_NO_PAD.encode(random::<[u8; 32]>());
         let original = request.authorization_url.clone();
         let pairs = original
             .query_pairs()
             .filter(|(key, _)| !matches!(key.as_ref(), "scope" | "nonce" | "login_hint"));
-        let scope = format!("{} openid profile", request.resource_uri);
+        let mut scope = format!("{} openid profile", request.resource_uri);
+        if offline {
+            scope.push_str(" offline_access");
+        }
         request
             .authorization_url
             .query_pairs_mut()
@@ -181,6 +220,7 @@ impl EntraAuthorization {
             username: username.to_owned(),
             nonce,
             scope,
+            offline,
         });
         request
     }
@@ -211,27 +251,69 @@ impl EntraAuthorization {
         ensure!(!code.is_empty(), "Entra authorization code is empty");
         ensure!(self.state == returned_state, "Entra authorization state did not match");
 
-        let req_cnf = self.key.req_cnf()?;
+        self.exchange(Grant::Code(code))
+            .await?
+            .context("Entra rejected the authorization code")
+    }
+
+    /// Renew an enrolled account using the opaque credential from [EntraAuthSession::take_refresh_credential].
+    /// A fresh PoP key binds the new access token to this connection attempt.
+    /// Return None when interactive sign-in is needed.
+    #[cfg(feature = "entra-peer")]
+    pub async fn try_refresh(self, credential: &str, profile: &str) -> anyhow::Result<Option<EntraAuthSession>> {
+        ensure!(
+            self.account.as_ref().is_some_and(|a| a.offline),
+            "offline access was not requested"
+        );
+        self.exchange(Grant::refresh(credential, profile)?).await
+    }
+
+    fn token_form(&self, grant: Grant<'_>) -> anyhow::Result<Zeroizing<String>> {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("client_id", &self.client_id)
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", code)
             .append_pair("scope", self.scope())
-            .append_pair("req_cnf", &req_cnf)
-            .append_pair("redirect_uri", self.redirect_uri.as_str())
-            .append_pair("code_verifier", &self.code_verifier);
-        let form_body = Zeroizing::new(form.finish());
+            .append_pair("req_cnf", &self.key.req_cnf()?)
+            .append_pair("redirect_uri", self.redirect_uri.as_str());
+        match grant {
+            Grant::Code(code) => form
+                .append_pair("grant_type", "authorization_code")
+                .append_pair("code", code)
+                .append_pair("code_verifier", &self.code_verifier),
+            #[cfg(feature = "entra-peer")]
+            Grant::Refresh { token, .. } => form
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", token),
+        };
+        Ok(Zeroizing::new(form.finish()))
+    }
 
+    async fn exchange(self, grant: Grant<'_>) -> anyhow::Result<Option<EntraAuthSession>> {
+        let form = self.token_form(grant)?;
         let response = self
             .http
             .post(format!("{}/oauth2/v2.0/token", self.authority))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(form_body.as_bytes().to_vec())
+            .body(form.as_bytes().to_vec())
             .send()
             .await
-            .context("send Entra authorization-code token request")?;
+            .context("send Entra token request")?;
+        #[cfg(feature = "entra-peer")]
+        if matches!(grant, Grant::Refresh { .. }) && matches!(response.status().as_u16(), 400 | 401 | 403) {
+            return Ok(None);
+        }
         let body = authority_response_body(response).await?;
-        let token: TokenResponse = serde_json::from_slice(&body).context("decode Entra token response")?;
+        self.finish_exchange(&body, grant)
+    }
+
+    fn finish_exchange(self, body: &[u8], grant: Grant<'_>) -> anyhow::Result<Option<EntraAuthSession>> {
+        let token: TokenResponse = serde_json::from_slice(body).context("decode Entra token response")?;
+        #[cfg(feature = "entra-peer")]
+        if matches!(grant, Grant::Refresh { .. })
+            && (token.id_token.is_none() || !token.token_type.eq_ignore_ascii_case("pop"))
+        {
+            // Ask for an interactive grant if renewal cannot establish both the identity and PoP.
+            return Ok(None);
+        }
         let expires_in = validate_token_response(&token, &self.resource_uri)?;
         #[cfg(feature = "entra-peer")]
         let profile_id = self
@@ -242,14 +324,32 @@ impl EntraAuthorization {
                     &self.authority,
                     &self.client_id,
                     token.id_token.as_deref().context("missing Entra ID token")?,
+                    grant,
                 )
             })
             .transpose()?;
+        #[cfg(feature = "entra-peer")]
+        let refresh_credential = self.account.as_ref().filter(|a| a.offline).and_then(|account| {
+            let (nonce, fallback) = match grant {
+                Grant::Code(_) => (account.nonce.as_str(), None),
+                Grant::Refresh { nonce, token, .. } => (nonce, Some(token)),
+            };
+            token
+                .refresh_token
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .or(fallback)
+                .map(|value| Zeroizing::new(format!("{nonce}\n{value}")))
+        });
+        #[cfg(not(feature = "entra-peer"))]
+        let _ = grant;
         let expires_at = tokio::time::Instant::now()
             .checked_add(expires_in)
             .context("Entra token lifetime is out of range")?;
 
-        Ok(EntraAuthSession {
+        Ok(Some(EntraAuthSession {
+            #[cfg(feature = "entra-peer")]
+            refresh_credential,
             access_token: Zeroizing::new(token.access_token.clone()),
             expires_at,
             http: self.http,
@@ -260,7 +360,7 @@ impl EntraAuthorization {
             peer: self.peer,
             #[cfg(feature = "entra-peer")]
             profile_id,
-        })
+        }))
     }
 }
 
@@ -274,6 +374,8 @@ pub struct EntraAuthSession {
     pub(crate) peer: Option<EntraPeer>,
     #[cfg(feature = "entra-peer")]
     profile_id: Option<String>,
+    #[cfg(feature = "entra-peer")]
+    refresh_credential: Option<Zeroizing<String>>,
     access_token: Zeroizing<String>,
     expires_at: tokio::time::Instant,
     http: reqwest::Client,
@@ -294,6 +396,13 @@ impl fmt::Debug for EntraAuthSession {
 }
 
 impl EntraAuthSession {
+    /// Move the opaque renewal credential into secure storage before sharing this session.
+    /// Replace the previous credential on success and never log it.
+    #[cfg(feature = "entra-peer")]
+    pub fn take_refresh_credential(&mut self) -> Option<Zeroizing<String>> {
+        self.refresh_credential.take()
+    }
+
     /// Stable identifier for the enrolled issuer and subject, scoped to the client application.
     /// Remember this after successful sign-in and compare it before reusing a local profile.
     #[cfg(feature = "entra-peer")]
@@ -343,6 +452,8 @@ impl EntraAuthSession {
             peer: None,
             #[cfg(feature = "entra-peer")]
             profile_id: None,
+            #[cfg(feature = "entra-peer")]
+            refresh_credential: None,
         })
     }
 
@@ -565,6 +676,8 @@ struct RdpAssertionClaims<'a> {
 #[derive(Deserialize)]
 struct TokenResponse {
     #[cfg(feature = "entra-peer")]
+    refresh_token: Option<String>,
+    #[cfg(feature = "entra-peer")]
     id_token: Option<String>,
     access_token: String,
     token_type: String,
@@ -577,6 +690,8 @@ impl Drop for TokenResponse {
         self.access_token.zeroize();
         #[cfg(feature = "entra-peer")]
         self.id_token.zeroize();
+        #[cfg(feature = "entra-peer")]
+        self.refresh_token.zeroize();
     }
 }
 
@@ -585,6 +700,7 @@ struct PeerAccount {
     username: String,
     nonce: String,
     scope: String,
+    offline: bool,
 }
 
 #[cfg(feature = "entra-peer")]
@@ -592,7 +708,7 @@ impl PeerAccount {
     // Only for an ID token received directly from the tenant's HTTPS token endpoint.
     // OpenID Connect Core §3.1.3.7 permits TLS issuer authentication in this code flow.
     // Never use a token from the browser callback or an external token cache here.
-    fn check(&self, authority: &str, client_id: &str, token: &str) -> anyhow::Result<String> {
+    fn check(&self, authority: &str, client_id: &str, token: &str, grant: Grant<'_>) -> anyhow::Result<String> {
         #[derive(Deserialize)]
         struct Claims {
             iss: String,
@@ -601,7 +717,7 @@ impl PeerAccount {
             sub: String,
             exp: u64,
             nbf: u64,
-            nonce: String,
+            nonce: Option<String>,
             preferred_username: String,
         }
         let (header, rest) = token.split_once('.').context("invalid Entra ID token")?;
@@ -621,7 +737,11 @@ impl PeerAccount {
                 && claims.nbf <= now.saturating_add(60)
                 && claims.nbf < claims.exp
                 && now < claims.exp
-                && claims.nonce == self.nonce,
+                && match grant {
+                    Grant::Code(_) => claims.nonce.as_deref() == Some(self.nonce.as_str()),
+                    // OpenID Connect Core §12.2 permits an absent nonce or the original one.
+                    Grant::Refresh { nonce, .. } => claims.nonce.as_deref().is_none_or(|n| n == nonce),
+                },
             "Entra ID token does not match this sign-in"
         );
         ensure!(
@@ -630,18 +750,40 @@ impl PeerAccount {
         );
         // Usernames can be reassigned. Only the issuer and subject identify the same account.
         let identity = format!("{}\0{}", claims.iss, claims.sub);
-        Ok(URL_SAFE_NO_PAD.encode(HashAlgorithm::SHA2_256.digest(identity.as_bytes())))
+        let id = URL_SAFE_NO_PAD.encode(HashAlgorithm::SHA2_256.digest(identity.as_bytes()));
+        if let Grant::Refresh { profile, .. } = grant {
+            ensure!(id == profile, "renewed Entra account differs from the saved profile");
+        }
+        Ok(id)
     }
 }
 
 #[cfg(all(feature = "__test", feature = "entra-peer"))]
 impl EntraAuthorization {
     #[doc(hidden)]
+    pub fn __test_exchange(
+        self,
+        refresh: Option<(&str, &str)>,
+        body: &str,
+    ) -> anyhow::Result<(String, Option<EntraAuthSession>)> {
+        let grant = match refresh {
+            Some((credential, profile)) => Grant::refresh(credential, profile)?,
+            None => Grant::Code("test-code"),
+        };
+        Ok((
+            self.token_form(grant)?.to_string(),
+            self.finish_exchange(body.as_bytes(), grant)?,
+        ))
+    }
+
+    #[doc(hidden)]
     pub fn __test_check_account(&self, token: &str) -> anyhow::Result<String> {
-        self.account
-            .as_ref()
-            .context("missing account")?
-            .check(&self.authority, &self.client_id, token)
+        self.account.as_ref().context("missing account")?.check(
+            &self.authority,
+            &self.client_id,
+            token,
+            Grant::Code(""),
+        )
     }
 }
 
