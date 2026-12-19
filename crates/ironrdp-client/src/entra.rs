@@ -72,6 +72,8 @@ pub struct EntraAuthorization {
     authority: String,
     #[cfg(feature = "entra-peer")]
     peer: Option<EntraPeer>,
+    #[cfg(feature = "entra-peer")]
+    account: Option<PeerAccount>,
     client_id: String,
     redirect_uri: Url,
     state: String,
@@ -132,6 +134,8 @@ impl EntraAuthorization {
             authority: AUTHORITY.to_owned(),
             #[cfg(feature = "entra-peer")]
             peer: None,
+            #[cfg(feature = "entra-peer")]
+            account: None,
             client_id: client_id.to_owned(),
             redirect_uri,
             state,
@@ -151,6 +155,42 @@ impl EntraAuthorization {
             .set_path(&format!("/{}/oauth2/v2.0/authorize", peer.tenant));
         self.peer = Some(peer);
         self
+    }
+
+    /// Bind the local profile to the username returned by the tenant during code exchange.
+    /// A login hint by itself does not prevent the user from choosing a different account.
+    #[cfg(feature = "entra-peer")]
+    #[must_use]
+    pub fn with_peer_account(self, peer: EntraPeer, username: &str) -> Self {
+        let mut request = self.with_peer(peer);
+        let nonce = URL_SAFE_NO_PAD.encode(random::<[u8; 32]>());
+        let original = request.authorization_url.clone();
+        let pairs = original
+            .query_pairs()
+            .filter(|(key, _)| !matches!(key.as_ref(), "scope" | "nonce" | "login_hint"));
+        let scope = format!("{} openid profile", request.resource_uri);
+        request
+            .authorization_url
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs)
+            .append_pair("scope", &scope)
+            .append_pair("nonce", &nonce)
+            .append_pair("login_hint", username);
+        request.account = Some(PeerAccount {
+            username: username.to_owned(),
+            nonce,
+            scope,
+        });
+        request
+    }
+
+    fn scope(&self) -> &str {
+        #[cfg(feature = "entra-peer")]
+        if let Some(account) = &self.account {
+            return &account.scope;
+        }
+        &self.resource_uri
     }
 
     /// Authorization URL for the embedding application to open in a system browser.
@@ -176,7 +216,7 @@ impl EntraAuthorization {
         form.append_pair("client_id", &self.client_id)
             .append_pair("grant_type", "authorization_code")
             .append_pair("code", code)
-            .append_pair("scope", &self.resource_uri)
+            .append_pair("scope", self.scope())
             .append_pair("req_cnf", &req_cnf)
             .append_pair("redirect_uri", self.redirect_uri.as_str())
             .append_pair("code_verifier", &self.code_verifier);
@@ -193,6 +233,18 @@ impl EntraAuthorization {
         let body = authority_response_body(response).await?;
         let token: TokenResponse = serde_json::from_slice(&body).context("decode Entra token response")?;
         let expires_in = validate_token_response(&token, &self.resource_uri)?;
+        #[cfg(feature = "entra-peer")]
+        let profile_id = self
+            .account
+            .as_ref()
+            .map(|account| {
+                account.check(
+                    &self.authority,
+                    &self.client_id,
+                    token.id_token.as_deref().context("missing Entra ID token")?,
+                )
+            })
+            .transpose()?;
         let expires_at = tokio::time::Instant::now()
             .checked_add(expires_in)
             .context("Entra token lifetime is out of range")?;
@@ -206,6 +258,8 @@ impl EntraAuthorization {
             authority: self.authority,
             #[cfg(feature = "entra-peer")]
             peer: self.peer,
+            #[cfg(feature = "entra-peer")]
+            profile_id,
         })
     }
 }
@@ -218,6 +272,8 @@ impl EntraAuthorization {
 pub struct EntraAuthSession {
     #[cfg(feature = "entra-peer")]
     pub(crate) peer: Option<EntraPeer>,
+    #[cfg(feature = "entra-peer")]
+    profile_id: Option<String>,
     access_token: Zeroizing<String>,
     expires_at: tokio::time::Instant,
     http: reqwest::Client,
@@ -238,6 +294,13 @@ impl fmt::Debug for EntraAuthSession {
 }
 
 impl EntraAuthSession {
+    /// Stable identifier for the enrolled issuer and subject, scoped to the client application.
+    /// Remember this after successful sign-in and compare it before reusing a local profile.
+    #[cfg(feature = "entra-peer")]
+    pub fn profile_id(&self) -> Option<&str> {
+        self.profile_id.as_deref()
+    }
+
     /// Construct an Entra RDS AAD session from a pre-acquired PoP access token, its remaining lifetime, and its signing key.
     pub fn from_pop_token(
         access_token: String,
@@ -278,6 +341,8 @@ impl EntraAuthSession {
             authority,
             #[cfg(feature = "entra-peer")]
             peer: None,
+            #[cfg(feature = "entra-peer")]
+            profile_id: None,
         })
     }
 
@@ -499,6 +564,8 @@ struct RdpAssertionClaims<'a> {
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    #[cfg(feature = "entra-peer")]
+    id_token: Option<String>,
     access_token: String,
     token_type: String,
     expires_in: u64,
@@ -508,6 +575,73 @@ struct TokenResponse {
 impl Drop for TokenResponse {
     fn drop(&mut self) {
         self.access_token.zeroize();
+        #[cfg(feature = "entra-peer")]
+        self.id_token.zeroize();
+    }
+}
+
+#[cfg(feature = "entra-peer")]
+struct PeerAccount {
+    username: String,
+    nonce: String,
+    scope: String,
+}
+
+#[cfg(feature = "entra-peer")]
+impl PeerAccount {
+    // Only for an ID token received directly from the tenant's HTTPS token endpoint.
+    // OpenID Connect Core §3.1.3.7 permits TLS issuer authentication in this code flow.
+    // Never use a token from the browser callback or an external token cache here.
+    fn check(&self, authority: &str, client_id: &str, token: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Claims {
+            iss: String,
+            aud: String,
+            azp: Option<String>,
+            sub: String,
+            exp: u64,
+            nbf: u64,
+            nonce: String,
+            preferred_username: String,
+        }
+        let (header, rest) = token.split_once('.').context("invalid Entra ID token")?;
+        let (payload, signature) = rest.split_once('.').context("invalid Entra ID token")?;
+        ensure!(
+            !header.is_empty() && !signature.is_empty() && !signature.contains('.'),
+            "invalid Entra ID token"
+        );
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload)?);
+        let claims: Claims = serde_json::from_slice(&bytes).context("invalid Entra ID claims")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        ensure!(
+            claims.iss == format!("{authority}/v2.0")
+                && claims.aud == client_id
+                && claims.azp.as_deref().is_none_or(|party| party == client_id)
+                && !claims.sub.is_empty()
+                && claims.nbf <= now.saturating_add(60)
+                && claims.nbf < claims.exp
+                && now < claims.exp
+                && claims.nonce == self.nonce,
+            "Entra ID token does not match this sign-in"
+        );
+        ensure!(
+            !self.username.is_empty() && claims.preferred_username.eq_ignore_ascii_case(&self.username),
+            "signed-in Entra account does not match the requested profile"
+        );
+        // Usernames can be reassigned. Only the issuer and subject identify the same account.
+        let identity = format!("{}\0{}", claims.iss, claims.sub);
+        Ok(URL_SAFE_NO_PAD.encode(HashAlgorithm::SHA2_256.digest(identity.as_bytes())))
+    }
+}
+
+#[cfg(all(feature = "__test", feature = "entra-peer"))]
+impl EntraAuthorization {
+    #[doc(hidden)]
+    pub fn __test_check_account(&self, token: &str) -> anyhow::Result<String> {
+        self.account
+            .as_ref()
+            .context("missing account")?
+            .check(&self.authority, &self.client_id, token)
     }
 }
 

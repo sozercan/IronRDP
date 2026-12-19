@@ -481,3 +481,64 @@ async fn enrolled_peer_accepts_rotating_server_keys_only_for_the_same_signed_dev
     );
     Ok(())
 }
+
+// oracle: OpenID Connect Core §3.1.3.7 and Microsoft Entra ID token claims reference.
+#[tokio::test]
+async fn enrolled_sign_in_rejects_another_account_or_token_for_another_request() -> anyhow::Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ironrdp_client::entra::EntraPeer;
+
+    let tenant = "0fe9ea0a-5d8c-4021-9d17-125a351ad833";
+    let client = "8aa28d12-42ad-4ae8-8ed5-f8a593d77f63";
+    let root = rcgen::generate_simple_self_signed(vec!["issuer.example".to_owned()])?;
+    let peer = EntraPeer::new(tenant, "ec81d6d1-93e1-4a7e-9770-2225115bcbef", root.cert.der())?;
+    let request = EntraAuthorization::begin(
+        client,
+        Url::parse("dev.example.client://auth")?,
+        RdpResource::HostName("pc".to_owned()),
+    )
+    .await?
+    .with_peer_account(peer, "alice@example.com");
+    let query = request
+        .authorization_url()
+        .query_pairs()
+        .into_owned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(query.get("login_hint").map(String::as_str), Some("alice@example.com"));
+    assert_eq!(
+        query.get("scope").map(String::as_str),
+        Some("ms-device-service://termsrv.wvd.microsoft.com/name/pc/user_impersonation openid profile")
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let claims = serde_json::json!({
+        "iss": format!("https://login.microsoftonline.com/{tenant}/v2.0"), "aud": client,
+        "nonce": query.get("nonce").expect("request nonce"), "sub": "user", "nbf": now,
+        "exp": now + 3600, "preferred_username": "Alice@example.com"
+    });
+    let check = |payload: &serde_json::Value| {
+        request.__test_check_account(&format!(
+            "header.{}.signature",
+            URL_SAFE_NO_PAD.encode(payload.to_string())
+        ))
+    };
+    let profile_id = check(&claims)?;
+    let mut later = claims.clone();
+    later["nbf"] = serde_json::json!(now + 5);
+    assert_eq!(check(&later)?, profile_id);
+    later["sub"] = serde_json::json!("different-user");
+    assert_ne!(check(&later)?, profile_id);
+    for (key, other) in [
+        ("nbf", serde_json::json!(now + 600)),
+        ("preferred_username", serde_json::json!("bob@example.com")),
+        ("nonce", serde_json::json!("stale")),
+        ("iss", serde_json::json!("https://example.com/v2.0")),
+        ("aud", serde_json::json!("another client")),
+        ("exp", serde_json::json!(now)),
+    ] {
+        let mut invalid = claims.clone();
+        invalid[key] = other;
+        assert!(check(&invalid).is_err(), "must check {key}");
+    }
+    Ok(())
+}
