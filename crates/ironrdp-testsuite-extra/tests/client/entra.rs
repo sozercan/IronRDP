@@ -459,7 +459,16 @@ async fn enrolled_peer_accepts_rotating_server_keys_only_for_the_same_signed_dev
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let first = leaf.signed_by(&KeyPair::generate()?, &issuer)?;
     peer.verify(first.der())?;
-    peer.verify(leaf.signed_by(&KeyPair::generate()?, &issuer)?.der())?;
+    let renewed = leaf.signed_by(&KeyPair::generate()?, &issuer)?;
+    peer.verify(renewed.der())?;
+
+    // oracle: An exact leaf pin authenticates only that certificate, even across renewal by the same CA.
+    let pinned = EntraPeer::from_pinned_server(first.der())?;
+    assert_eq!(pinned.tenant_id().to_string(), TENANT);
+    assert_eq!(pinned.device_id().to_string(), DEVICE);
+    pinned.verify(first.der())?;
+    assert!(pinned.verify(renewed.der()).is_err());
+    assert!(EntraPeer::from_pinned_server(root.der()).is_err());
     assert!(EntraPeer::new(TENANT, TENANT, root.der())?.verify(first.der()).is_err());
     assert!(EntraPeer::new(DEVICE, DEVICE, root.der())?.verify(first.der()).is_err());
     let other = signer.self_signed(&KeyPair::generate()?)?;
@@ -470,15 +479,13 @@ async fn enrolled_peer_accepts_rotating_server_keys_only_for_the_same_signed_dev
     );
     let mut expired = leaf.clone();
     expired.not_after = date_time_ymd(2001, 1, 1);
-    assert!(
-        peer.verify(expired.signed_by(&KeyPair::generate()?, &issuer)?.der())
-            .is_err()
-    );
+    let expired = expired.signed_by(&KeyPair::generate()?, &issuer)?;
+    assert!(peer.verify(expired.der()).is_err());
+    assert!(EntraPeer::from_pinned_server(expired.der()).is_err());
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    assert!(
-        peer.verify(leaf.signed_by(&KeyPair::generate()?, &issuer)?.der())
-            .is_err()
-    );
+    let client = leaf.signed_by(&KeyPair::generate()?, &issuer)?;
+    assert!(peer.verify(client.der()).is_err());
+    assert!(EntraPeer::from_pinned_server(client.der()).is_err());
     Ok(())
 }
 
