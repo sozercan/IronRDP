@@ -574,16 +574,20 @@ async fn renews_for_the_original_account_with_a_fresh_pop_key_and_rotates_creden
     let client = "8aa28d12-42ad-4ae8-8ed5-f8a593d77f63";
     let root = rcgen::generate_simple_self_signed(vec!["issuer.example".to_owned()])?;
     let peer = EntraPeer::new(tenant, "ec81d6d1-93e1-4a7e-9770-2225115bcbef", root.cert.der())?;
+    // oracle: spec RFC 6749 §3.1.2.3 and §4.1.3, exact registered URI in both requests.
+    let redirect = "msauth.dev.example.Client://auth";
     let begin = || async {
-        let request = EntraAuthorization::begin(
-            client,
-            Url::parse("dev.example.client://auth")?,
-            RdpResource::HostName("pc".to_owned()),
-        )
-        .await?;
+        let request =
+            EntraAuthorization::begin_with_redirect_uri(client, redirect, RdpResource::HostName("pc".to_owned()))
+                .await?;
         anyhow::Ok(request.with_refreshable_peer_account(peer.clone(), "alice@example.com"))
     };
     let first = begin().await?;
+    let registered = first
+        .authorization_url()
+        .query_pairs()
+        .find(|(key, _)| key == "redirect_uri");
+    assert_eq!(registered.map(|(_, value)| value).as_deref(), Some(redirect));
     let nonce = first
         .authorization_url()
         .query_pairs()
@@ -609,6 +613,7 @@ async fn renews_for_the_original_account_with_a_fresh_pop_key_and_rotates_creden
             .collect::<std::collections::HashMap<_, _>>()
     };
     let (form, auth) = first.__test_exchange(None, &response(&claims, Some("first+token")))?;
+    assert_eq!(fields(&form)["redirect_uri"], redirect);
     let mut auth = auth.expect("initial sign-in");
     let credential = auth.take_refresh_credential().expect("issued credential");
     assert!(auth.take_refresh_credential().is_none());
@@ -621,6 +626,7 @@ async fn renews_for_the_original_account_with_a_fresh_pop_key_and_rotates_creden
         .await?
         .__test_exchange(saved, &response(&absent_nonce, Some("second")))?;
     let params = fields(&renewal);
+    assert_eq!(params["redirect_uri"], redirect);
     assert_eq!(params["grant_type"], "refresh_token");
     assert_eq!(params["refresh_token"], "first+token");
     assert_eq!(params["scope"], fields(&form)["scope"]);

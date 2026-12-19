@@ -75,7 +75,7 @@ pub struct EntraAuthorization {
     #[cfg(feature = "entra-peer")]
     account: Option<PeerAccount>,
     client_id: String,
-    redirect_uri: Url,
+    redirect_uri: String,
     state: String,
     code_verifier: Zeroizing<String>,
     resource_uri: String,
@@ -125,9 +125,28 @@ impl EntraAuthorization {
     ///
     /// Key generation runs on Tokio's blocking pool.
     pub async fn begin(client_id: &str, redirect_uri: Url, resource: RdpResource) -> anyhow::Result<Self> {
+        Self::begin_with_redirect_uri(client_id, redirect_uri.as_str(), resource).await
+    }
+
+    /// Start an [authorization request] with the exact registered redirect URI.
+    ///
+    /// Use this instead of [Self::begin] when parsing the URI as a [Url] would change its spelling.
+    /// The [token request] sends the same value.
+    ///
+    /// [authorization request]: https://www.rfc-editor.org/rfc/rfc6749#section-3.1.2.3
+    /// [token request]: https://www.rfc-editor.org/rfc/rfc6749#section-4.1.3
+    pub async fn begin_with_redirect_uri(
+        client_id: &str,
+        redirect_uri: &str,
+        resource: RdpResource,
+    ) -> anyhow::Result<Self> {
         ensure!(!client_id.is_empty(), "Entra client ID is empty");
         ensure!(
-            redirect_uri.fragment().is_none(),
+            !redirect_uri.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "invalid Entra redirect URI"
+        );
+        ensure!(
+            Url::parse(redirect_uri)?.fragment().is_none(),
             "Entra redirect URI must not contain a fragment"
         );
         let resource_uri = resource.uri()?;
@@ -145,7 +164,7 @@ impl EntraAuthorization {
             .append_pair("response_type", "code")
             .append_pair("response_mode", "form_post")
             .append_pair("scope", &resource_uri)
-            .append_pair("redirect_uri", redirect_uri.as_str())
+            .append_pair("redirect_uri", redirect_uri)
             .append_pair("state", &state)
             .append_pair("code_challenge", &code_challenge)
             .append_pair("code_challenge_method", "S256");
@@ -160,7 +179,7 @@ impl EntraAuthorization {
             #[cfg(feature = "entra-peer")]
             account: None,
             client_id: client_id.to_owned(),
-            redirect_uri,
+            redirect_uri: redirect_uri.to_owned(),
             state,
             code_verifier,
             resource_uri,
