@@ -267,9 +267,10 @@ fn periods_stay_within_the_buffer_and_the_drift_correction_bound() {
     });
 }
 
-// oracle: regression, a 150 ms stall followed by a burst left interactive audio behind for over 20 seconds.
+// oracle: regression, the 150 ms burst that ended a stall was cut back to the 60 ms target, dropping 90 ms of speech
+// after every stall of a relayed call. The target now grows to keep the burst and returns once the connection calms.
 #[test]
-fn interactive_playback_recovers_on_the_first_period_after_a_stall() {
+fn interactive_playback_keeps_the_burst_that_ends_a_stall() {
     let mut controller = PlayoutController::new(RATE, Duration::from_millis(60));
     // Keep the start of a sound buffered while the device opens.
     assert!(matches!(
@@ -281,8 +282,8 @@ fn interactive_playback_recovers_on_the_first_period_after_a_stall() {
     let Period::Play { skip, consume } = controller.next_period(7_200, PERIOD) else {
         panic!("expected playback to resume");
     };
-    assert_eq!(consume, PERIOD);
-    assert!((controller.target() - PERIOD..=controller.target()).contains(&(7_200 - skip - consume)));
+    assert_eq!((skip, consume), (0, PERIOD));
+    assert!(7_200 <= controller.target());
 }
 
 // oracle: regression, trimming two 46 ms blocks on resume starved the device when the next block was 8 ms late.
@@ -313,6 +314,7 @@ struct Link {
     arrivals: Vec<usize>,
     now: usize,
     underruns: usize,
+    skipped: usize,
 }
 
 impl Link {
@@ -328,6 +330,7 @@ impl Link {
             arrivals: Vec::new(),
             now: 0,
             underruns: 0,
+            skipped: 0,
         }
     }
 
@@ -351,7 +354,10 @@ impl Link {
         self.buffered += arrived * Self::BLOCK;
         match self.controller.next_period(self.buffered, Self::CALLBACK) {
             Period::Silence => {}
-            Period::Play { skip, consume } => self.buffered -= skip + consume,
+            Period::Play { skip, consume } => {
+                self.buffered -= skip + consume;
+                self.skipped += skip;
+            }
             Period::Underrun { consume } => {
                 self.buffered -= consume;
                 self.underruns += 1;
@@ -376,6 +382,26 @@ fn jitter(max_ms: usize) -> impl FnMut(usize) -> usize {
         state ^= state << 17;
         usize::try_from(state % (u64::try_from(max_ms).unwrap() * 48 + 1)).unwrap()
     }
+}
+
+// oracle: regression, a relayed call stalled for about 350 ms and let one block through part way. The target grew by
+// the silence before that block only, and the burst that ended the stall was cut back to it, dropping 160 ms of speech.
+#[test]
+fn stall_that_lets_one_block_through_keeps_the_burst_that_ends_it() {
+    let mut link = Link::new(60);
+    link.play(40, |_| 0);
+    let (underruns, skipped) = (link.underruns, link.skipped);
+
+    link.play(40, |index| match index {
+        10 => 200 * 48,
+        11 => 350 * 48,
+        _ => 0,
+    });
+
+    // The block that got through is played on its own, so the stall starves the device twice.
+    assert_eq!(link.underruns, underruns + 2);
+    assert_eq!(link.skipped, skipped, "late audio was discarded");
+    assert!(300 * 48 < link.controller.target());
 }
 
 // oracle: regression, blocks up to 70 ms late through a relay starved a 60 ms buffer several times a second for a
@@ -407,9 +433,12 @@ fn target_stops_growing_at_the_adaptive_limit() {
     let limit = PlayoutController::new(RATE, Duration::from_millis(400)).target();
 
     // The connection stalls for 390 ms every two seconds.
-    link.play(30_000 / 46, |index| if index % 43 == 42 { 390 * 48 } else { 0 });
+    for _ in 0..15 {
+        link.play(43, |index| if index == 42 { 390 * 48 } else { 0 });
+        assert!(link.controller.target() <= limit);
+    }
 
-    assert_eq!(link.controller.target(), limit);
+    assert!(limit - limit / 8 < link.controller.target());
 }
 
 // oracle: mutant end of a sound mistaken for a late block, raising latency after every notification

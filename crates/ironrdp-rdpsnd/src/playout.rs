@@ -12,11 +12,12 @@
 //!   lagging behind video for the rest of the session. Audio already buffered when playback starts
 //!   (for example while the device was opening) is played rather than discarded, and drift
 //!   correction drains it.
-//!   Below 100 ms, a burst outside the tolerance band after an underrun is trimmed to leave the
-//!   target queued after the first device period, keeping a cushion for the next wave block;
+//!   Below 100 ms, a burst outside the tolerance band that the target cannot grow to keep is
+//!   trimmed after an underrun to leave the target queued after the first device period, keeping a
+//!   cushion for the next wave block;
 //! - it adapts the target to the connection. The configured latency is a floor: when blocks arrive
-//!   late enough to starve the device, the target grows by how long the device went without audio,
-//!   up to [`MAX_ADAPTIVE_TARGET`], and it shrinks again while the buffer keeps unused headroom.
+//!   late enough to starve the device, the target grows to keep the burst that ends the stall, up
+//!   to [`MAX_ADAPTIVE_TARGET`], and it shrinks again while the buffer keeps unused headroom.
 //!   An underrun followed by a longer silence is the end of a sound and leaves the target alone.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
@@ -73,7 +74,7 @@ pub struct PlayoutController {
     min_tolerance: usize,
     /// Smallest backlog allowed above the tolerance band before it is discarded, in frames.
     min_backlog: usize,
-    /// Frames the device asked for since an underrun emptied the buffer, until audio arrives again.
+    /// Frames of silence since an underrun, until playback resumes.
     starved: Option<usize>,
     /// Frames played in the current adaptation window, and the deepest a period left the buffer
     /// below its smoothed level in it.
@@ -145,15 +146,20 @@ impl PlayoutController {
         self.resync_level = target + self.tolerance + target.max(self.min_backlog);
     }
 
-    /// Grows the target after the device went `starved` frames without audio.
+    /// Grows the target when playback resumes after `silent` frames of silence with `buffered`
+    /// frames queued.
     ///
-    /// A gap longer than the largest target is the end of a sound or a stalled connection, which
-    /// no buffer of that size would have bridged.
-    fn grow(&mut self, starved: usize) {
-        if self.limit <= self.target || self.limit < starved {
+    /// Audio that was held up arrives in a burst, so what is queued beyond the target is how much
+    /// more buffer would have kept the device playing. The target grows to keep that burst rather
+    /// than discard it. A sender that paused leaves no burst. A gap longer than the largest
+    /// target is the end of a sound or a stalled connection, which no buffer of that size would
+    /// have bridged.
+    fn grow(&mut self, silent: usize, buffered: usize) {
+        let late = buffered.saturating_sub(self.target);
+        if self.limit <= self.target || self.limit < silent || late == 0 {
             return;
         }
-        let step = starved.saturating_add(self.min_tolerance);
+        let step = late.saturating_add(self.min_tolerance);
         self.retarget(self.target.saturating_add(step).min(self.limit));
         self.window_played = 0;
         self.window_dip = 0;
@@ -202,14 +208,6 @@ impl PlayoutController {
     /// The returned frame counts never exceed `buffered`.
     pub fn next_period(&mut self, buffered: usize, requested: usize) -> Period {
         if self.is_buffering() {
-            if let Some(starved) = self.starved {
-                if buffered == 0 {
-                    self.starved = Some(starved.saturating_add(requested));
-                } else {
-                    self.starved = None;
-                    self.grow(starved);
-                }
-            }
             if buffered < self.target.max(requested) {
                 // A sound shorter than the target never fills the buffer: play what arrived once
                 // nothing more has come for as long as the target.
@@ -220,8 +218,14 @@ impl PlayoutController {
                 }
                 self.buffering_level = buffered;
                 if buffered == 0 || self.buffering_stalled < self.target {
+                    if let Some(silent) = self.starved.as_mut() {
+                        *silent = silent.saturating_add(requested);
+                    }
                     return Period::Silence;
                 }
+            }
+            if let Some(silent) = self.starved.take() {
+                self.grow(silent, buffered);
             }
             self.buffering_level = 0;
             self.buffering_stalled = 0;
