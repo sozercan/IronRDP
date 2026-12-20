@@ -7,7 +7,7 @@
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -24,7 +24,7 @@ use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
 pub use ironrdp_rdpsnd_native::{AudioDeviceInfo, Direction, list_devices};
 use ironrdp_rdpsnd_native::{CaptureStopSignal, DeviceSelector, RdpeaiCaptureBackend};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::rdp::{DvcInstanceMessages, RdpInputEvent, RdpInputSender};
 
@@ -318,25 +318,40 @@ fn run_capture(
     let input = sender.clone();
     let current = Arc::clone(open);
     let pending = Arc::clone(&reply);
+    // A microphone that Windows hears nothing from is otherwise indistinguishable from a silent one.
+    let counts = Arc::new(PacketCounts::default());
+    let counted = Arc::clone(&counts);
     let mut client = RdpeaiClient::new(backend, control)
         .with_ordered_replies()
         .with_packet_uplink(Box::new(move |id, messages| {
             // Discard samples that could overtake a confirmation or fill the shared input queue.
-            let Ok(reply) = pending.try_lock() else { return Ok(()) };
+            let Ok(reply) = pending.try_lock() else {
+                counted.held.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
             if reply.is_some() || !current.load(Ordering::Acquire) {
+                counted.held.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             let Ok(slot) = Arc::clone(&packets).try_acquire_owned() else {
+                counted.busy.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
             let deadline = Instant::now() + Duration::from_millis(60);
             let open = Arc::clone(&current);
+            let sent = Arc::clone(&counted);
             input
                 .try_send_dvc(id, messages, move || {
                     drop(slot);
-                    open.load(Ordering::Acquire) && Instant::now() < deadline
+                    let fresh = open.load(Ordering::Acquire) && Instant::now() < deadline;
+                    let count = if fresh { &sent.sent } else { &sent.expired };
+                    count.fetch_add(1, Ordering::Relaxed);
+                    fresh
                 })
-                .map_err(|_| pdu_other_err!("send audio input messages to the event loop"))
+                .map_err(|_| {
+                    counted.refused.fetch_add(1, Ordering::Relaxed);
+                    pdu_other_err!("send audio input messages to the event loop")
+                })
         }));
 
     client.start(channel_id)?;
@@ -354,11 +369,42 @@ fn run_capture(
         drop(pending);
         if let Err(error) = result {
             client.close(channel_id);
+            counts.report();
             return Err(error);
         }
     }
     client.close(channel_id);
+    counts.report();
     Ok(())
+}
+
+/// What became of the packets one microphone channel captured.
+#[derive(Default)]
+struct PacketCounts {
+    /// Written to the connection.
+    sent: AtomicU64,
+    /// Waited in the input queue past their deadline.
+    expired: AtomicU64,
+    /// Captured while four earlier packets were still queued.
+    busy: AtomicU64,
+    /// Captured while a control reply was waiting to be queued, or after the channel closed.
+    held: AtomicU64,
+    /// Refused by a full input queue.
+    refused: AtomicU64,
+}
+
+impl PacketCounts {
+    fn report(&self) {
+        let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        debug!(
+            sent = load(&self.sent),
+            expired = load(&self.expired),
+            busy = load(&self.busy),
+            held = load(&self.held),
+            refused = load(&self.refused),
+            "Microphone packets"
+        );
+    }
 }
 
 #[cfg(feature = "__test")]

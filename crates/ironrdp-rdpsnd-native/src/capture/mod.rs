@@ -74,6 +74,9 @@ struct SinkState {
     source: StreamConfig,
     target: StreamConfig,
     converter: Option<convert::Converter>,
+    /// Packets handed to the sink and the loudest sample in them, for the log line when capture stops.
+    packets: u64,
+    peak: u16,
 }
 
 fn stream_config(format: &AudioFormat) -> StreamConfig {
@@ -375,6 +378,8 @@ impl RdpeaiCaptureHandler for RdpeaiCaptureBackend {
                 source: stream_config(capture_format),
                 target: stream_config(encode_format),
                 converter: None,
+                packets: 0,
+                peak: 0,
             };
             if let Err(reason) = state.set_layout(state.source.clone(), state.target.clone()) {
                 warn!(?capture_format, ?encode_format, reason, "Refusing capture open");
@@ -542,7 +547,13 @@ fn run_capture(
         );
         drop(stream);
     }
-    debug!("AUDIO_INPUT capture stream stopped");
+    // A peak of zero means the device delivered silence, as it does without microphone access.
+    let (packets, peak) = sink_state
+        .lock()
+        .ok()
+        .and_then(|state| state.as_ref().map(|state| (state.packets, state.peak)))
+        .unwrap_or_default();
+    debug!(packets, peak, "AUDIO_INPUT capture stream stopped");
 }
 
 fn start_input_stream<S: StreamTrait>(
@@ -673,7 +684,8 @@ fn push_samples(
     let Some(state) = guard.as_mut() else {
         return;
     };
-    let submit = |sample| {
+    let submit = |sample: i16| {
+        state.peak = state.peak.max(sample.unsigned_abs());
         state.pcm.push(sample);
         if state.pcm.len() == state.packet_size / 2 {
             let mut packet = Vec::with_capacity(state.packet_size);
@@ -687,6 +699,7 @@ fn push_samples(
             state.pcm.clear();
             // A compressed block may span more than one capture packet.
             if !packet.is_empty() && !stop_requested.is_requested() {
+                state.packets += 1;
                 (state.sink)(packet);
             }
         }
@@ -786,6 +799,8 @@ mod tests {
             source: stream_config(&pcm_format(1, 16_000, 16)),
             target: stream_config(&pcm_format(1, 16_000, 16)),
             converter: None,
+            packets: 0,
+            peak: 0,
             pcm: Vec::with_capacity(2),
         }));
         (state, rx)
@@ -981,6 +996,8 @@ mod tests {
             source: source.clone(),
             target: target.clone(),
             converter: None,
+            packets: 0,
+            peak: 0,
             pcm: Vec::new(),
         };
         state.set_layout(source, target).unwrap();
@@ -1011,6 +1028,8 @@ mod tests {
             source: config.clone(),
             target: config,
             converter: None,
+            packets: 0,
+            peak: 0,
             pcm: Vec::new(),
         });
         let stop = backend.stop_signal();
@@ -1042,6 +1061,8 @@ mod tests {
             source: source.clone(),
             target: source,
             converter: None,
+            packets: 0,
+            peak: 0,
             pcm: Vec::new(),
         });
         let stop = backend.stop_signal();
@@ -1107,6 +1128,8 @@ mod tests {
             source: stream_config(&pcm_format(1, 16_000, 16)),
             target: stream_config(&pcm_format(1, 16_000, 16)),
             converter: None,
+            packets: 0,
+            peak: 0,
             pcm: Vec::new(),
         });
         let (started_tx, started_rx) = mpsc::sync_channel(1);
