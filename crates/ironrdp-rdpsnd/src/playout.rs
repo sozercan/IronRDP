@@ -18,7 +18,8 @@
 //! - it adapts the target to the connection. The configured latency is a floor: when blocks arrive
 //!   late enough to starve the device, the target grows to keep the burst that ends the stall, up
 //!   to [`MAX_ADAPTIVE_TARGET`], and it shrinks again while the buffer keeps unused headroom.
-//!   An underrun followed by a longer silence is the end of a sound and leaves the target alone.
+//!   An underrun followed by a longer silence is the end of a sound and leaves the target alone,
+//!   and so does the first second of a stream, when the sender's own start-up burst arrives.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -39,6 +40,11 @@ const DRIFT_CORRECTION_DIVISOR: usize = 200;
 ///
 /// A configured latency above this value is kept as is and never adapted.
 pub const MAX_ADAPTIVE_TARGET: Duration = Duration::from_millis(400);
+
+/// Device time at the start of a stream during which the target does not grow.
+///
+/// A sender starts a sound with a pause and a burst that say nothing about the connection.
+const SETTLING_TIME: Duration = Duration::from_secs(1);
 
 /// Playing time observed before a grown target is reduced.
 const ADAPTATION_WINDOW: Duration = Duration::from_secs(10);
@@ -76,6 +82,8 @@ pub struct PlayoutController {
     min_backlog: usize,
     /// Frames of silence since an underrun, until playback resumes.
     starved: Option<usize>,
+    /// Frames of device time left before the target may grow.
+    settling: usize,
     /// Frames played in the current adaptation window, and the deepest a period left the buffer
     /// below its smoothed level in it.
     window_played: usize,
@@ -122,6 +130,7 @@ impl PlayoutController {
             min_tolerance: frames(Duration::from_millis(10)),
             min_backlog: frames(Duration::from_millis(200)),
             starved: None,
+            settling: frames(SETTLING_TIME),
             window_played: 0,
             window_dip: 0,
             window: frames(ADAPTATION_WINDOW).max(1),
@@ -156,7 +165,7 @@ impl PlayoutController {
     /// have bridged.
     fn grow(&mut self, silent: usize, buffered: usize) {
         let late = buffered.saturating_sub(self.target);
-        if self.limit <= self.target || self.limit < silent || late == 0 {
+        if self.limit <= self.target || self.limit < silent || late == 0 || self.settling != 0 {
             return;
         }
         let step = late.saturating_add(self.min_tolerance);
@@ -207,6 +216,7 @@ impl PlayoutController {
     ///
     /// The returned frame counts never exceed `buffered`.
     pub fn next_period(&mut self, buffered: usize, requested: usize) -> Period {
+        self.settling = self.settling.saturating_sub(requested);
         if self.is_buffering() {
             if buffered < self.target.max(requested) {
                 // A sound shorter than the target never fills the buffer: play what arrived once

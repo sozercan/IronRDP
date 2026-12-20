@@ -267,16 +267,38 @@ fn periods_stay_within_the_buffer_and_the_drift_correction_bound() {
     });
 }
 
-// oracle: regression, the 150 ms burst that ended a stall was cut back to the 60 ms target, dropping 90 ms of speech
-// after every stall of a relayed call. The target now grows to keep the burst and returns once the connection calms.
+// oracle: regression, a 150 ms stall followed by a burst left interactive audio behind for over 20 seconds. A stream
+// starts with such a burst whatever the connection is like, so its first second still trims it.
 #[test]
-fn interactive_playback_keeps_the_burst_that_ends_a_stall() {
+fn interactive_playback_recovers_on_the_first_period_after_a_stall_at_the_start() {
     let mut controller = PlayoutController::new(RATE, Duration::from_millis(60));
     // Keep the start of a sound buffered while the device opens.
     assert!(matches!(
         controller.next_period(7_200, PERIOD),
         Period::Play { skip: 0, .. }
     ));
+    assert_eq!(controller.next_period(0, PERIOD), Period::Underrun { consume: 0 });
+
+    let Period::Play { skip, consume } = controller.next_period(7_200, PERIOD) else {
+        panic!("expected playback to resume");
+    };
+    assert_eq!(consume, PERIOD);
+    assert_eq!(controller.target(), 2_880);
+    assert!((controller.target() - PERIOD..=controller.target()).contains(&(7_200 - skip - consume)));
+}
+
+// oracle: regression, the 150 ms burst that ended a stall was cut back to the 60 ms target, dropping 90 ms of speech
+// after every stall of a relayed call. The target now grows to keep the burst and returns once the connection calms.
+#[test]
+fn interactive_playback_keeps_the_burst_that_ends_a_stall() {
+    let mut controller = PlayoutController::new(RATE, Duration::from_millis(60));
+    // A second of steady playback ends the settling time.
+    for _ in 0..=48_000 / PERIOD {
+        assert!(matches!(
+            controller.next_period(2_880 + PERIOD, PERIOD),
+            Period::Play { skip: 0, .. }
+        ));
+    }
     assert_eq!(controller.next_period(0, PERIOD), Period::Underrun { consume: 0 });
 
     let Period::Play { skip, consume } = controller.next_period(7_200, PERIOD) else {

@@ -635,13 +635,23 @@ impl RdpsndClientHandler for RdpsndBackend {
     }
 
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
-        if self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| !stream.format.matches_for_negotiation(format))
+        if let Some(stream) = self.stream.as_mut()
+            && !stream.format.matches_for_negotiation(format)
         {
             debug!(?format, "New audio format");
-            self.close();
+            // The device plays decoded samples, so a codec change that keeps the sample rate and
+            // channels only needs another decoder. Reopening would drop what is buffered and
+            // stall the caller while the device closes, which Windows triggers twice at the
+            // start of a sound as it steps through its codecs.
+            let same_layout =
+                stream.channels == usize::from(format.n_channels) && stream.sample_rate == format.n_samples_per_sec;
+            match Decoder::new(format) {
+                Ok(decoder) if same_layout => {
+                    stream.decoder = decoder;
+                    stream.format = format.clone();
+                }
+                _ => self.close(),
+            }
         }
 
         if self.stream.is_none() {
