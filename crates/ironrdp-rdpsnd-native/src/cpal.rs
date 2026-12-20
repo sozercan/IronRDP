@@ -228,6 +228,8 @@ struct StreamShared {
     /// Frames discarded to cut a backlog, and underruns, counted by the device callback.
     skipped_frames: AtomicU64,
     underruns: AtomicU64,
+    /// Latency target the device callback currently keeps buffered, in frames.
+    target_frames: AtomicU64,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
     /// Delay between the device callback and the moment its samples reach the speaker.
@@ -344,7 +346,10 @@ impl Playout {
         let requested = data.len() / channels;
         let buffered = self.consumer.occupied_len() / channels;
 
-        match self.controller.next_period(buffered, requested) {
+        let period = self.controller.next_period(buffered, requested);
+        let target = u64::try_from(self.controller.target()).unwrap_or(u64::MAX);
+        self.shared.target_frames.store(target, Ordering::Relaxed);
+        match period {
             Period::Silence => data.fill(0),
             Period::Play { skip, consume } => {
                 if skip != 0 {
@@ -473,6 +478,7 @@ impl RdpsndBackend {
             device_lost: AtomicBool::new(false),
             skipped_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            target_frames: AtomicU64::new(0),
             session_volume: AtomicBool::new(false),
             device_latency_us: AtomicU64::new(0),
         });
@@ -763,7 +769,7 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
             }
         }
 
-        let (mut skipped_frames, mut underruns) = (0, 0);
+        let (mut skipped_frames, mut underruns, mut target_frames) = (0, 0, 0);
         device::watch_device(
             active,
             Direction::Output,
@@ -771,17 +777,19 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
             &shared.ended,
             &shared.device_lost,
             || {
-                let (skipped_now, underruns_now) = (
+                let (skipped_now, underruns_now, target_now) = (
                     shared.skipped_frames.load(Ordering::Relaxed),
                     shared.underruns.load(Ordering::Relaxed),
+                    shared.target_frames.load(Ordering::Relaxed),
                 );
-                if skipped_now != skipped_frames || underruns_now != underruns {
+                if skipped_now != skipped_frames || underruns_now != underruns || target_now != target_frames {
                     debug!(
                         skipped_frames = skipped_now - skipped_frames,
                         underruns = underruns_now - underruns,
+                        target_ms = target_now * 1_000 / u64::from(config.sample_rate.max(1)),
                         "Playback buffer corrections"
                     );
-                    (skipped_frames, underruns) = (skipped_now, underruns_now);
+                    (skipped_frames, underruns, target_frames) = (skipped_now, underruns_now, target_now);
                 }
                 if shared.volume_changed.swap(false, Ordering::Relaxed) {
                     #[cfg(windows)]

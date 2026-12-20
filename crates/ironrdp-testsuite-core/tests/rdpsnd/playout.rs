@@ -53,7 +53,9 @@ fn underrun_plays_what_is_left_then_rebuffers() {
     assert!(controller.is_buffering());
     // Playback resumes only once the target is buffered again.
     assert_eq!(controller.next_period(2_000, PERIOD), Period::Silence);
-    assert!(matches!(controller.next_period(4_800, PERIOD), Period::Play { .. }));
+    let target = controller.target();
+    assert_eq!(controller.next_period(target - 1, PERIOD), Period::Silence);
+    assert!(matches!(controller.next_period(target, PERIOD), Period::Play { .. }));
 }
 
 // oracle: mutant short sounds held back until more audio arrives
@@ -300,4 +302,170 @@ fn interactive_playback_keeps_enough_audio_for_the_next_block_after_rebuffering(
         };
         buffered -= skip + consume;
     }
+}
+
+/// A device fed by wave blocks over an ordered stream: a block arrives `late(index)` frames after its due time, and
+/// never before the block sent ahead of it.
+struct Link {
+    controller: PlayoutController,
+    buffered: usize,
+    /// Arrival time of each block still on its way, in frames.
+    arrivals: Vec<usize>,
+    now: usize,
+    underruns: usize,
+}
+
+impl Link {
+    /// A 46 ms wave block, the size Windows sends for 48 kHz PCM.
+    const BLOCK: usize = 46 * 48;
+    /// A CoreAudio-sized device callback.
+    const CALLBACK: usize = 512;
+
+    fn new(latency_ms: u64) -> Self {
+        Self {
+            controller: PlayoutController::new(RATE, Duration::from_millis(latency_ms)),
+            buffered: 0,
+            arrivals: Vec::new(),
+            now: 0,
+            underruns: 0,
+        }
+    }
+
+    /// Sends `blocks` blocks back to back and plays until the last one has arrived.
+    fn play(&mut self, blocks: usize, mut late: impl FnMut(usize) -> usize) {
+        let start = self.now;
+        let mut previous = start;
+        self.arrivals.extend((0..blocks).map(|index| {
+            previous = previous.max(start + index * Self::BLOCK + late(index));
+            previous
+        }));
+        while !self.arrivals.is_empty() {
+            self.callback();
+        }
+    }
+
+    fn callback(&mut self) {
+        let now = self.now;
+        let arrived = self.arrivals.iter().filter(|arrival| **arrival <= now).count();
+        self.arrivals.retain(|arrival| now < *arrival);
+        self.buffered += arrived * Self::BLOCK;
+        match self.controller.next_period(self.buffered, Self::CALLBACK) {
+            Period::Silence => {}
+            Period::Play { skip, consume } => self.buffered -= skip + consume,
+            Period::Underrun { consume } => {
+                self.buffered -= consume;
+                self.underruns += 1;
+            }
+        }
+        self.now += Self::CALLBACK;
+    }
+
+    fn silence(&mut self, frames: usize) {
+        for _ in 0..frames / Self::CALLBACK {
+            self.callback();
+        }
+    }
+}
+
+/// Lateness of up to `max_ms`, from a fixed pseudo-random sequence.
+fn jitter(max_ms: usize) -> impl FnMut(usize) -> usize {
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    move |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % (u64::try_from(max_ms).unwrap() * 48 + 1)).unwrap()
+    }
+}
+
+// oracle: regression, blocks up to 70 ms late through a relay starved a 60 ms buffer several times a second for a
+// whole call.
+#[test]
+fn late_blocks_grow_the_target_until_they_stop_starving_the_device() {
+    let mut link = Link::new(60);
+    let floor = link.controller.target();
+    let mut late = jitter(70);
+
+    // Twenty seconds to learn the connection, then a minute that must play through.
+    link.play(20_000 / 46, &mut late);
+    let learning = link.underruns;
+    link.play(60_000 / 46, &mut late);
+
+    assert!(
+        learning != 0,
+        "the jitter must exceed what the configured latency absorbs"
+    );
+    assert_eq!(link.underruns, learning, "underruns after the target adapted");
+    assert!(floor < link.controller.target());
+    assert!(link.controller.target() <= PlayoutController::new(RATE, Duration::from_millis(400)).target());
+}
+
+// oracle: mutant target growing without bound, or past the adaptive limit
+#[test]
+fn target_stops_growing_at_the_adaptive_limit() {
+    let mut link = Link::new(60);
+    let limit = PlayoutController::new(RATE, Duration::from_millis(400)).target();
+
+    // The connection stalls for 390 ms every two seconds.
+    link.play(30_000 / 46, |index| if index % 43 == 42 { 390 * 48 } else { 0 });
+
+    assert_eq!(link.controller.target(), limit);
+}
+
+// oracle: mutant end of a sound mistaken for a late block, raising latency after every notification
+#[test]
+fn end_of_a_sound_leaves_the_target_alone() {
+    let mut link = Link::new(60);
+    let floor = link.controller.target();
+
+    for _ in 0..5 {
+        link.play(20, |_| 0);
+        // The buffer drains, then stays empty for a second before the next sound.
+        link.silence(48_000);
+    }
+
+    assert_eq!(link.underruns, 5);
+    assert_eq!(link.controller.target(), floor);
+}
+
+// oracle: mutant grown target never released, leaving audio late for the rest of the session
+#[test]
+fn calm_connection_returns_to_the_configured_latency() {
+    let mut link = Link::new(60);
+    let floor = link.controller.target();
+
+    link.play(10_000 / 46, jitter(150));
+    let grown = link.controller.target();
+    assert!(floor < grown);
+
+    link.play(120_000 / 46, |_| 0);
+    assert_eq!(link.controller.target(), floor);
+    assert!(
+        link.buffered <= floor + Link::BLOCK,
+        "buffer drained to the configured latency"
+    );
+}
+
+// oracle: mutant steady connection drifting above the configured latency
+#[test]
+fn punctual_blocks_keep_the_configured_latency() {
+    let mut link = Link::new(60);
+    let floor = link.controller.target();
+
+    link.play(60_000 / 46, |_| 0);
+
+    assert_eq!(link.underruns, 0);
+    assert_eq!(link.controller.target(), floor);
+}
+
+// oracle: mutant latency above the adaptive limit lowered to it, or adapted at all
+#[test]
+fn latency_above_the_adaptive_limit_is_kept() {
+    let mut link = Link::new(500);
+    let configured = link.controller.target();
+
+    link.play(20_000 / 46, |index| if index % 43 == 42 { 600 * 48 } else { 0 });
+
+    assert!(link.underruns != 0);
+    assert_eq!(link.controller.target(), configured);
 }

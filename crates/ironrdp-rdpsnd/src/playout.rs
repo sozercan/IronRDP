@@ -13,7 +13,11 @@
 //!   (for example while the device was opening) is played rather than discarded, and drift
 //!   correction drains it.
 //!   Below 100 ms, a burst outside the tolerance band after an underrun is trimmed to leave the
-//!   target queued after the first device period, keeping a cushion for the next wave block.
+//!   target queued after the first device period, keeping a cushion for the next wave block;
+//! - it adapts the target to the connection. The configured latency is a floor: when blocks arrive
+//!   late enough to starve the device, the target grows by how long the device went without audio,
+//!   up to [`MAX_ADAPTIVE_TARGET`], and it shrinks again while the buffer keeps unused headroom.
+//!   An underrun followed by a longer silence is the end of a sound and leaves the target alone.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -29,6 +33,14 @@ const LEVEL_FRACTION_BITS: u32 = 8;
 
 /// Fraction of a period added or removed while correcting drift (1/200, so 0.5%).
 const DRIFT_CORRECTION_DIVISOR: usize = 200;
+
+/// Longest target the controller grows to when wave blocks keep arriving late.
+///
+/// A configured latency above this value is kept as is and never adapted.
+pub const MAX_ADAPTIVE_TARGET: Duration = Duration::from_millis(400);
+
+/// Playing time observed before a grown target is reduced.
+const ADAPTATION_WINDOW: Duration = Duration::from_secs(10);
 
 /// What the device callback does with one period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +63,24 @@ enum State {
 /// Jitter buffer policy; see the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct PlayoutController {
-    /// Buffer level to settle at, in frames.
+    /// Buffer level to settle at, in frames. Starts at `floor` and follows the connection's jitter.
     target: usize,
+    /// Configured target, in frames; the adapted target never goes below it.
+    floor: usize,
+    /// Largest target adaptation reaches, in frames.
+    limit: usize,
+    /// Smallest tolerance and smallest change of the target, in frames.
+    min_tolerance: usize,
+    /// Smallest backlog allowed above the tolerance band before it is discarded, in frames.
+    min_backlog: usize,
+    /// Frames the device asked for since an underrun emptied the buffer, until audio arrives again.
+    starved: Option<usize>,
+    /// Frames played in the current adaptation window, and the deepest a period left the buffer
+    /// below its smoothed level in it.
+    window_played: usize,
+    window_dip: usize,
+    /// Length of an adaptation window, in frames.
+    window: usize,
     /// Distance from the target the smoothed level may drift before it is corrected, in frames.
     tolerance: usize,
     /// Level above which a backlog is discarded at once, in frames.
@@ -85,23 +113,80 @@ impl PlayoutController {
     pub fn new(sample_rate: u32, target: Duration) -> Self {
         let frames = |duration: Duration| frames_in(duration, sample_rate);
         let trim_on_resume = target < Duration::from_millis(100);
-        let target = frames(target).max(1);
-        let tolerance = (target / 4).max(frames(Duration::from_millis(10)));
-        let backlog = target.max(frames(Duration::from_millis(200)));
-        Self {
-            target,
-            tolerance,
-            resync_level: target + tolerance + backlog,
-            ceiling: target + tolerance + backlog,
+        let floor = frames(target).max(1);
+        let mut controller = Self {
+            target: floor,
+            floor,
+            limit: floor.max(frames(MAX_ADAPTIVE_TARGET)),
+            min_tolerance: frames(Duration::from_millis(10)),
+            min_backlog: frames(Duration::from_millis(200)),
+            starved: None,
+            window_played: 0,
+            window_dip: 0,
+            window: frames(ADAPTATION_WINDOW).max(1),
+            tolerance: 0,
+            resync_level: 0,
+            ceiling: 0,
             state: State::Buffering,
             trim_on_resume,
             level: 0,
             buffering_level: 0,
             buffering_stalled: 0,
+        };
+        controller.retarget(floor);
+        controller.ceiling = controller.resync_level;
+        controller
+    }
+
+    /// Moves the target, and the levels derived from it, to `target` frames.
+    fn retarget(&mut self, target: usize) {
+        self.target = target;
+        self.tolerance = (target / 4).max(self.min_tolerance);
+        self.resync_level = target + self.tolerance + target.max(self.min_backlog);
+    }
+
+    /// Grows the target after the device went `starved` frames without audio.
+    ///
+    /// A gap longer than the largest target is the end of a sound or a stalled connection, which
+    /// no buffer of that size would have bridged.
+    fn grow(&mut self, starved: usize) {
+        if self.limit <= self.target || self.limit < starved {
+            return;
+        }
+        let step = starved.saturating_add(self.min_tolerance);
+        self.retarget(self.target.saturating_add(step).min(self.limit));
+        self.window_played = 0;
+        self.window_dip = 0;
+    }
+
+    /// Records how far a period left the buffer below its smoothed level and, once per window,
+    /// moves a grown target halfway to what the deepest dip needed.
+    ///
+    /// The dip is measured against the smoothed level rather than the target, so it holds while
+    /// drift correction is still draining the buffer towards a reduced target.
+    fn observe(&mut self, left: usize, requested: usize) {
+        let level = usize::try_from(self.level >> LEVEL_FRACTION_BITS).unwrap_or(usize::MAX);
+        self.window_dip = self.window_dip.max(level.saturating_sub(left));
+        self.window_played = self.window_played.saturating_add(requested);
+        if self.window_played < self.window {
+            return;
+        }
+        // A third of the configured latency stays spare below the deepest dip.
+        let needed = self.window_dip.saturating_add(self.floor / 3).max(self.floor);
+        self.window_played = 0;
+        self.window_dip = 0;
+        if needed < self.target {
+            let excess = self.target - needed;
+            let step = if excess <= self.min_tolerance {
+                excess
+            } else {
+                excess / 2
+            };
+            self.retarget(self.target - step);
         }
     }
 
-    /// Target buffer level, in frames.
+    /// Target buffer level, in frames: the configured latency, or more while blocks arrive late.
     pub fn target(&self) -> usize {
         self.target
     }
@@ -117,6 +202,14 @@ impl PlayoutController {
     /// The returned frame counts never exceed `buffered`.
     pub fn next_period(&mut self, buffered: usize, requested: usize) -> Period {
         if self.is_buffering() {
+            if let Some(starved) = self.starved {
+                if buffered == 0 {
+                    self.starved = Some(starved.saturating_add(requested));
+                } else {
+                    self.starved = None;
+                    self.grow(starved);
+                }
+            }
             if buffered < self.target.max(requested) {
                 // A sound shorter than the target never fills the buffer: play what arrived once
                 // nothing more has come for as long as the target.
@@ -143,6 +236,7 @@ impl PlayoutController {
 
         if buffered < requested {
             self.state = State::Rebuffering;
+            self.starved = Some(requested - buffered);
             return Period::Underrun { consume: buffered };
         }
 
@@ -172,6 +266,7 @@ impl PlayoutController {
         } else {
             requested
         };
+        self.observe(buffered - consume, requested);
         Period::Play { skip: 0, consume }
     }
 
