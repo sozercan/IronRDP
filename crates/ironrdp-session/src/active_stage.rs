@@ -1544,6 +1544,12 @@ impl GraphicsOutput {
         }
     }
 
+    /// Whether this batch can be acknowledged without presenting anything.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.reset.is_none() && self.desktop.is_empty() && self.windows.is_empty()
+    }
+
     fn composite(self, image: &mut DecodedImage) -> SessionResult<CompositedGraphics> {
         if let Some((width, height)) = self.reset {
             image.reset_preserving_pointer(width, height)?;

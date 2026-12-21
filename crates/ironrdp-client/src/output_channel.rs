@@ -322,6 +322,16 @@ pub fn output_channel(capacity: usize) -> (OutputEventSender, OutputEventReceive
 }
 
 impl OutputEventSender {
+    /// Wait inside the session select before taking an ordered paint or window order.
+    /// The session still sends through the normal bounded path.
+    pub(crate) async fn wait_for_capacity(&self) -> ironrdp_session::SessionResult<()> {
+        self.must_deliver
+            .reserve()
+            .await
+            .map(drop)
+            .map_err(|error| ironrdp_session::custom_err!("output_event_sender", error))
+    }
+
     /// Starts queuing the Teams video of a new connection, dropping what an earlier one left queued.
     #[cfg(feature = "teams-webrtc")]
     pub(crate) fn teams_video_sink(&self) -> TeamsVideoSink {

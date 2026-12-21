@@ -3,10 +3,11 @@ use std::sync::mpsc;
 use std::thread;
 
 use ironrdp_client::GraphicsWorker;
+use ironrdp_client::output_channel::output_channel;
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::pdu::{EndFramePdu, GfxPdu};
+use ironrdp_egfx::pdu::{CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToWindowPdu, PixelFormat};
 use ironrdp_graphics::zgfx::wrap_uncompressed;
 
 struct Recorder(mpsc::Sender<(u32, thread::ThreadId)>);
@@ -25,15 +26,16 @@ fn frame(frame_id: u32) -> Vec<u8> {
 async fn frames_complete_in_order_off_the_session_thread() {
     let (tx, rx) = mpsc::channel();
     let mut graphics = GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Recorder(tx)), None)).unwrap();
+    let (output, _events) = output_channel(1);
     graphics.start(7).unwrap();
-    let (caps, _) = graphics.next().await.unwrap();
+    let (caps, _) = graphics.next(&output).await.unwrap();
     assert_eq!(caps.channel_id(), 7);
     assert!(!caps.messages().is_empty());
     for id in [8, 9] {
         graphics.process(7, &frame(id)).unwrap();
     }
     for id in [8, 9] {
-        let (response, _) = tokio::time::timeout(Duration::from_secs(3), graphics.next())
+        let (response, _) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
             .await
             .unwrap()
             .unwrap();
@@ -66,8 +68,9 @@ async fn a_reopened_channel_receives_only_its_own_responses() {
     let (release, resume) = mpsc::channel();
     let mut graphics =
         GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Paused { entered, resume }), None)).unwrap();
+    let (output, _events) = output_channel(1);
     graphics.start(4).unwrap();
-    let (caps, _) = graphics.next().await.unwrap();
+    let (caps, _) = graphics.next(&output).await.unwrap();
     let expected = caps.messages()[0].encode_unframed_pdu().unwrap();
     graphics.process(4, &frame(1)).unwrap();
     paused.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -76,9 +79,71 @@ async fn a_reopened_channel_receives_only_its_own_responses() {
         graphics.start(4).unwrap();
     }
     release.send(()).unwrap();
-    let (reopened, _) = tokio::time::timeout(Duration::from_secs(3), graphics.next())
+    let (reopened, _) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(reopened.messages()[0].encode_unframed_pdu().unwrap(), expected);
+}
+
+// oracle: regression, a full display queue took the session out of its select loop,
+// delaying input and microphone packets until the application consumed a paint.
+#[tokio::test]
+async fn a_full_display_queue_leaves_the_completion_pending_and_cancellable() {
+    use ironrdp_client::rdp::RdpOutputEvent;
+
+    let (tx, rx) = mpsc::channel();
+    let mut graphics = GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Recorder(tx)), None)).unwrap();
+    let (output, mut events) = output_channel(1);
+    output.try_send(RdpOutputEvent::Connected).unwrap();
+    graphics.start(7).unwrap();
+    // Capability negotiation and surface setup have no display payload.
+    let (caps, _) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!caps.messages().is_empty());
+    for pdu in [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+            surface_id: 1,
+            window_id: 42,
+            mapped_width: 2,
+            mapped_height: 2,
+        }),
+    ] {
+        graphics
+            .process(7, &wrap_uncompressed(&encode_vec(&pdu).unwrap()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    for id in [8, 9] {
+        graphics.process(7, &frame(id)).unwrap();
+    }
+    // The second decode proves that the first completion is already queued.
+    for id in [8, 9] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().0, id);
+    }
+    tokio::select! {
+        biased;
+        _ = graphics.next(&output) => panic!("a paint would block the session"),
+        () = core::future::ready(()) => {}
+    }
+    assert!(matches!(events.recv().await, Some(RdpOutputEvent::Connected)));
+    for empty in [false, true] {
+        let (batch, graphics_output) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.messages().len(), 1);
+        assert_eq!(graphics_output.is_empty(), empty);
+    }
 }

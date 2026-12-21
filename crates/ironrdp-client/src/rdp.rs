@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU8, Ordering as LocationOrdering};
 #[cfg(feature = "gateway")]
 use core::task::{Context, Poll};
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 #[cfg(feature = "location")]
@@ -6225,7 +6226,7 @@ async fn active_session(
     #[cfg(any(feature = "tsmf", feature = "mmr"))]
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
-    let mut after_graphics = None;
+    let mut after_graphics = VecDeque::new();
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
@@ -6300,14 +6301,18 @@ async fn active_session(
         let mut received_from_server = false;
         let graphics = active_stage.get_dvc::<crate::background_graphics::GraphicsWorker>();
         let pending = graphics.as_ref().is_some_and(|gfx| gfx.processor().pending());
-        let can_read = after_graphics.is_none() && !graphics.is_some_and(|gfx| gfx.processor().full());
+        let can_read = after_graphics.is_empty() && !graphics.is_some_and(|gfx| gfx.processor().full());
         let mut iteration = if let Some(outputs) = initial_outputs.take() {
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
             iteration
-        } else if !pending && let Some(outputs) = after_graphics.take() {
-            ActiveSessionIteration::outputs(outputs)
-        } else if !graceful_shutdown_sent && let Some(mut request) = resize_queue.take_ready(&active_stage) {
+        } else if !pending && matches!(after_graphics.front(), Some(ActiveStageOutput::DeactivateAll)) {
+            after_graphics.pop_front();
+            ActiveSessionIteration::outputs(vec![ActiveStageOutput::DeactivateAll])
+        } else if (pending || after_graphics.is_empty())
+            && !graceful_shutdown_sent
+            && let Some(mut request) = resize_queue.take_ready(&active_stage)
+        {
             // Send new and deferred requests through the same RAIL and DVC routing paths.
             // Compare the layout after preparing it, since the server may accept fewer monitors.
             match request.prepare(&mut active_stage) {
@@ -6379,7 +6384,14 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                completed = crate::background_graphics::completion(&mut active_stage), if pending => {
+                // The last paint can fill the queue. Wait here for each deferred window
+                // order so a slow consumer cannot stop outbound input at that boundary.
+                ready = output_event_sender.wait_for_capacity(), if !pending && !after_graphics.is_empty() => {
+                    ready?;
+                    let order = after_graphics.pop_front().expect("deferred window order");
+                    ActiveSessionIteration::outputs(vec![order])
+                }
+                completed = crate::background_graphics::completion(&mut active_stage, output_event_sender), if pending => {
                     received_from_server = true;
                     let (batch, graphics) = completed?;
                     let outputs = active_stage.present_graphics_output(&mut image, graphics)?;
@@ -6446,12 +6458,9 @@ async fn active_session(
                     // A delete or a new activation must not overtake a paint of the old window.
                     // Wait only at these boundaries, while still servicing input and outbound media.
                     if pending {
-                        let ordered: Vec<_> = outputs.extract_if(.., |output| {
+                        after_graphics.extend(outputs.extract_if(.., |output| {
                             matches!(output, ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::DeactivateAll)
-                        }).collect();
-                        if !ordered.is_empty() {
-                            after_graphics = Some(ordered);
-                        }
+                        }));
                     }
                     ActiveSessionIteration::outputs(outputs).with_channel(rdpdr_deferred)
                 }

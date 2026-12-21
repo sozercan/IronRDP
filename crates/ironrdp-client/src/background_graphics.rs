@@ -10,6 +10,8 @@ use ironrdp_pdu::{PduResult, pdu_other_err};
 use ironrdp_session::{ActiveStage, GraphicsOutput, SessionError, SessionErrorExt as _, SessionResult};
 use tokio::sync::mpsc;
 
+use crate::output_channel::OutputEventSender;
+
 // Pause reads at either limit. The final complete message may itself exceed the byte budget.
 // A response queue of one limits decoded pixels even when the session is busy writing.
 const MESSAGE_LIMIT: usize = 32;
@@ -61,6 +63,8 @@ impl Open {
 struct Channel {
     commands: sync::SyncSender<Vec<u8>>,
     completed: mpsc::Receiver<(usize, SessionResult<Completed>)>,
+    /// A decoded paint waiting for the application. It remains charged against both limits.
+    waiting: Option<(usize, Completed)>,
     pending: usize,
     bytes: usize,
 }
@@ -102,20 +106,32 @@ impl GraphicsWorker {
             .is_some_and(|channel| channel.pending >= MESSAGE_LIMIT || channel.bytes >= BYTE_LIMIT)
     }
 
-    // Receiver::recv is cancellation safe. A different select branch consumes no completion.
-    pub async fn next(&mut self) -> SessionResult<Completed> {
+    // Keep the wait inside the session's select. While the UI is behind, input and
+    // media can still run. Cancelling either wait leaves the completion in wire order.
+    pub async fn next(&mut self, output: &OutputEventSender) -> SessionResult<Completed> {
         let channel = self
             .channel
             .as_mut()
             .ok_or_else(|| SessionError::general("graphics channel closed"))?;
-        let (size, result) = channel
-            .completed
-            .recv()
-            .await
-            .ok_or_else(|| SessionError::general("graphics worker stopped"))?;
+        let (_, (_, graphics)) = match &mut channel.waiting {
+            Some(next) => next,
+            None => {
+                let (size, result) = channel
+                    .completed
+                    .recv()
+                    .await
+                    .ok_or_else(|| SessionError::general("graphics worker stopped"))?;
+                channel.waiting.insert((size, result?))
+            }
+        };
+        // Protocol replies and decode-only commands need no display queue space.
+        if !graphics.is_empty() {
+            output.wait_for_capacity().await?;
+        }
+        let (size, result) = channel.waiting.take().expect("paint retained across the wait");
         channel.pending -= 1;
         channel.bytes -= size;
-        result
+        Ok(result)
     }
 }
 
@@ -148,6 +164,7 @@ impl DvcProcessor for GraphicsWorker {
         self.channel = Some(Channel {
             commands,
             completed,
+            waiting: None,
             pending: 1,
             bytes: 0,
         });
@@ -174,9 +191,9 @@ impl DvcProcessor for GraphicsWorker {
     }
 }
 
-pub(crate) async fn completion(stage: &mut ActiveStage) -> SessionResult<Completed> {
+pub(crate) async fn completion(stage: &mut ActiveStage, output: &OutputEventSender) -> SessionResult<Completed> {
     match stage.get_dvc_mut::<GraphicsWorker>() {
-        Some(mut worker) => worker.processor_mut().next().await,
+        Some(mut worker) => worker.processor_mut().next(output).await,
         None => core::future::pending().await,
     }
 }
