@@ -386,6 +386,8 @@ struct ActiveStream {
     shared: Arc<StreamShared>,
     thread: JoinHandle<()>,
     decoded: Vec<i16>,
+    /// Samples to prime with silence before the first device callback or sound, whichever comes first.
+    startup_silence: Option<usize>,
 }
 
 impl core::fmt::Debug for ActiveStream {
@@ -487,9 +489,11 @@ impl RdpsndBackend {
             session_volume: AtomicBool::new(false),
             device_latency_us: AtomicU64::new(0),
         });
+        let controller = PlayoutController::new(sample_rate, self.latency);
+        let startup_silence = controller.startup_silence_limit().map(|frames| frames * channels);
         let playout = Playout {
             consumer,
-            controller: PlayoutController::new(sample_rate, self.latency),
+            controller,
             channels,
             // A quarter of a second covers any device period in practice.
             scratch: Vec::with_capacity(frames_in(Duration::from_millis(250), sample_rate) * channels),
@@ -522,6 +526,7 @@ impl RdpsndBackend {
             shared,
             thread,
             decoded: Vec::new(),
+            startup_silence,
         });
         Ok(())
     }
@@ -669,6 +674,19 @@ impl RdpsndClientHandler for RdpsndBackend {
 
         stream.decoded.clear();
         stream.decoder.decode(&data, &mut stream.decoded);
+        // While a device opens or retries, silent waves can fill the ring and crowd out the
+        // first word. Keep whole opening blocks, bounding even a single unusually long one.
+        // UNTESTED: the first callback publishes a positive target even when it plays silence.
+        // Once it runs or any sound arrives, preserve the timing of every subsequent pause.
+        if let Some(limit) = stream.startup_silence {
+            if stream.shared.target_frames.load(Ordering::Relaxed) != 0 || stream.decoded.iter().any(|&s| s != 0) {
+                stream.startup_silence = None;
+            } else if stream.producer.occupied_len() >= limit {
+                return;
+            } else {
+                stream.decoded.truncate(limit);
+            }
+        }
         let written = stream.producer.push_slice(&stream.decoded);
         if written < stream.decoded.len() {
             warn!(

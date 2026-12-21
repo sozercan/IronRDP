@@ -334,6 +334,59 @@ fn playback_advertises_decodable_formats_in_server_order() {
     );
 }
 
+mod playback_startup {
+    use core::time::Duration;
+    use std::borrow::Cow;
+
+    use ironrdp_rdpeai::pdu::pcm_format;
+    use ironrdp_rdpsnd::client::RdpsndClientHandler as _;
+    use ironrdp_rdpsnd_native::DeviceSelector;
+    use ironrdp_rdpsnd_native::cpal::{PlaybackConfig, RdpsndBackend};
+
+    fn missing_output(target_ms: u64) -> RdpsndBackend {
+        RdpsndBackend::with_config(PlaybackConfig {
+            device: DeviceSelector::Id("no-such-host-or-device".to_owned()),
+            latency: Duration::from_millis(target_ms),
+        })
+    }
+
+    // oracle: regression, two seconds of leading digital silence filled the ring while the device
+    // was opening. The first nonzero block was dropped and the reported delay stayed at two seconds.
+    #[test]
+    fn a_missing_output_cannot_fill_the_interactive_queue_with_leading_silence() {
+        let mut backend = missing_output(60);
+        let pcm = pcm_format(2, 48_000, 16);
+        let silence = [0; 960 * 4]; // 20 ms of stereo
+        for _ in 0..110 {
+            backend.wave(&pcm, 0, Cow::Borrowed(&silence));
+        }
+        let before = backend.playback_latency();
+        let mut onset = silence;
+        onset[2] = 1; // Even one quiet sample in the right channel starts the sound.
+        backend.wave(&pcm, 0, Cow::Borrowed(&onset));
+        assert_eq!(backend.playback_latency() - before, Duration::from_millis(20));
+        assert!((Duration::from_millis(60)..=Duration::from_millis(120)).contains(&before));
+
+        // Silence after the onset carries timing and must survive.
+        for _ in 0..15 {
+            backend.wave(&pcm, 0, Cow::Borrowed(&silence));
+        }
+        assert_eq!(backend.playback_latency() - before, Duration::from_millis(320));
+    }
+
+    // oracle: mutant dropping a long opening block at ordinary playback latency, or allowing a
+    // single silent wave to take the whole ring even at an interactive target.
+    #[rstest::rstest]
+    #[case::interactive(60, 120)]
+    #[case::ordinary(100, 500)]
+    fn a_long_silent_first_wave_respects_the_configured_playback_mode(#[case] target_ms: u64, #[case] queued_ms: u64) {
+        let mut backend = missing_output(target_ms);
+        let pcm = pcm_format(1, 16_000, 16);
+        backend.wave(&pcm, 0, Cow::Owned(vec![0; 16_000]));
+        assert_eq!(backend.playback_latency(), Duration::from_millis(queued_ms));
+    }
+}
+
 // oracle: mutant server-chosen layouts sizing unbounded buffers
 #[test]
 fn playback_refuses_extreme_channel_counts_and_rates() {

@@ -257,6 +257,14 @@ impl PlayoutController {
         self.target
     }
 
+    /// Initial silent frames to queue before the first device callback, if bounded.
+    ///
+    /// Interactive streams can skip further silent blocks beyond an ordinary opening burst.
+    /// Once playback starts or a block carries sound, every pause carries timing.
+    pub fn startup_silence_limit(&self) -> Option<usize> {
+        self.trim_on_resume.then_some(self.opening_limit)
+    }
+
     /// Returns whether the controller is building up the buffer rather than playing.
     pub fn is_buffering(&self) -> bool {
         self.state != State::Playing
