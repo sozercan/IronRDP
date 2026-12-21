@@ -13,6 +13,8 @@ pub mod device;
 #[cfg(feature = "endpoints")]
 pub mod endpoints;
 pub mod error;
+#[cfg(target_os = "macos")]
+mod macos;
 mod retry;
 #[cfg(windows)]
 mod session_volume;
@@ -21,6 +23,9 @@ mod session_volume;
 pub use capture::{CaptureStopSignal, RdpeaiCaptureBackend, is_pcm_capture_format, take_capture_packets};
 pub use device::{AudioDeviceInfo, DeviceSelector, Direction, list_devices};
 pub use error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
+#[cfg(all(target_os = "macos", feature = "__test"))]
+#[doc(hidden)]
+pub use macos::default_device_change_trigger;
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub use retry::{run as run_audio_worker, run_with_timer as run_audio_worker_with_timer, stop as stop_audio_worker};

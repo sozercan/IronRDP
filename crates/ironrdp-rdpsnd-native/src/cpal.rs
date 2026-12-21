@@ -720,6 +720,12 @@ impl RdpsndClientHandler for RdpsndBackend {
 /// Body of the stream thread: keeps a CPAL stream open on the stream's target device until `ended`.
 fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared>, volume: &Arc<AtomicU32>) {
     let playout = Arc::new(Mutex::new(playout));
+    #[cfg(target_os = "macos")]
+    let _changes = crate::macos::DefaultDeviceListener::new(
+        Direction::Output,
+        &shared.target.selected,
+        shared.target.previous.as_ref(),
+    );
     crate::retry::run(
         None,
         || shared.ended.load(Ordering::Acquire),

@@ -499,6 +499,8 @@ fn run_capture(
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
     let device_lost = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let _changes = crate::macos::DefaultDeviceListener::new(Direction::Input, selector, None);
     crate::retry::run(
         Some(ready),
         || ended.load(Ordering::Acquire) || stop_requested.is_requested(),

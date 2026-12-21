@@ -43,6 +43,10 @@ opus2 = { version = "0.4", optional = true, features = ["bundled"] }
 ringbuf = "0.5"
 tracing = { version = "0.1", features = ["log"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "block2", "dispatch2"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

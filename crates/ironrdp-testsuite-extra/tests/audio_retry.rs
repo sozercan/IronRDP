@@ -4,6 +4,8 @@ use core::time::Duration;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+use ironrdp_rdpsnd_native::{Direction, default_device_change_trigger};
 use ironrdp_rdpsnd_native::{run_audio_worker, run_audio_worker_with_timer, stop_audio_worker};
 
 // oracle: mutant polling rapidly before the first playback device has ever opened.
@@ -110,5 +112,31 @@ fn closing_a_missing_playback_device_interrupts_the_retry_wait() {
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "the worker waited for the retry deadline"
+    );
+}
+
+// oracle: mutant waiting the full one-second retry even after Core Audio reports a new default.
+#[cfg(target_os = "macos")]
+#[rstest::rstest]
+#[case::microphone(Direction::Input)]
+#[case::speakers(Direction::Output)]
+fn a_new_system_default_interrupts_the_missing_device_retry(#[case] direction: Direction) {
+    let notify = default_device_change_trigger(direction).expect("register the system device listener");
+    let available = Cell::new(false);
+    let opened = Cell::new(false);
+    let start = Instant::now();
+    run_audio_worker(
+        None,
+        || opened.get(),
+        || available.get().then_some(()).ok_or("absent"),
+        |()| opened.set(true),
+        |_| {
+            available.set(true);
+            notify();
+        },
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "slept until the retry deadline"
     );
 }
