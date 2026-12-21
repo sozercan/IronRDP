@@ -1,6 +1,6 @@
 use core::time::Duration;
 
-use ironrdp_rdpsnd::playout::{Period, PlayoutController, stretch};
+use ironrdp_rdpsnd::playout::{Period, PlayoutController, WaveSize, stretch};
 use rstest::rstest;
 
 const RATE: u32 = 48_000;
@@ -327,10 +327,252 @@ fn interactive_playback_keeps_enough_audio_for_the_next_block_after_rebuffering(
     }
 }
 
+// oracle: regression, Windows sent a wave every 189 ms. Even when perfectly punctual,
+// a single wave was trimmed as a backlog and then the device waited for two whole waves.
+#[rstest]
+fn a_long_windows_wave_plays_through_to_the_next_wave(#[values(128, 512, 1024)] period: usize) {
+    let mut link = Link::with(60, 189 * 48, period);
+    link.play(120, |_| 0);
+    assert_eq!(link.skipped, 0);
+    assert_eq!(link.underruns, 0);
+    assert!(link.buffered <= link.block + 60 * 48);
+}
+
+// oracle: regression, a recurring 120 ms stall was hidden by the normal drain of a 180 ms wave.
+// After adapting once, the device has enough headroom for every identical stall.
+#[rstest]
+fn long_waves_do_not_hide_a_recurring_stall(#[values(1, 3, 5, 12)] delayed_waves: usize) {
+    let mut link = Link::with(60, 180 * 48, PERIOD);
+    link.play(1_500, |i| if 61 <= i && i % 61 < delayed_waves { 120 * 48 } else { 0 });
+    assert!(link.underruns <= 1);
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, when a 90 ms wave was delayed by 72.5 ms, the catch-up
+// stayed within the 15 ms drift tolerance and every recurrence starved the device.
+#[test]
+fn the_first_catch_up_can_be_smaller_than_the_drift_tolerance() {
+    let mut link = Link::with(60, 90 * 48, 120);
+    link.play(1_000, |i| if 150 <= i && i % 50 == 0 { 72 * 48 + 24 } else { 0 });
+    assert!(link.underruns <= 1);
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, the time spent rebuilding a cushion after 350 ms of starvation
+// turned a recoverable stall into a new sound and discarded 110 ms.
+#[test]
+fn waiting_with_a_playable_wave_does_not_extend_the_stall() {
+    let mut link = Link::with(60, 180 * 48, PERIOD);
+    link.play(60, |_| 0);
+    // About 230 ms is still queued when the last wave arrives.
+    link.silence(580 * 48);
+    link.queue(link.block);
+    link.silence(60 * 48);
+    link.queue(link.block);
+    link.callback();
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, a 190 ms wave arriving after a 180 ms wave restarted the
+// entire 300 ms prefill timeout even though the device could play throughout.
+#[test]
+fn a_larger_wave_does_not_restart_a_playable_prefill() {
+    let mut link = Link::with(60, 40 * 48, PERIOD);
+    link.play(225, |_| 0);
+    link.silence(200 * 48);
+    for _ in 0..5 {
+        link.queue(58 * 48);
+    }
+    link.callback();
+    assert_eq!(link.controller.target(), 300 * 48);
+    link.silence(400 * 48);
+    link.queue(180 * 48);
+    link.silence(180 * 48);
+    link.queue(190 * 48);
+    link.silence(120 * 48);
+    link.callback();
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, a split burst started just before the observation window ended.
+// Its second part arrived only 100 ms later but the device cut 239 ms from the queue.
+#[test]
+fn a_late_catch_up_keeps_the_whole_split_burst() {
+    let mut link = Link::with(60, 180 * 48, PERIOD);
+    link.play(60, |_| 0);
+    link.silence(380 * 48);
+    link.play(56, |_| 0);
+    link.silence(110 * 48);
+    link.queue(link.block);
+    link.silence(100 * 48);
+    link.queue(link.block);
+    link.queue(link.block);
+    link.callback();
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, a device change several seconds after a network stall made
+// the controller treat 450 ms queued during the switch as network jitter.
+#[test]
+fn a_device_change_ends_the_wait_for_a_delayed_burst() {
+    let mut link = Link::with(60, 40 * 48, PERIOD);
+    link.play(225, |_| 0);
+    link.silence(210 * 48);
+    link.block = 90 * 48;
+    link.play(65, |_| 0);
+    assert_eq!(link.controller.target(), 60 * 48);
+
+    link.controller.cancel_recovery();
+    for _ in 0..5 {
+        link.queue(link.block);
+    }
+    link.callback();
+    assert_eq!(link.controller.target(), 60 * 48);
+    assert!(link.buffered <= link.block + 60 * 48);
+}
+
+// oracle: regression, at the maximum target a wave-size change two seconds after
+// recovery triggered a second recovery trim and discarded 128 ms of playable audio.
+#[test]
+fn a_full_target_does_not_extend_recovery() {
+    let mut link = Link::with(60, 40 * 48, PERIOD);
+    link.play(225, |_| 0);
+    link.silence(200 * 48);
+    for _ in 0..6 {
+        link.queue(65 * 48);
+    }
+    link.silence(500 * 48);
+    assert_eq!(link.controller.target(), 400 * 48);
+    for _ in 0..4 {
+        link.queue(100 * 48);
+    }
+    link.block = 100 * 48;
+    link.play(20, |_| 0);
+    link.silence(link.block - PERIOD);
+    for _ in 0..3 {
+        link.queue(Link::BLOCK);
+    }
+    link.callback();
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, replacing the size of a barely started wave with a 23 ms tail
+// discarded 218 ms from a continuous stream.
+#[test]
+fn a_short_tail_preserves_the_wave_already_playing() {
+    let mut link = Link::with(60, Link::BLOCK, 5 * 48);
+    link.queue(40 * 48);
+    link.queue(45 * 48);
+    link.callback();
+    link.queue(185 * 48);
+    link.callback();
+    link.queue(23 * 48);
+    link.callback();
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, discarding an older backlog erased the size of the newest intact wave.
+// A short tail then triggered a second cut even though it fit within the normal cushion.
+#[rstest]
+fn a_short_tail_does_not_cut_a_wave_kept_after_an_outage(#[values(185, 230)] first_ms: usize) {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(10, |_| 0);
+    link.silence(48_000);
+    link.queue(first_ms * 48);
+    link.queue(185 * 48);
+    link.queue(185 * 48);
+    link.callback();
+    let skipped = link.skipped;
+    link.queue(46 * 48);
+    link.callback();
+    assert_eq!(link.skipped, skipped);
+}
+
+// oracle: regression, a 185 ms wave discarded from an old backlog still delayed the
+// newer stream of 40 ms waves by its full duration.
+#[test]
+fn an_old_wave_does_not_delay_the_short_waves_that_replace_it() {
+    let mut link = Link::new(60);
+    link.play(10, |_| 0);
+    link.silence(48_000);
+    link.queue(185 * 48);
+    for _ in 0..8 {
+        link.queue(40 * 48);
+    }
+    link.callback();
+    assert!(link.buffered <= 60 * 48);
+}
+
+// oracle: regression, a complete short notification already meeting the configured
+// latency waited an extra 60 ms for an unnecessary second wave.
+#[rstest]
+fn a_short_notification_starts_as_soon_as_it_is_ready(
+    #[values(60, 90)] duration_ms: usize,
+    #[values(200, 1_000)] gap_ms: usize,
+) {
+    let mut link = Link::new(60);
+    link.play(Link::SETTLED, |_| 0);
+    link.silence(link.buffered + gap_ms * 48);
+    link.queue(duration_ms * 48);
+    link.callback();
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, the initial ceiling counted the protected wave a second time.
+// A third wave just after opening could leave an extra 290 ms queued for a minute.
+#[test]
+fn a_wave_arriving_after_opening_does_not_double_the_allowance() {
+    let mut link = Link::with(60, 185 * 48, PERIOD);
+    link.queue(link.block);
+    link.queue(link.block);
+    link.callback();
+    assert_eq!(link.skipped, 0);
+    link.queue(link.block);
+    link.callback();
+    assert_eq!(link.buffered, link.block + 60 * 48);
+}
+
+// oracle: regression, a change to punctual 46 ms waves retired the large-wave allowance
+// and cut 293 ms of audio already buffered while the device was opening.
+#[rstest]
+#[case(2, 185, 46)]
+#[case(1, 350, 90)]
+fn shorter_waves_do_not_discard_the_opening(#[case] count: usize, #[case] first_ms: usize, #[case] next_ms: usize) {
+    let mut link = Link::with(60, next_ms * 48, PERIOD);
+    for _ in 0..count {
+        link.queue(first_ms * 48);
+    }
+    link.silence(link.block + PERIOD - 1);
+    link.play(40, |_| 0);
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, a short tail arriving before the first callback of a reply
+// caused the player to skip the beginning of the reply.
+#[rstest]
+fn a_short_tail_preserves_a_long_wave_after_silence(
+    #[values(185, 600)] wave_ms: usize,
+    #[values(0, 40)] tail_delay_ms: usize,
+) {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(10, |_| 0);
+    link.silence(48_000);
+    link.queue(wave_ms * 48);
+    link.silence(tail_delay_ms * 48);
+    link.queue(23 * 48);
+    link.silence((60 - tail_delay_ms) * 48 + PERIOD);
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.skipped, 0);
+}
+
 /// A device fed by wave blocks over an ordered stream: a block arrives `late(index)` frames after its due time, and
 /// never before the block sent ahead of it.
 struct Link {
     controller: PlayoutController,
+    wave_size: WaveSize,
+    wave: usize,
     buffered: usize,
     /// Arrival time of each block still on its way, in frames.
     arrivals: Vec<usize>,
@@ -357,6 +599,8 @@ impl Link {
     fn with(latency_ms: u64, block: usize, period: usize) -> Self {
         Self {
             controller: PlayoutController::new(RATE, Duration::from_millis(latency_ms)),
+            wave_size: WaveSize::default(),
+            wave: 0,
             buffered: 0,
             arrivals: Vec::new(),
             block,
@@ -390,12 +634,22 @@ impl Link {
         }
     }
 
+    fn queue(&mut self, frames: usize) {
+        self.wave = self.wave_size.record(self.buffered, frames);
+        self.buffered += frames;
+    }
+
     fn callback(&mut self) {
         let now = self.now;
         let arrived = self.arrivals.iter().filter(|arrival| **arrival <= now).count();
         self.arrivals.retain(|arrival| now < *arrival);
-        self.buffered += arrived * self.block;
-        match self.controller.next_period(self.buffered, self.period) {
+        for _ in 0..arrived {
+            self.queue(self.block);
+        }
+        match self
+            .controller
+            .next_period_with_wave(self.buffered, self.period, self.wave)
+        {
             Period::Silence => {}
             Period::Play { skip, consume } => {
                 self.buffered -= skip + consume;

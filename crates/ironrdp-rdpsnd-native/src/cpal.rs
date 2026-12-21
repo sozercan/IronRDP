@@ -10,7 +10,7 @@
 //! stream, because CPAL streams are not `Send`, and reopens it when the device disappears or, when
 //! following the system default, when the default device changes.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -232,6 +232,8 @@ struct StreamShared {
     target_frames: AtomicU64,
     /// Frames queued at the last device period: the delay actually added to the audio.
     buffered_frames: AtomicU64,
+    /// Current wave size hint from the producer, in decoded frames.
+    wave_frames: AtomicUsize,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
     /// Delay between the device callback and the moment its samples reach the speaker.
@@ -348,7 +350,8 @@ impl Playout {
         let requested = data.len() / channels;
         let buffered = self.consumer.occupied_len() / channels;
 
-        let period = self.controller.next_period(buffered, requested);
+        let wave = self.shared.wave_frames.load(Ordering::Relaxed);
+        let period = self.controller.next_period_with_wave(buffered, requested, wave);
         let target = u64::try_from(self.controller.target()).unwrap_or(u64::MAX);
         self.shared.target_frames.store(target, Ordering::Relaxed);
         let queued = u64::try_from(buffered).unwrap_or(u64::MAX);
@@ -381,6 +384,7 @@ struct ActiveStream {
     format: AudioFormat,
     decoder: Decoder,
     producer: HeapProd<i16>,
+    wave_size: playout::WaveSize,
     channels: usize,
     sample_rate: u32,
     shared: Arc<StreamShared>,
@@ -486,6 +490,7 @@ impl RdpsndBackend {
             underruns: AtomicU64::new(0),
             target_frames: AtomicU64::new(0),
             buffered_frames: AtomicU64::new(0),
+            wave_frames: AtomicUsize::new(0),
             session_volume: AtomicBool::new(false),
             device_latency_us: AtomicU64::new(0),
         });
@@ -521,6 +526,7 @@ impl RdpsndBackend {
             format: format.clone(),
             decoder,
             producer,
+            wave_size: playout::WaveSize::default(),
             channels,
             sample_rate,
             shared,
@@ -687,7 +693,17 @@ impl RdpsndClientHandler for RdpsndBackend {
                 stream.decoded.truncate(limit);
             }
         }
-        let written = stream.producer.push_slice(&stream.decoded);
+        // Publish the size hint only for whole frames that will reach the callback.
+        // INVARIANT: there is one producer, so the available space can only increase
+        // between this snapshot and the write.
+        let vacant = stream.producer.vacant_len();
+        let frames = vacant.min(stream.decoded.len()) / stream.channels;
+        if frames != 0 {
+            let buffered = (stream.producer.capacity().get() - vacant) / stream.channels;
+            let wave = stream.wave_size.record(buffered, frames);
+            stream.shared.wave_frames.store(wave, Ordering::Relaxed);
+        }
+        let written = stream.producer.push_slice(&stream.decoded[..frames * stream.channels]);
         if written < stream.decoded.len() {
             warn!(
                 dropped_samples = stream.decoded.len() - written,
@@ -816,6 +832,7 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
                             skipped_frames = skipped_now - skipped_frames,
                             underruns = underruns_now - underruns,
                             target_ms = target_now * 1_000 / u64::from(config.sample_rate.max(1)),
+                            wave_frames = shared.wave_frames.load(Ordering::Relaxed),
                             buffered_ms = shared.buffered_frames.load(Ordering::Relaxed) * 1_000
                                 / u64::from(config.sample_rate.max(1)),
                             "Playback buffer corrections"
@@ -830,6 +847,10 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
             );
 
             drop(stream);
+            // Only take the blocking lock between devices, after the callback has stopped.
+            if let Ok(mut playout) = playout.lock() {
+                playout.controller.cancel_recovery();
+            }
         },
         |e: RdpsndNativeError| {
             warn!(error = %e.report().with_locations(), "Failed to open the audio output device, retrying");
