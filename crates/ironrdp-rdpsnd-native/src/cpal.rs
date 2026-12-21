@@ -645,12 +645,11 @@ impl RdpsndClientHandler for RdpsndBackend {
             // start of a sound as it steps through its codecs.
             let same_layout =
                 stream.channels == usize::from(format.n_channels) && stream.sample_rate == format.n_samples_per_sec;
-            match Decoder::new(format) {
-                Ok(decoder) if same_layout => {
-                    stream.decoder = decoder;
-                    stream.format = format.clone();
-                }
-                _ => self.close(),
+            if same_layout && let Ok(decoder) = Decoder::new(format) {
+                stream.decoder = decoder;
+                stream.format = format.clone();
+            } else {
+                self.close();
             }
         }
 

@@ -18,7 +18,7 @@
 //! - it adapts the target to the connection. The configured latency is a floor: when blocks arrive
 //!   late enough to starve the device, the target grows to keep the burst that ends the stall,
 //!   whether it arrives in one piece or several, up to [`MAX_ADAPTIVE_TARGET`]. It shrinks again
-//!   while the buffer keeps unused headroom, no faster than drift correction drains the buffer.
+//!   once the buffer has kept unused headroom for two ten-second windows.
 //!   An underrun followed by a longer silence is the end of a sound and leaves the target alone,
 //!   and so does the first second of a stream, when the sender's own start-up burst arrives.
 //!
@@ -97,6 +97,9 @@ pub struct PlayoutController {
     window_played: usize,
     window_high: usize,
     window_dip: usize,
+    /// Deepest dip of the window before, so a stall that recurs less often than once a window
+    /// still counts.
+    previous_dip: usize,
     /// Length of an adaptation window, in frames.
     window: usize,
     /// Distance from the target the smoothed level may drift before it is corrected, in frames.
@@ -145,6 +148,7 @@ impl PlayoutController {
             window_played: 0,
             window_high: 0,
             window_dip: 0,
+            previous_dip: 0,
             window: frames(ADAPTATION_WINDOW).max(1),
             tolerance: 0,
             resync_level: 0,
@@ -190,6 +194,8 @@ impl PlayoutController {
         self.window_played = 0;
         self.window_high = 0;
         self.window_dip = 0;
+        // The stall needed all of the new target, which no period was there to measure.
+        self.previous_dip = self.target;
     }
 
     /// Starts playing from `buffered` frames, after trimming them to the target if `trim` is set.
@@ -203,7 +209,7 @@ impl PlayoutController {
     }
 
     /// Records how far a period left the buffer below the level it had and, once per window, moves
-    /// a grown target halfway to what the deepest dip needed.
+    /// a grown target halfway to what the deepest dip of this window and the one before needed.
     ///
     /// The dip is measured against the highest smoothed level of the window. The level itself
     /// follows the buffer down during a stall, which would hide how long the stall was, and the
@@ -216,8 +222,11 @@ impl PlayoutController {
         if self.window_played < self.window {
             return;
         }
-        // A third of the configured latency stays spare below the deepest dip.
-        let needed = self.window_dip.saturating_add(self.floor / 3).max(self.floor);
+        // The smallest tolerance stays spare below the deepest dip. More would hold the target
+        // above a configured latency that the dips between punctual blocks nearly fill.
+        let dip = self.window_dip.max(self.previous_dip);
+        let needed = dip.saturating_add(self.min_tolerance).max(self.floor);
+        self.previous_dip = self.window_dip;
         self.window_played = 0;
         self.window_high = 0;
         self.window_dip = 0;
@@ -228,9 +237,7 @@ impl PlayoutController {
             } else {
                 excess / 2
             };
-            // Drift correction drains the buffer slowly. A target below half its level would put
-            // the discard threshold under what is still queued, and the next block would be cut.
-            self.retarget((self.target - step).max(self.target.min(level / 2)));
+            self.retarget(self.target - step);
         }
     }
 
@@ -267,6 +274,7 @@ impl PlayoutController {
                     return Period::Silence;
                 }
             }
+            self.recovering = 0;
             if let Some(silent) = self.starved.take()
                 && self.stalled(silent)
             {
@@ -298,21 +306,23 @@ impl PlayoutController {
             self.level -= (self.level - sample) >> LEVEL_SMOOTHING_SHIFT;
         }
 
-        // The ceiling follows a draining startup backlog down to the configured level.
+        // The ceiling follows a draining backlog down to the configured level. It stays as far
+        // above the smoothed level as it is above the target once drained, which leaves room for
+        // the blocks that keep arriving.
         let level_frames = usize::try_from(self.level >> LEVEL_FRACTION_BITS).unwrap_or(usize::MAX);
+        let headroom = self.resync_level - self.target;
         self.ceiling = self
             .resync_level
-            .max(self.ceiling.min(level_frames.saturating_add(self.tolerance)));
+            .max(self.ceiling.min(level_frames.saturating_add(headroom)));
 
-        if self.ceiling < buffered {
-            if !recovering {
-                return self.resync(buffered, requested);
-            }
+        if recovering && self.target.saturating_add(self.tolerance) < buffered {
             // The rest of the burst that ended a stall: keep it as if it had arrived in one piece.
             self.grow(buffered);
             if let Some(period) = self.start(buffered, requested, self.trim_on_resume) {
                 return period;
             }
+        } else if self.ceiling < buffered {
+            return self.resync(buffered, requested);
         }
 
         let correction = (requested / DRIFT_CORRECTION_DIVISOR).max(1);

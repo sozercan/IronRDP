@@ -366,13 +366,23 @@ impl Link {
     }
 
     /// Sends `blocks` blocks back to back and plays until the last one has arrived.
-    fn play(&mut self, blocks: usize, mut late: impl FnMut(usize) -> usize) {
+    fn play(&mut self, blocks: usize, late: impl FnMut(usize) -> usize) {
+        self.send(blocks, late);
+        self.run();
+    }
+
+    /// Sends `blocks` blocks back to back, starting now.
+    fn send(&mut self, blocks: usize, mut late: impl FnMut(usize) -> usize) {
         let start = self.now;
         let mut previous = start;
         self.arrivals.extend((0..blocks).map(|index| {
             previous = previous.max(start + index * self.block + late(index));
             previous
         }));
+    }
+
+    /// Plays until every block sent has arrived.
+    fn run(&mut self) {
         while !self.arrivals.is_empty() {
             self.callback();
         }
@@ -544,9 +554,7 @@ fn burst_split_across_two_callbacks_is_kept() {
     let resumed = link.now + 8 * Link::BLOCK;
     link.arrivals.extend([resumed; 2]);
     link.arrivals.extend([resumed + Link::CALLBACK; 6]);
-    while !link.arrivals.is_empty() {
-        link.callback();
-    }
+    link.run();
     link.play(40, |_| 0);
 
     assert_eq!(link.skipped, skipped, "late audio was discarded");
@@ -554,12 +562,12 @@ fn burst_split_across_two_callbacks_is_kept() {
 
 // oracle: regression, one stall grew the target, and 40 s later the shrinking target discarded 210 ms of the backlog
 // that drift correction was still draining.
-#[test]
-fn single_stall_is_drained_without_discarding_audio() {
-    let mut link = Link::new(60);
+#[rstest]
+fn single_stall_is_drained_without_discarding_audio(#[values(128, 512, 1024)] period: usize) {
+    let mut link = Link::with(60, Link::BLOCK, period);
     let floor = link.controller.target();
 
-    link.play(180_000 / 46, |index| if index == 50 { 375 * 48 } else { 0 });
+    link.play(240_000 / 46, |index| if index == 50 { 375 * 48 } else { 0 });
 
     assert_eq!(link.skipped, 0);
     assert_eq!(link.controller.target(), floor);
@@ -581,4 +589,84 @@ fn recurring_stalls_keep_the_target_they_need(
 
     assert_eq!(link.underruns, underruns, "underruns after the target adapted");
     assert_eq!(link.skipped, skipped, "audio was discarded");
+}
+
+// oracle: regression, a stall that ended a sound left its recovery time running through the silence, and the start
+// of the next sound a minute later grew the target as if it were the rest of that stall's burst.
+#[test]
+fn recovery_time_does_not_outlast_the_sound() {
+    let mut link = Link::new(60);
+    link.play(40, |_| 0);
+
+    // A 100 ms stall ends with the last two blocks of the sound, then nothing for a minute.
+    let resumed = link.now + 2 * Link::BLOCK + 100 * 48;
+    link.arrivals.extend([resumed; 2]);
+    link.run();
+    link.silence(60 * 48_000);
+    let target = link.controller.target();
+
+    // The next sound starts with a burst that arrives in two parts.
+    link.arrivals.extend([link.now; 3]);
+    link.arrivals.extend([link.now + Link::CALLBACK; 6]);
+    link.run();
+
+    assert_eq!(link.controller.target(), target);
+}
+
+// oracle: regression, the discard threshold followed the smoothed level down to less than a wave block above it, so
+// a backlog kept at the start was cut by the next punctual block.
+#[rstest]
+#[case::built_up_while_the_device_opened(60, 0)]
+#[case::left_by_a_stall_too_long_to_adapt_to(100, 500)]
+fn backlog_that_was_kept_is_not_cut_by_the_next_block(#[case] latency_ms: u64, #[case] stall_ms: usize) {
+    let mut link = Link::new(latency_ms);
+    link.arrivals.extend([0; 7]);
+
+    link.play(20_000 / 46, |index| if index == 100 { stall_ms * 48 } else { 0 });
+
+    assert_eq!(link.skipped, 0);
+}
+
+// oracle: regression, the second part of a split burst stayed under the discard threshold and was kept without
+// growing the target, so the buffer drained and the same stall starved the device again.
+#[test]
+fn burst_split_under_the_discard_threshold_still_grows_the_target() {
+    let mut link = Link::new(60);
+    link.play(40, |_| 0);
+
+    let resumed = link.now + 8 * Link::BLOCK;
+    link.arrivals.extend([resumed; 3]);
+    link.arrivals.extend([resumed + Link::CALLBACK; 5]);
+    link.run();
+
+    assert!(300 * 48 < link.controller.target());
+}
+
+// oracle: regression, a stall every 12 s fell outside each ten-second window, so the target halved before every
+// stall and the device starved every time.
+#[rstest]
+fn stalls_further_apart_than_a_window_keep_the_target(
+    #[values(12, 15)] every_s: usize,
+    #[values(180, 300)] stall_ms: usize,
+    #[values(128, 512, 1024)] period: usize,
+) {
+    let mut link = Link::with(60, Link::BLOCK, period);
+    let cadence = every_s * 1000 / 46;
+
+    // One stream for four minutes, the first of them to learn the connection.
+    link.send(240_000 / 46, |index| {
+        if index % cadence == cadence - 1 {
+            stall_ms * 48
+        } else {
+            0
+        }
+    });
+    while link.now < 60 * 48_000 {
+        link.callback();
+    }
+    let underruns = link.underruns;
+    link.run();
+
+    assert_eq!(link.underruns, underruns, "underruns after the target adapted");
+    assert_eq!(link.skipped, 0, "audio was discarded");
 }
