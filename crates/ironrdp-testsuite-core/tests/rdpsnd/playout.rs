@@ -696,3 +696,39 @@ fn pauses_at_the_start_of_a_sound_leave_the_target_alone() {
     link.play(40, |index| if index == 20 { 190 * 48 } else { 0 });
     assert!(floor < link.controller.target());
 }
+
+// oracle: regression, an earlier stall held a short reply for the previous 400 ms target
+// and trimming a normal pair of blocks removed the start of the next sound.
+#[rstest]
+#[case::spaced(60, 0)]
+#[case::coalesced(60, Link::BLOCK)]
+#[case::target_below_one_block(40, Link::BLOCK)]
+fn interactive_reply_after_silence_starts_with_both_blocks_intact(
+    #[case] latency_ms: u64,
+    #[case] delay: usize,
+    #[values(128, 512, 1024)] period: usize,
+) {
+    let mut link = Link::with(latency_ms, Link::BLOCK, period);
+    let floor = link.controller.target();
+    link.play(300, |i| if i == 250 { 375 * 48 } else { 0 });
+    assert!(link.controller.target() > 2 * Link::BLOCK);
+    link.silence(2 * 48_000);
+
+    let skipped = link.skipped;
+    link.play(2, |index| if index == 0 { delay } else { 0 });
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.controller.target(), floor);
+    assert_eq!(link.skipped, skipped);
+}
+
+// oracle: mutant treating a network outage as a fresh start and playing the entire stale burst.
+#[rstest]
+fn interactive_playback_still_trims_a_backlog_after_long_silence(#[values(5, 15)] blocks: usize) {
+    let mut link = Link::new(60);
+    link.play(20, |_| 0);
+    link.silence(48_000);
+    link.arrivals.extend(core::iter::repeat_n(link.now, blocks));
+    link.run();
+    assert!(link.buffered <= link.controller.target());
+    assert!(link.skipped > 0);
+}

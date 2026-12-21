@@ -19,8 +19,9 @@
 //!   late enough to starve the device, the target grows to keep the burst that ends the stall,
 //!   whether it arrives in one piece or several, up to [`MAX_ADAPTIVE_TARGET`]. It shrinks again
 //!   once the buffer has kept unused headroom for two ten-second windows.
-//!   An underrun followed by a longer silence is the end of a sound and leaves the target alone,
-//!   and so do the first seconds of a sound, when the sender's own pauses and bursts arrive.
+//!   When the buffer stays empty longer than that limit, interactive playback returns to the
+//!   configured latency for the next sound. The first seconds of a sound do not grow the target,
+//!   as the sender's own pauses and bursts arrive.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -116,6 +117,9 @@ pub struct PlayoutController {
     state: State,
     /// Interactive playback trims stale frames on recovery, but preserves the start of a sound.
     trim_on_resume: bool,
+    /// Largest opening to preserve after silence, allowing a pair of ordinary Windows
+    /// wave blocks (about 46 ms each) even at lower configured latencies.
+    opening_limit: usize,
     /// Smoothed buffer level, in frames scaled by `2^LEVEL_FRACTION_BITS`.
     level: u64,
     /// While buffering: the level seen in the previous period, and how long it has not changed, in
@@ -160,6 +164,7 @@ impl PlayoutController {
             ceiling: 0,
             state: State::Buffering,
             trim_on_resume,
+            opening_limit: floor.max(frames(Duration::from_millis(50))).saturating_mul(2),
             level: 0,
             buffering_level: 0,
             buffering_stalled: 0,
@@ -196,11 +201,15 @@ impl PlayoutController {
         }
         let step = late.saturating_add(self.min_tolerance);
         self.retarget(self.target.saturating_add(step).min(self.limit));
+        // The stall needed all of the new target, which no period was there to measure.
+        self.reset_window(self.target);
+    }
+
+    fn reset_window(&mut self, previous_dip: usize) {
         self.window_played = 0;
         self.window_high = 0;
         self.window_dip = 0;
-        // The stall needed all of the new target, which no period was there to measure.
-        self.previous_dip = self.target;
+        self.previous_dip = previous_dip;
     }
 
     /// Starts playing from `buffered` frames, after trimming them to the target if `trim` is set.
@@ -231,10 +240,7 @@ impl PlayoutController {
         // above a configured latency that the dips between punctual blocks nearly fill.
         let dip = self.window_dip.max(self.previous_dip);
         let needed = dip.saturating_add(self.min_tolerance).max(self.floor);
-        self.previous_dip = self.window_dip;
-        self.window_played = 0;
-        self.window_high = 0;
-        self.window_dip = 0;
+        self.reset_window(self.window_dip);
         if needed < self.target {
             let excess = self.target - needed;
             let step = if excess <= self.min_tolerance {
@@ -275,15 +281,25 @@ impl PlayoutController {
                 if buffered == 0 || self.buffering_stalled < self.target {
                     if let Some(silent) = self.starved.as_mut() {
                         *silent = silent.saturating_add(requested);
+                        // Reset while empty. Waiting for the next sound to fill the old target
+                        // can delay a short reply by the entire adaptive buffer a second time.
+                        if self.trim_on_resume && buffered == 0 && self.limit < *silent && self.floor < self.target {
+                            self.retarget(self.floor);
+                            self.reset_window(0);
+                        }
                     }
                     return Period::Silence;
                 }
             }
             self.recovering = 0;
+            let mut trim = self.trim_on_resume && self.state == State::Rebuffering;
             if let Some(silent) = self.starved.take() {
                 if self.limit < silent {
                     // The silence ended a sound, and this is the start of the next one.
                     self.settling = self.settling_time;
+                    // The block that crosses the target may arrive with the preceding one.
+                    // Keep that opening intact, but trim larger backlogs after an outage.
+                    trim &= self.opening_limit < buffered;
                 } else if self.stalled(silent) {
                     self.grow(buffered);
                     self.recovering = self.burst;
@@ -291,7 +307,6 @@ impl PlayoutController {
             }
             self.buffering_level = 0;
             self.buffering_stalled = 0;
-            let trim = self.trim_on_resume && self.state == State::Rebuffering;
             self.state = State::Playing;
             if let Some(period) = self.start(buffered, requested, trim) {
                 return period;
