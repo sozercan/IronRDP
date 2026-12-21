@@ -1026,6 +1026,12 @@ impl RdpInputSender {
         self.input_sender.try_reserve()
     }
 
+    /// Waits for an input slot without blocking the caller's thread.
+    /// As with [`Self::try_reserve`], update local input state only after acquiring the slot.
+    pub async fn reserve(&self) -> Result<mpsc::Permit<'_, RdpInputEvent>, mpsc::error::SendError<()>> {
+        self.input_sender.reserve().await
+    }
+
     /// Queues `event`, waiting for room in the bounded input queue.
     ///
     /// Returns `false` once the session has stopped reading input.
@@ -6121,6 +6127,7 @@ async fn active_session(
     let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    let mut software_pointer = connection_result.pointer_software_rendering;
     // The text input area last reported to the front end, or `None` until the first report of this
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
@@ -6227,6 +6234,9 @@ async fn active_session(
     let mut media_redirection = crate::media_redirection::MediaRedirection::default();
 
     let mut after_graphics = VecDeque::new();
+    // A stalled desktop retains only the unconsumed part of one frame's damage list.
+    // Keep reads and resizes behind it so these regions still refer to the same image.
+    let mut waiting_desktop = VecDeque::new();
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let framebuffer_size = (image.width(), image.height());
@@ -6300,8 +6310,11 @@ async fn active_session(
         };
         let mut received_from_server = false;
         let graphics = active_stage.get_dvc::<crate::background_graphics::GraphicsWorker>();
+        let inline_graphics = graphics.is_none();
         let pending = graphics.as_ref().is_some_and(|gfx| gfx.processor().pending());
-        let can_read = after_graphics.is_empty() && !graphics.is_some_and(|gfx| gfx.processor().full());
+        let desktop_waiting = !waiting_desktop.is_empty();
+        let can_read =
+            !desktop_waiting && after_graphics.is_empty() && !graphics.is_some_and(|gfx| gfx.processor().full());
         let mut iteration = if let Some(outputs) = initial_outputs.take() {
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
@@ -6309,7 +6322,8 @@ async fn active_session(
         } else if !pending && matches!(after_graphics.front(), Some(ActiveStageOutput::DeactivateAll)) {
             after_graphics.pop_front();
             ActiveSessionIteration::outputs(vec![ActiveStageOutput::DeactivateAll])
-        } else if (pending || after_graphics.is_empty())
+        } else if !desktop_waiting
+            && (pending || after_graphics.is_empty())
             && !graceful_shutdown_sent
             && let Some(mut request) = resize_queue.take_ready(&active_stage)
         {
@@ -6383,6 +6397,14 @@ async fn active_session(
                         Vec::new()
                     };
                     ActiveSessionIteration::outputs(outputs)
+                }
+                ready = output_event_sender.reserve_ordered(), if desktop_waiting => {
+                    let permit = ready?;
+                    let (width, height) = desktop_update_extent.expect("desktop extent for pending frame");
+                    let region = waiting_desktop.pop_front().expect("deferred desktop region");
+                    let update = pack_desktop_update(&image, width, height, region)?;
+                    permit.send(RdpOutputEvent::DesktopUpdate(update));
+                    continue 'outer;
                 }
                 // The last paint can fill the queue. Wait here for each deferred window
                 // order so a slow consumer cannot stop outbound input at that boundary.
@@ -7303,7 +7325,8 @@ async fn active_session(
 
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
-        for out in iteration.outputs {
+        let mut outputs = iteration.outputs.into_iter();
+        while let Some(out) = outputs.next() {
             match out {
                 ActiveStageOutput::AutoReconnectCookie(cookie) => {
                     *auto_reconnect_cookie = Some(cookie);
@@ -7342,17 +7365,42 @@ async fn active_session(
                         let extent = (width, height);
                         if desktop_update_extent != Some(extent) {
                             desktop_update_extent = Some(extent);
-                            let update = pack_desktop_update(
-                                &image,
-                                width,
-                                height,
-                                InclusiveRectangle {
-                                    left: 0,
-                                    top: 0,
-                                    right: width.get() - 1,
-                                    bottom: height.get() - 1,
-                                },
-                            )?;
+                            desktop_damage_regions.clear();
+                            desktop_damage_regions.push(InclusiveRectangle {
+                                left: 0,
+                                top: 0,
+                                right: width.get() - 1,
+                                bottom: height.get() - 1,
+                            });
+                        } else if desktop_damage_regions.is_empty() {
+                            desktop_damage_regions.push(region);
+                        }
+                        // Only suspend a final desktop paint. A following control event must
+                        // never overtake it, and a worker or UDP tunnel can supply newer pixels.
+                        let can_pause = received_from_server
+                            && inline_graphics
+                            && !desktop_waiting
+                            && !software_pointer
+                            && !active_stage.reliable_udp_dvc_tunnel_in_use()
+                            && video_deadline.is_none()
+                            && media_deadline.is_none()
+                            && outputs
+                                .as_slice()
+                                .iter()
+                                .all(|out| matches!(out, ActiveStageOutput::GraphicsUpdate(_)));
+                        let mut regions = core::mem::take(&mut desktop_damage_regions).into_iter();
+                        while let Some(region) = regions.next() {
+                            if can_pause {
+                                let Some(permit) = output_event_sender.try_reserve_desktop() else {
+                                    waiting_desktop.push_back(region);
+                                    waiting_desktop.extend(regions);
+                                    break;
+                                };
+                                let update = pack_desktop_update(&image, width, height, region)?;
+                                permit.send(RdpOutputEvent::DesktopUpdate(update));
+                                continue;
+                            }
+                            let update = pack_desktop_update(&image, width, height, region)?;
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::DesktopUpdate(update),
@@ -7363,25 +7411,6 @@ async fn active_session(
                                 return Ok(RdpControlFlow::TerminatedGracefully(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
-                            }
-                            desktop_damage_regions.clear();
-                        } else {
-                            if desktop_damage_regions.is_empty() {
-                                desktop_damage_regions.push(region);
-                            }
-                            for region in desktop_damage_regions.drain(..) {
-                                let update = pack_desktop_update(&image, width, height, region)?;
-                                if !send_active_output_event(
-                                    output_event_sender,
-                                    RdpOutputEvent::DesktopUpdate(update),
-                                    close_receiver,
-                                )
-                                .await?
-                                {
-                                    return Ok(RdpControlFlow::TerminatedGracefully(
-                                        GracefulDisconnectReason::UserInitiated,
-                                    ));
-                                }
                             }
                         }
                         continue;
@@ -7647,6 +7676,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
+                            software_pointer = pointer_software_rendering;
                             resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),
@@ -8072,8 +8102,8 @@ pub async fn __test_active_session(
     mut input: mpsc::Receiver<RdpInputEvent>,
     mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     mut close: watch::Receiver<bool>,
+    output: crate::output_channel::OutputEventSender,
 ) -> SessionResult<bool> {
-    let (output, _events) = crate::output_channel::output_channel(8);
     let (_graceful, mut graceful) = watch::channel(false);
     let tunnel = UdpTunnel {
         transport: Some(udp),
@@ -8085,7 +8115,7 @@ pub async fn __test_active_session(
         tunnel,
         None,
         &output,
-        false,
+        true,
         &mut input,
         &mut channel,
         &mut close,

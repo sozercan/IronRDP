@@ -322,13 +322,21 @@ pub fn output_channel(capacity: usize) -> (OutputEventSender, OutputEventReceive
 }
 
 impl OutputEventSender {
+    /// Reserve an ordered desktop delta before copying pixels from the session image.
+    pub(crate) fn try_reserve_desktop(&self) -> Option<mpsc::Permit<'_, RdpOutputEvent>> {
+        self.must_deliver.try_reserve().ok()
+    }
+
     /// Wait inside the session select before taking an ordered paint or window order.
     /// The session still sends through the normal bounded path.
     pub(crate) async fn wait_for_capacity(&self) -> ironrdp_session::SessionResult<()> {
+        self.reserve_ordered().await.map(drop)
+    }
+
+    pub(crate) async fn reserve_ordered(&self) -> ironrdp_session::SessionResult<mpsc::Permit<'_, RdpOutputEvent>> {
         self.must_deliver
             .reserve()
             .await
-            .map(drop)
             .map_err(|error| ironrdp_session::custom_err!("output_event_sender", error))
     }
 

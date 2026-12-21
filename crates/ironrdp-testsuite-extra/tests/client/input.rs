@@ -1,7 +1,8 @@
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
-use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
+use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
+use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender, RdpOutputEvent};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_rdpeudp_tokio::{TunnelMessage, UdpTransport};
 use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _, DuplexStream};
@@ -52,6 +53,7 @@ fn queued_samples_check_the_channel_at_delivery() {
 struct Fixture {
     sender: RdpInputSender,
     peer: DuplexStream,
+    events: OutputEventReceiver,
     datagram: mpsc::Sender<TunnelMessage>,
     session: Pin<Box<dyn Future<Output = ironrdp_session::SessionResult<bool>>>>,
     _out: mpsc::Receiver<TunnelMessage>,
@@ -67,6 +69,7 @@ fn fixture(
     let (tcp, peer) = tokio::io::duplex(stream_capacity);
     let (datagram, rx) = mpsc::channel(1);
     let (tx, out) = mpsc::channel(1);
+    let (output, events) = output_channel(8);
     let session = ironrdp_client::rdp::__test_active_session(
         connection(),
         tcp,
@@ -74,13 +77,81 @@ fn fixture(
         input,
         channel,
         close,
+        output,
     );
     Fixture {
         sender,
         peer,
+        events,
         datagram,
         session: Box::pin(session),
         _out: out,
+    }
+}
+
+// oracle: the server must receive the key before the display consumes even the first bitmap.
+// Successive paints of the same pixel must still arrive in wire order.
+#[tokio::test(start_paused = true)]
+async fn stalled_desktop_delivers_input_without_losing_paints() {
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+    use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, UpdateCode};
+    use ironrdp_pdu::geometry::InclusiveRectangle;
+    use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
+
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture(1024, 1, channel, close);
+    let mut cx = Context::from_waker(Waker::noop());
+    for blue in 1..=12 {
+        let bitmap = encode_vec(&BitmapUpdateData {
+            rectangles: vec![BitmapData {
+                rectangle: InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                width: 1,
+                height: 1,
+                bits_per_pixel: 24,
+                compression_flags: Compression::empty(),
+                compressed_data_header: None,
+                bitmap_data: &[blue, 0, 0, 0],
+            }],
+        })
+        .unwrap();
+        let mut frame = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), 3 + bitmap.len())).unwrap();
+        frame.push(UpdateCode::Bitmap.as_u8());
+        frame.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_le_bytes());
+        frame.extend_from_slice(&bitmap);
+        live.peer.write_all(&frame).await.unwrap();
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    }
+    let key = FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e);
+    let expected = encode_vec(&FastPathInput::new(vec![key]).unwrap()).unwrap();
+    live.sender
+        .try_send(RdpInputEvent::FastPath([key].into_iter().collect()))
+        .unwrap();
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    let mut sent = vec![0; expected.len()];
+    assert!(matches!(
+        core::pin::pin!(live.peer.read_exact(&mut sent)).poll(&mut cx),
+        Poll::Ready(Ok(_))
+    ));
+    assert_eq!(sent, expected);
+
+    for blue in 1..=12 {
+        let update = loop {
+            assert!(live.session.as_mut().poll(&mut cx).is_pending());
+            match core::pin::pin!(live.events.recv()).poll(&mut cx) {
+                Poll::Ready(Some(RdpOutputEvent::DesktopUpdate(update))) => break update,
+                Poll::Ready(Some(_)) => continue,
+                _ => panic!("missing desktop update"),
+            }
+        };
+        assert_eq!(update.buffer()[0], blue);
+        assert_eq!(update.buffer().len(), if blue == 1 { 128 * 96 } else { 1 });
     }
 }
 
