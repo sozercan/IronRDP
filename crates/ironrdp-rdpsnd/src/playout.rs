@@ -16,8 +16,9 @@
 //!   trimmed after an underrun to leave the target queued after the first device period, keeping a
 //!   cushion for the next wave block;
 //! - it adapts the target to the connection. The configured latency is a floor: when blocks arrive
-//!   late enough to starve the device, the target grows to keep the burst that ends the stall, up
-//!   to [`MAX_ADAPTIVE_TARGET`], and it shrinks again while the buffer keeps unused headroom.
+//!   late enough to starve the device, the target grows to keep the burst that ends the stall,
+//!   whether it arrives in one piece or several, up to [`MAX_ADAPTIVE_TARGET`]. It shrinks again
+//!   while the buffer keeps unused headroom, no faster than drift correction drains the buffer.
 //!   An underrun followed by a longer silence is the end of a sound and leaves the target alone,
 //!   and so does the first second of a stream, when the sender's own start-up burst arrives.
 //!
@@ -45,6 +46,9 @@ pub const MAX_ADAPTIVE_TARGET: Duration = Duration::from_millis(400);
 ///
 /// A sender starts a sound with a pause and a burst that say nothing about the connection.
 const SETTLING_TIME: Duration = Duration::from_secs(1);
+
+/// Device time after a stall ends during which more of the audio it held up may still arrive.
+const BURST_TIME: Duration = Duration::from_millis(200);
 
 /// Playing time observed before a grown target is reduced.
 const ADAPTATION_WINDOW: Duration = Duration::from_secs(10);
@@ -84,9 +88,14 @@ pub struct PlayoutController {
     starved: Option<usize>,
     /// Frames of device time left before the target may grow.
     settling: usize,
-    /// Frames played in the current adaptation window, and the deepest a period left the buffer
-    /// below its smoothed level in it.
+    /// Frames of device time left in which a backlog is the rest of the burst that ended a stall.
+    recovering: usize,
+    /// Length of that time, in frames.
+    burst: usize,
+    /// Frames played in the current adaptation window, the highest smoothed level in it, and the
+    /// deepest a period left the buffer below that level.
     window_played: usize,
+    window_high: usize,
     window_dip: usize,
     /// Length of an adaptation window, in frames.
     window: usize,
@@ -131,7 +140,10 @@ impl PlayoutController {
             min_backlog: frames(Duration::from_millis(200)),
             starved: None,
             settling: frames(SETTLING_TIME),
+            recovering: 0,
+            burst: frames(BURST_TIME),
             window_played: 0,
+            window_high: 0,
             window_dip: 0,
             window: frames(ADAPTATION_WINDOW).max(1),
             tolerance: 0,
@@ -155,33 +167,51 @@ impl PlayoutController {
         self.resync_level = target + self.tolerance + target.max(self.min_backlog);
     }
 
-    /// Grows the target when playback resumes after `silent` frames of silence with `buffered`
-    /// frames queued.
+    /// Returns whether `silent` frames of silence were a stall the target adapts to.
+    ///
+    /// A gap longer than the largest target is the end of a sound or a stalled connection, which
+    /// no buffer of that size would have bridged.
+    fn stalled(&self, silent: usize) -> bool {
+        self.floor < self.limit && silent <= self.limit && self.settling == 0
+    }
+
+    /// Grows the target to keep the `buffered` frames queued when a stall ends.
     ///
     /// Audio that was held up arrives in a burst, so what is queued beyond the target is how much
     /// more buffer would have kept the device playing. The target grows to keep that burst rather
-    /// than discard it. A sender that paused leaves no burst. A gap longer than the largest
-    /// target is the end of a sound or a stalled connection, which no buffer of that size would
-    /// have bridged.
-    fn grow(&mut self, silent: usize, buffered: usize) {
+    /// than discard it. A sender that paused leaves no burst.
+    fn grow(&mut self, buffered: usize) {
         let late = buffered.saturating_sub(self.target);
-        if self.limit <= self.target || self.limit < silent || late == 0 || self.settling != 0 {
+        if self.limit <= self.target || late == 0 {
             return;
         }
         let step = late.saturating_add(self.min_tolerance);
         self.retarget(self.target.saturating_add(step).min(self.limit));
         self.window_played = 0;
+        self.window_high = 0;
         self.window_dip = 0;
     }
 
-    /// Records how far a period left the buffer below its smoothed level and, once per window,
-    /// moves a grown target halfway to what the deepest dip needed.
+    /// Starts playing from `buffered` frames, after trimming them to the target if `trim` is set.
+    fn start(&mut self, buffered: usize, requested: usize, trim: bool) -> Option<Period> {
+        if trim && self.target.saturating_add(self.tolerance.max(requested)) < buffered {
+            return Some(self.resync(buffered, requested));
+        }
+        self.level = scaled(buffered);
+        self.ceiling = self.resync_level.max(buffered + self.tolerance);
+        None
+    }
+
+    /// Records how far a period left the buffer below the level it had and, once per window, moves
+    /// a grown target halfway to what the deepest dip needed.
     ///
-    /// The dip is measured against the smoothed level rather than the target, so it holds while
-    /// drift correction is still draining the buffer towards a reduced target.
+    /// The dip is measured against the highest smoothed level of the window. The level itself
+    /// follows the buffer down during a stall, which would hide how long the stall was, and the
+    /// target, which the buffer may still be draining towards, says nothing about it.
     fn observe(&mut self, left: usize, requested: usize) {
         let level = usize::try_from(self.level >> LEVEL_FRACTION_BITS).unwrap_or(usize::MAX);
-        self.window_dip = self.window_dip.max(level.saturating_sub(left));
+        self.window_high = self.window_high.max(level);
+        self.window_dip = self.window_dip.max(self.window_high.saturating_sub(left));
         self.window_played = self.window_played.saturating_add(requested);
         if self.window_played < self.window {
             return;
@@ -189,6 +219,7 @@ impl PlayoutController {
         // A third of the configured latency stays spare below the deepest dip.
         let needed = self.window_dip.saturating_add(self.floor / 3).max(self.floor);
         self.window_played = 0;
+        self.window_high = 0;
         self.window_dip = 0;
         if needed < self.target {
             let excess = self.target - needed;
@@ -197,7 +228,9 @@ impl PlayoutController {
             } else {
                 excess / 2
             };
-            self.retarget(self.target - step);
+            // Drift correction drains the buffer slowly. A target below half its level would put
+            // the discard threshold under what is still queued, and the next block would be cut.
+            self.retarget((self.target - step).max(self.target.min(level / 2)));
         }
     }
 
@@ -234,19 +267,22 @@ impl PlayoutController {
                     return Period::Silence;
                 }
             }
-            if let Some(silent) = self.starved.take() {
-                self.grow(silent, buffered);
+            if let Some(silent) = self.starved.take()
+                && self.stalled(silent)
+            {
+                self.grow(buffered);
+                self.recovering = self.burst;
             }
             self.buffering_level = 0;
             self.buffering_stalled = 0;
-            let resume = self.state == State::Rebuffering;
+            let trim = self.trim_on_resume && self.state == State::Rebuffering;
             self.state = State::Playing;
-            if resume && self.trim_on_resume && self.target.saturating_add(self.tolerance.max(requested)) < buffered {
-                return self.resync(buffered, requested);
+            if let Some(period) = self.start(buffered, requested, trim) {
+                return period;
             }
-            self.level = scaled(buffered);
-            self.ceiling = self.resync_level.max(buffered + self.tolerance);
         }
+        let recovering = self.recovering != 0;
+        self.recovering = self.recovering.saturating_sub(requested);
 
         if buffered < requested {
             self.state = State::Rebuffering;
@@ -269,7 +305,14 @@ impl PlayoutController {
             .max(self.ceiling.min(level_frames.saturating_add(self.tolerance)));
 
         if self.ceiling < buffered {
-            return self.resync(buffered, requested);
+            if !recovering {
+                return self.resync(buffered, requested);
+            }
+            // The rest of the burst that ended a stall: keep it as if it had arrived in one piece.
+            self.grow(buffered);
+            if let Some(period) = self.start(buffered, requested, self.trim_on_resume) {
+                return period;
+            }
         }
 
         let correction = (requested / DRIFT_CORRECTION_DIVISOR).max(1);
