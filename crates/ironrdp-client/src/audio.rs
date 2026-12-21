@@ -344,7 +344,7 @@ fn run_capture(
                 .try_send_dvc(id, messages, move || {
                     drop(slot);
                     let fresh = open.load(Ordering::Acquire) && Instant::now() < deadline;
-                    let count = if fresh { &sent.sent } else { &sent.expired };
+                    let count = if fresh { &sent.forwarded } else { &sent.expired };
                     count.fetch_add(1, Ordering::Relaxed);
                     fresh
                 })
@@ -381,9 +381,9 @@ fn run_capture(
 /// What became of the packets one microphone channel captured.
 #[derive(Default)]
 struct PacketCounts {
-    /// Written to the connection.
-    sent: AtomicU64,
-    /// Waited in the input queue past their deadline.
+    /// Handed to the session to write while still fresh.
+    forwarded: AtomicU64,
+    /// Waited in the input queue past their deadline, or until the channel closed.
     expired: AtomicU64,
     /// Captured while four earlier packets were still queued.
     busy: AtomicU64,
@@ -397,7 +397,7 @@ impl PacketCounts {
     fn report(&self) {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         debug!(
-            sent = load(&self.sent),
+            forwarded = load(&self.forwarded),
             expired = load(&self.expired),
             busy = load(&self.busy),
             held = load(&self.held),
