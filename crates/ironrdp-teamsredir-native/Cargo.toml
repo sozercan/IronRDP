@@ -27,9 +27,9 @@ audio = ["webrtc", "dep:ironrdp-rdpsnd-native", "dep:ironrdp-rdpsnd", "dep:ironr
 webview = ["dep:webview2-com", "dep:windows", "dep:windows-core"]
 
 [dependencies]
-ironrdp-dvc = { version = "0.10", path = "../ironrdp-dvc" } # public
-ironrdp-pdu = { version = "0.11", path = "../ironrdp-pdu" } # public
-ironrdp-svc = { version = "0.10", path = "../ironrdp-svc" } # public
+ironrdp-dvc = { version = "0.11", path = "../ironrdp-dvc" } # public
+ironrdp-pdu = { version = "0.12", path = "../ironrdp-pdu" } # public
+ironrdp-svc = { version = "0.11", path = "../ironrdp-svc" } # public
 ironrdp-teamsredir = { version = "0.1.0", path = "../ironrdp-teamsredir" } # public
 tracing = { version = "0.1", features = ["log"] }
 
@@ -39,13 +39,13 @@ bytes = { version = "1", optional = true }
 # Not used directly: a floor for rtc-stun, which uses `crc::Table` but asks only for crc 3.0.1.
 # TODO: drop this dependency once rtc-stun declares crc 3.4 or later itself.
 crc = { version = "3.4", optional = true }
-rtc = { version = "=0.21.3", default-features = false, features = ["crypto-aws-lc-rs"], optional = true }
+rtc = { version = "=0.21.4", default-features = false, features = ["crypto-aws-lc-rs"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
-webrtc = { version = "=0.21.3", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"], optional = true }
+webrtc = { version = "=0.21.4", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"], optional = true }
 
-ironrdp-rdpeai = { version = "0.3", path = "../ironrdp-rdpeai", optional = true }
-ironrdp-rdpsnd = { version = "0.11", path = "../ironrdp-rdpsnd", optional = true }
-ironrdp-rdpsnd-native = { version = "0.9", path = "../ironrdp-rdpsnd-native", features = ["capture"], optional = true }
+ironrdp-rdpeai = { version = "0.4", path = "../ironrdp-rdpeai", optional = true }
+ironrdp-rdpsnd = { version = "0.12", path = "../ironrdp-rdpsnd", optional = true }
+ironrdp-rdpsnd-native = { version = "0.10", path = "../ironrdp-rdpsnd-native", features = ["capture"], optional = true }
 opus2 = { version = "0.4", features = ["bundled"], optional = true }
 
 [target.'cfg(windows)'.dependencies]

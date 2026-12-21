@@ -93,6 +93,32 @@ impl AudioQualityMode {
     }
 }
 
+/// The implementation of the Windows security packages that authenticates CredSSP and the gateway.
+///
+/// The default is [`SspiBackend::Windows`] in Windows builds with the `native-sspi` feature, and
+/// [`SspiBackend::Sspi`] otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SspiBackend {
+    /// The sspi crate, available on every platform.
+    Sspi,
+    /// The Windows SSPI, available in Windows builds with the `native-sspi` feature.
+    ///
+    /// Windows locates the KDC itself and ignores KDC proxy settings.
+    /// It signs in with a smart card through the card's minidriver, so an emulated smart card is not supported,
+    /// and it does not support Remote Credential Guard.
+    Windows,
+}
+
+impl Default for SspiBackend {
+    fn default() -> Self {
+        if cfg!(all(windows, feature = "native-sspi")) {
+            Self::Windows
+        } else {
+            Self::Sspi
+        }
+    }
+}
+
 /// Fully resolved client configuration.
 ///
 /// This is the typed surface consumed by [`crate::rdp::RdpClient`]. Build it with
@@ -109,8 +135,12 @@ pub struct Config {
     pub(crate) transport: Transport,
     #[cfg(feature = "udp")]
     pub(crate) udp_transport_enabled: bool,
+    #[cfg(feature = "parallel-graphics")]
+    parallel_graphics: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
+    #[cfg(feature = "avd-directstream")]
+    pub(crate) direct_stream_gateway_fallback: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
     #[cfg(feature = "entra-auth")]
@@ -132,6 +162,7 @@ pub struct Config {
     #[cfg(all(windows, feature = "vmconnect"))]
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
+    pub(crate) sspi_backend: SspiBackend,
     pub(crate) remote_guard_mode: RemoteGuardMode,
     /// The Remote Assistance invitation this connection answers as the expert.
     #[cfg(feature = "remote-assistance")]
@@ -145,6 +176,8 @@ pub struct Config {
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) initial_tcp_destination: Option<Destination>,
+    pub(crate) connection_timeout: Duration,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -203,6 +236,12 @@ impl Config {
         &self.transport
     }
 
+    /// Whether this connection can use the shared Progressive tile workers.
+    #[cfg(feature = "parallel-graphics")]
+    pub fn parallel_graphics_enabled(&self) -> bool {
+        self.parallel_graphics
+    }
+
     /// Whether reliable RDP-UDP2 is enabled for eligible direct connections.
     #[cfg(feature = "udp")]
     pub fn udp_transport_enabled(&self) -> bool {
@@ -213,6 +252,14 @@ impl Config {
     #[cfg(feature = "udp")]
     pub fn udp_offer_version(&self) -> UdpVersion {
         self.udp_offer_version
+    }
+
+    /// Whether an Azure Virtual Desktop connection continues through the gateway when DirectStream fails.
+    ///
+    /// See [`ConfigBuilder::with_direct_stream_gateway_fallback`].
+    #[cfg(feature = "avd-directstream")]
+    pub fn direct_stream_gateway_fallback(&self) -> bool {
+        self.direct_stream_gateway_fallback
     }
 
     /// TLS peer-certificate validation policy.
@@ -257,6 +304,11 @@ impl Config {
         self.kerberos_config.as_ref()
     }
 
+    /// The implementation of the security packages that authenticates CredSSP and the gateway.
+    pub fn sspi_backend(&self) -> SspiBackend {
+        self.sspi_backend
+    }
+
     /// Required Remote Credential Guard policy.
     pub fn remote_guard_mode(&self) -> RemoteGuardMode {
         self.remote_guard_mode
@@ -297,6 +349,12 @@ impl Config {
     /// Maximum time a direct connection waits for one resolved server address to accept TCP.
     pub fn tcp_connect_attempt_timeout(&self) -> Option<Duration> {
         self.tcp_connect_attempt_timeout
+    }
+
+    /// Maximum time one connection may take from the moment its transport is connected until the connection sequence
+    /// completes.
+    pub fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
     }
 
     /// Channel/codec runtime toggles.
@@ -384,8 +442,12 @@ impl fmt::Debug for Config {
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
+        #[cfg(feature = "parallel-graphics")]
+        s.field("parallel_graphics", &self.parallel_graphics);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
+        #[cfg(feature = "avd-directstream")]
+        s.field("direct_stream_gateway_fallback", &self.direct_stream_gateway_fallback);
         s.field("certificate_validation", &self.certificate_validation);
         s.field(
             "certificate_validation_callback",
@@ -404,6 +466,7 @@ impl fmt::Debug for Config {
             );
         }
         s.field("kerberos_config", &self.kerberos_config);
+        s.field("sspi_backend", &self.sspi_backend);
         s.field("remote_guard_mode", &self.remote_guard_mode);
         #[cfg(feature = "remote-assistance")]
         s.field("remote_assistance", &self.remote_assistance);
@@ -412,6 +475,7 @@ impl fmt::Debug for Config {
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
+        s.field("connection_timeout", &self.connection_timeout);
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);
@@ -1126,6 +1190,11 @@ impl FromStr for DvcProxyInfo {
 const RDP_DEFAULT_PORT: u16 = 3389;
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+/// The overall connection timeout of the Windows App client, which reads it from its `ConnectionTimeout` core property.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A configuration value that the consumer must supply before [`ConfigBuilder::build`] can succeed.
 ///
@@ -1265,12 +1334,19 @@ pub struct ConfigBuilder {
     rail_system_parameters: Option<Vec<ironrdp_rail::pdu::ClientSystemParameter>>,
 
     transport: TransportKind,
+    /// Negotiate TLS and CredSSP over a named pipe or Hyper-V socket instead of standard RDP security.
+    #[cfg(windows)]
+    local_transport_enhanced_security: bool,
     #[cfg(feature = "udp")]
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
+    #[cfg(feature = "avd-directstream")]
+    direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
     background_graphics: bool,
+    #[cfg(feature = "parallel-graphics")]
+    parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
     #[cfg(feature = "vmconnect")]
@@ -1291,12 +1367,15 @@ pub struct ConfigBuilder {
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
+    sspi_backend: SspiBackend,
     remote_guard_mode: RemoteGuardMode,
     restricted_admin: bool,
     input_send_interval: Option<Duration>,
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    initial_tcp_destination: Option<Destination>,
+    connection_timeout: Option<Duration>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -1999,6 +2078,23 @@ impl ConfigBuilder {
         self
     }
 
+    /// Negotiates TLS and CredSSP over a local transport (a named pipe or a Hyper-V socket), as over TCP.
+    ///
+    /// Local transports default to requesting only standard RDP security (no protocol flag in the
+    /// [2.2.1.1.1] RDP Negotiation Request), which Windows Sandbox and WSLg expect. A server that requires NLA
+    /// on its local endpoint too, such as one authenticating each connection with a generated password, needs
+    /// this; [`with_credssp`](Self::with_credssp) and [`with_tls`](Self::with_tls) then apply as they do over
+    /// TCP. Other transports always negotiate enhanced security, so [`build`](Self::build) rejects this option
+    /// with them.
+    ///
+    /// [2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/902b090b-9cb3-4efc-92bf-ee13373371e3
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_local_transport_enhanced_security(mut self, enabled: bool) -> Self {
+        self.local_transport_enhanced_security = enabled;
+        self
+    }
+
     /// Enables reliable RDP-UDP2 for eligible direct connections.
     ///
     /// Unsupported carriers remain TCP-only, and a failed UDP bootstrap falls
@@ -2022,6 +2118,19 @@ impl ConfigBuilder {
         self
     }
 
+    /// Continue an Azure Virtual Desktop connection through the gateway when DirectStream fails; on by default.
+    ///
+    /// Windows App does not fall back: when DirectStream fails, it ends the connection with a disconnect reason.
+    /// With `false`, the client does the same, and the connection fails with an error whose source is the
+    /// [`ConnectFailure`](ironrdp_directstream_tokio::ConnectFailure) that names the reason, when there is one.
+    /// DirectStream itself is turned on with the `.rdp` property `ironrdp_avd_directstream:i:1`.
+    #[cfg(feature = "avd-directstream")]
+    #[must_use]
+    pub fn with_direct_stream_gateway_fallback(mut self, enabled: bool) -> Self {
+        self.direct_stream_gateway_fallback = Some(enabled);
+        self
+    }
+
     /// Advertises the graphics pipeline ([MS-RDPEGFX]) to the server.
     ///
     /// On by default when an H.264 decoder is configured ([`Self::with_h264_decoder`]), so the
@@ -2041,6 +2150,17 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_background_graphics(mut self, enabled: bool) -> Self {
         self.background_graphics = enabled;
+        self
+    }
+
+    /// Allow this connection to use the shared Progressive tile workers.
+    ///
+    /// The `parallel-graphics` feature enables them by default.
+    /// Disable them when the session should decode all tiles on its own thread.
+    #[cfg(feature = "parallel-graphics")]
+    #[must_use]
+    pub fn with_parallel_graphics(mut self, enabled: bool) -> Self {
+        self.parallel_graphics = Some(enabled);
         self
     }
 
@@ -2136,6 +2256,15 @@ impl ConfigBuilder {
         self
     }
 
+    /// Select the implementation of the security packages that authenticates CredSSP and the gateway.
+    ///
+    /// Defaults to [`SspiBackend::default`].
+    #[must_use]
+    pub fn with_sspi_backend(mut self, backend: SspiBackend) -> Self {
+        self.sspi_backend = backend;
+        self
+    }
+
     /// Require experimental RCG instead of ordinary password-delegating CredSSP.
     ///
     /// Requires the `remote-guard` feature, strict TLS validation, and Kerberos-capable credentials.
@@ -2194,6 +2323,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Dial this address for direct TCP connections until a redirection supplies a new target.
+    /// TLS and CredSSP still authenticate the server named by [`Self::with_destination`].
+    #[must_use]
+    pub fn with_initial_tcp_destination(mut self, destination: Destination) -> Self {
+        self.initial_tcp_destination = Some(destination);
+        self
+    }
+
     /// Bound each TCP connection attempt of a direct connection.
     ///
     /// The destination host name is resolved first, then each address is tried in order, and an
@@ -2203,6 +2340,22 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_tcp_connect_attempt_timeout(mut self, timeout: Duration) -> Self {
         self.tcp_connect_attempt_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound each connection from the moment its transport is connected until the connection sequence completes.
+    ///
+    /// The bound covers the X.224 negotiation, the TLS upgrade, CredSSP or Microsoft Entra authentication and the
+    /// connection finalization, or the RDCleanPath handshake in their place.
+    /// It starts once the TCP connection, the RD Gateway tunnel or the proxy WebSocket is up, so the TCP connect
+    /// attempts and the gateway setup before it are not counted.
+    /// A connection still running when it elapses fails with an error that names the step it was in.
+    /// Each server redirection target and each reconnection gets the full timeout again.
+    /// The default is 900 seconds, the overall connection timeout of the Windows App client.
+    /// [`build`](Self::build) rejects a zero timeout.
+    #[must_use]
+    pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = Some(timeout);
         self
     }
 
@@ -2985,6 +3138,9 @@ impl ConfigBuilder {
         if let Some(timeout) = self.tcp_connect_attempt_timeout {
             anyhow::ensure!(!timeout.is_zero(), "the TCP connect attempt timeout must not be zero");
         }
+        if let Some(timeout) = self.connection_timeout {
+            anyhow::ensure!(!timeout.is_zero(), "the connection timeout must not be zero");
+        }
 
         if let Some(load_balance_info) = &self.load_balance_info {
             anyhow::ensure!(
@@ -3175,10 +3331,17 @@ impl ConfigBuilder {
         // TCP/gateway paths on enhanced security by default.
         // Check before consuming `self.transport` below.
         #[cfg(windows)]
-        let enable_standard_rdp_security = matches!(
+        let local_transport = matches!(
             &self.transport,
             TransportKind::NamedPipe { .. } | TransportKind::HvSocket { .. }
         );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            local_transport || !self.local_transport_enhanced_security,
+            "local transport enhanced security applies only to a named pipe or Hyper-V socket transport"
+        );
+        #[cfg(windows)]
+        let enable_standard_rdp_security = local_transport && !self.local_transport_enhanced_security;
         #[cfg(not(windows))]
         let enable_standard_rdp_security = false;
 
@@ -3334,6 +3497,15 @@ impl ConfigBuilder {
             }
         }
 
+        if self.sspi_backend == SspiBackend::Windows {
+            if !cfg!(all(windows, feature = "native-sspi")) {
+                anyhow::bail!("the Windows SSPI requires a Windows build with the native-sspi feature");
+            }
+            if self.remote_guard_mode.is_enabled() {
+                anyhow::bail!("remote credential guard does not support the Windows SSPI");
+            }
+        }
+
         if self.remote_guard_mode.is_enabled() {
             if !cfg!(feature = "remote-guard") {
                 anyhow::bail!("remote credential guard requires the experimental remote-guard build feature");
@@ -3463,6 +3635,8 @@ impl ConfigBuilder {
             // The legacy field mirrors the mode for consumers that still read it.
             enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            // Set when connecting, from the audio endpoint redirection channel settings.
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
@@ -3510,8 +3684,12 @@ impl ConfigBuilder {
             transport,
             #[cfg(feature = "udp")]
             udp_transport_enabled: self.udp_transport_enabled,
+            #[cfg(feature = "parallel-graphics")]
+            parallel_graphics: self.parallel_graphics.unwrap_or(true),
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
+            #[cfg(feature = "avd-directstream")]
+            direct_stream_gateway_fallback: self.direct_stream_gateway_fallback.unwrap_or(true),
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
             #[cfg(feature = "entra-auth")]
@@ -3533,6 +3711,7 @@ impl ConfigBuilder {
             #[cfg(all(windows, feature = "vmconnect"))]
             vmconnect_framebuffer_redirection,
             kerberos_config,
+            sspi_backend: self.sspi_backend,
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
             background_graphics: self.background_graphics,
@@ -3540,6 +3719,8 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            initial_tcp_destination: self.initial_tcp_destination,
+            connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
             channels: self.channels,
             #[cfg(feature = "w365")]
             applied_cloud_pc_policy,

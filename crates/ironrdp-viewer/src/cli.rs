@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, TwainRedirectionConfig, VmConnectMode,
+    MissingField, SspiBackend as ResolvedSspiBackend, TransportKind, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -28,6 +28,15 @@ pub enum ClipboardType {
     Disable,
     /// Use a stub clipboard backend (for testing or headless usage).
     Stub,
+}
+
+/// CLI selection for the implementation of the security packages (`--sspi`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum SspiBackend {
+    /// The sspi crate.
+    Sspi,
+    /// The Windows SSPI, in Windows builds with the `native-sspi` feature.
+    Windows,
 }
 
 /// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
@@ -122,6 +131,11 @@ struct Args {
     /// Override the agent-compatible RPC endpoint (defaults to the per-user agent endpoint).
     #[clap(long, requires = "rpc")]
     rpc_endpoint: Option<String>,
+
+    /// Existing absolute directory exposed as the download-only RDPDR device DL.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[clap(long, requires = "rpc", value_name = "DIRECTORY")]
+    rdpdr_download_dir: Option<PathBuf>,
 
     #[clap(long, value_parser)]
     gw_endpoint: Option<String>,
@@ -276,6 +290,12 @@ struct Args {
     /// It's not recommended to disable this.
     #[clap(long, alias = "no-nla")]
     no_credssp: bool,
+
+    /// The implementation of the security packages that authenticates CredSSP and the gateway
+    ///
+    /// Defaults to `windows` in Windows builds with the `native-sspi` feature, and to `sspi` otherwise.
+    #[clap(long, value_enum)]
+    sspi: Option<SspiBackend>,
 
     /// The clipboard type
     #[clap(long, value_enum, default_value_t = ClipboardType::Enable)]
@@ -705,6 +725,8 @@ pub struct ViewerConfig {
     dump_rdp: Option<PathBuf>,
     rpc: bool,
     rpc_endpoint: Option<String>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    rdpdr_download_dir: Option<PathBuf>,
     printers: Option<PrinterOptions>,
     named_drives: Vec<NamedDrive>,
     ports: PortOptions,
@@ -734,6 +756,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: false,
                 rpc_endpoint: None,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: None,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -805,6 +829,8 @@ impl ViewerConfig {
                 dump_rdp: None,
                 rpc: true,
                 rpc_endpoint: args.rpc_endpoint,
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                rdpdr_download_dir: args.rdpdr_download_dir,
                 printers: None,
                 named_drives: Vec::new(),
                 ports: PortOptions::default(),
@@ -972,6 +998,8 @@ impl ViewerConfig {
             dump_rdp,
             rpc: false,
             rpc_endpoint: None,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            rdpdr_download_dir: None,
             printers,
             named_drives,
             ports,
@@ -1036,6 +1064,12 @@ impl ViewerConfig {
     /// Endpoint explicitly selected for the RPC host.
     pub fn rpc_endpoint(&self) -> Option<&str> {
         self.rpc_endpoint.as_deref()
+    }
+
+    /// Client directory exposed as a download-only RDPDR device by the RPC host.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn rdpdr_download_dir(&self) -> Option<&std::path::Path> {
+        self.rdpdr_download_dir.as_deref()
     }
 }
 
@@ -1111,6 +1145,12 @@ fn apply_cli_to_builder(
     }
     if let Some(domain) = args.domain {
         builder = builder.with_domain(domain);
+    }
+    if let Some(backend) = args.sspi {
+        builder = builder.with_sspi_backend(match backend {
+            SspiBackend::Sspi => ResolvedSspiBackend::Sspi,
+            SspiBackend::Windows => ResolvedSspiBackend::Windows,
+        });
     }
     if let Some(scale) = args.scale_desktop {
         builder = builder.with_desktop_scale_factor(scale);

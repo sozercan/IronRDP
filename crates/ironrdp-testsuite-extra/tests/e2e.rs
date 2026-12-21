@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use ironrdp::connector;
 use ironrdp::core::{Encode as _, encode_vec, impl_as_any};
+use ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::echo::client::EchoClient;
 use ironrdp::pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
@@ -1225,6 +1226,78 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
             assert!(
                 drawn <= desktop,
                 "the answer drew {drawn} pixels, more than the desktop's {desktop}"
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// With the redraw pacing on, Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all
+/// the others, not one each.
+/// Two redraws is the least: A loaded runner that pauses between writes for longer than the redraw interval may split
+/// the others further, but only a pause after every write would give each request its own redraw.
+// oracle: mutant answering each Refresh Rect PDU with its own redraw, or a server that leaves out the interval
+// `enable_redraw_pacing` set
+#[tokio::test]
+async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
+    const BURST: usize = 20;
+    let tile = InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 63,
+        bottom: 63,
+    };
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions {
+            redraw_interval: Some(server::DEFAULT_REDRAW_INTERVAL),
+            ..Default::default()
+        },
+        |connector| connector,
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            for _ in 0..BURST {
+                write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&tile)).await;
+            }
+            // The server sends nothing else meanwhile, so two quiet seconds end the answers.
+            let mut drawn = 0;
+            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(2), framed.read_pdu()).await {
+                let (action, payload) = frame.expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    if let ActiveStageOutput::GraphicsUpdate(region) = output {
+                        drawn += region
+                            .intersect(&tile)
+                            .map_or(0, |part| usize::from(part.width()) * usize::from(part.height()));
+                    }
+                }
+            }
+
+            let redraws = drawn / (usize::from(tile.width()) * usize::from(tile.height()));
+            assert!(
+                (2..BURST).contains(&redraws),
+                "the burst of {BURST} is answered with 2 to {} redraws of the area, not {redraws}",
+                BURST - 1
             );
             (stage, framed)
         },
@@ -2721,7 +2794,7 @@ async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum
 #[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId))]
 #[tokio::test]
 async fn server_disconnect_reason_remains_typed_through_tls(#[case] reason: ErrorInfo) {
-    let (legacy_reason, metadata) = run_client_server_disconnect(reason).await;
+    let (legacy_reason, metadata) = run_client_server_disconnect(ServerEvent::Disconnect(reason)).await;
     assert_reason(Some(legacy_reason), reason);
     assert_eq!(metadata, vec![reason], "typed metadata precedes legacy termination");
 }
@@ -2729,8 +2802,10 @@ async fn server_disconnect_reason_remains_typed_through_tls(#[case] reason: Erro
 // oracle: regression Devolutions/IronRDP#2744 (do not reuse metadata for an unclassified disconnect)
 #[tokio::test]
 async fn server_disconnect_without_error_info_does_not_invoke_handler() {
-    let (legacy_reason, metadata) =
-        run_client_server_disconnect(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None)).await;
+    let (legacy_reason, metadata) = run_client_server_disconnect(ServerEvent::Disconnect(
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
+    ))
+    .await;
     assert!(matches!(
         legacy_reason,
         session::GracefulDisconnectReason::ServerInitiated
@@ -2761,7 +2836,15 @@ async fn locally_closed_client_does_not_invoke_server_error_info_handler() {
     assert_eq!(metadata_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
 }
 
-async fn run_client_server_disconnect(reason: ErrorInfo) -> (session::GracefulDisconnectReason, Vec<ErrorInfo>) {
+// oracle: spec MS-RDPBCGR §3.1.5.1.1 A user ending the session on the server sends rn-user-requested.
+#[tokio::test]
+async fn user_requested_disconnect_on_server_reaches_the_client_without_an_error() {
+    let (reason, metadata) = run_client_server_disconnect(ServerEvent::UserRequestedDisconnect).await;
+    assert!(matches!(reason, session::GracefulDisconnectReason::UserInitiated));
+    assert!(metadata.is_empty());
+}
+
+async fn run_client_server_disconnect(event: ServerEvent) -> (session::GracefulDisconnectReason, Vec<ErrorInfo>) {
     use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
 
     let (display_tx, display_rx) = mpsc::unbounded_channel();
@@ -2780,10 +2863,13 @@ async fn run_client_server_disconnect(reason: ErrorInfo) -> (session::GracefulDi
         }));
         let client_task = tokio::task::spawn_local(client.run());
         let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut event = Some(event);
             loop {
                 match output_rx.recv().await.expect("client output") {
                     RdpOutputEvent::Connected => {
-                        events.send(ServerEvent::Disconnect(reason)).expect("disconnect client");
+                        events
+                            .send(event.take().expect("connected once"))
+                            .expect("disconnect client");
                     }
                     RdpOutputEvent::Terminated(result) => {
                         break Ok((result, metadata_rx.try_iter().collect()));
@@ -4326,6 +4412,10 @@ async fn each_connection_gets_its_own_display_context() {
                 // sends 32 entries for both.
                 assert_eq!(first.pointer_cache_size, 32);
                 assert_eq!(first.color_pointer_cache_size, 32);
+                // oracle: spec MS-RDPBCGR 2.2.7.2.7 (LARGE_POINTER_FLAG_384x384 with a nonzero pointerCacheSize
+                // allows pointers up to 384x384); the IronRDP client offers LARGE_POINTER_FLAG_96x96 and
+                // LARGE_POINTER_FLAG_384x384 with a 32-entry pointer cache (ironrdp-connector connection_activation).
+                assert_eq!(first.max_pointer_size, 384);
 
                 // The client answers an RTT probe on its own, and the server
                 // records the result on the handles it gave the display.
@@ -5056,6 +5146,7 @@ struct TestServerOptions {
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
     usb_factory: Option<Box<dyn DeviceFactory>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
+    redraw_interval: Option<Duration>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -5116,6 +5207,9 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
     server_builder = server_builder.with_usb_factory(server_options.usb_factory);
     server_builder = server_builder.with_sound_factory(server_options.sound_factory);
     let mut server = server_builder.build();
+    if let Some(interval) = server_options.redraw_interval {
+        server.enable_redraw_pacing(interval);
+    }
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
         password: PASSWORD.into(),
@@ -5214,6 +5308,14 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
 /// The server binds that socket to the configured port, so the client has to know the port before the server reports
 /// it.
 fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
+    multitransport_server_with_sound(gfx, None)
+}
+
+/// [`multitransport_server`] with a sound factory.
+fn multitransport_server_with_sound(
+    gfx: Option<TestGfxFactory>,
+    sound: Option<Box<dyn SoundServerFactory>>,
+) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
     let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
         .and_then(|socket| socket.local_addr())
         .expect("pick a free UDP port")
@@ -5235,6 +5337,7 @@ fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr,
             offers_display_control: true,
         })
         .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
+        .with_sound_factory(sound)
         .with_udp_transport(udp_addr)
         .build();
     server.set_credentials(Some(server::Credentials {
@@ -5259,12 +5362,27 @@ async fn connect_to_finalize(
     Framed<TokioStream<TlsStream<TcpStream>>>,
     Vec<u8>,
 ) {
+    connect_to_finalize_with(server_addr, config, |connector| match egfx {
+        Some(egfx) => connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx)),
+        None => connector,
+    })
+    .await
+}
+
+/// [`connect_to_finalize`] with the channels `setup` joins the connector to.
+async fn connect_to_finalize_with(
+    server_addr: SocketAddr,
+    config: connector::Config,
+    setup: impl FnOnce(connector::ClientConnector) -> connector::ClientConnector,
+) -> (
+    ironrdp_async::Upgraded,
+    connector::ClientConnector,
+    Framed<TokioStream<TlsStream<TcpStream>>>,
+    Vec<u8>,
+) {
     let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
     let client_addr = tcp_stream.local_addr().expect("local_addr");
-    let mut connector = connector::ClientConnector::new(config, client_addr);
-    if let Some(egfx) = egfx {
-        connector = connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
-    }
+    let mut connector = setup(connector::ClientConnector::new(config, client_addr));
 
     let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
     let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
@@ -5522,6 +5640,258 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                 .await
                 .expect("the server ended the connection once the tunnel closed");
                 ev.send(ServerEvent::Quit("bye".into())).unwrap();
+            });
+
+            tokio::try_join!(server, client).expect("join");
+        })
+        .await;
+}
+
+/// Audio moves onto the UDP tunnel in the same Soft-Sync request as EGFX, and a wave sent afterwards arrives over it.
+///
+/// With the dynamic audio transport, the server opens `AUDIO_PLAYBACK_DVC` next to the graphics channel.
+/// The first wave goes over TCP, before any tunnel carries a channel.
+/// The request that moves EGFX lists the audio channel too, and from then on the server sends its data over the tunnel.
+/// The IronRDP client rejects TCP data for a channel it moved to the tunnel, so a wave sent over TCP after the request
+/// fails the test.
+/// The client's confirmation of the wave has to come back over the tunnel for the server to see it.
+/// The wave carries a flow-control permit, which the server releases once it has written the wave to the tunnel.
+// oracle: spec MS-RDPEDYC §3.3.5.3.1
+#[tokio::test]
+async fn audio_moves_onto_the_udp_tunnel_with_egfx() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let probe = Arc::new(StdMutex::new(AudioProbe::default()));
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (mut server, udp_addr, _display_tx) = multitransport_server_with_sound(
+        Some(TestGfxFactory { caps_tx }),
+        Some(Box::new(AudioSourceFactory {
+            transport: RdpsndTransport::Dynamic,
+            sender: Arc::new(StdMutex::new(None)),
+            probe: Arc::clone(&probe),
+        })),
+    );
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server = tokio::task::spawn_local(async move {
+                server.run().await.unwrap();
+            });
+
+            let client = tokio::task::spawn_local(async move {
+                let server_addr = local_addr_of(&ev).await;
+                let egfx = TestEgfxClient::default();
+                let egfx_channel = Arc::clone(&egfx.channel_id);
+                let client_config = connector::Config {
+                    support_dyn_vc_gfx_protocol: true,
+                    audio_playback_mode: Some(connector::AudioPlaybackMode::Client),
+                    multitransport_flags: Some(
+                        gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                            | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                    ),
+                    ..default_client_config()
+                };
+                let sink_probe = Arc::clone(&probe);
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize_with(server_addr, client_config, move |connector| {
+                        connector
+                            .with_static_channel(Rdpsnd::new(Box::new(AudioSink {
+                                probe: Arc::clone(&sink_probe),
+                                dynamic: false,
+                            })))
+                            .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx).with_dynamic_channel(
+                                RdpsndDvc::new(Box::new(AudioSink {
+                                    probe: sink_probe,
+                                    dynamic: true,
+                                })),
+                            ))
+                    })
+                    .await;
+
+                let mut tunnel = None;
+                let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    "localhost".into(),
+                    server_public_key,
+                    None,
+                    async |request, soft_sync| {
+                        assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                        let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+                        bootstrap
+                            .connect(
+                                udp_addr,
+                                "localhost".into(),
+                                ironrdp_rdpeudp::ConnectionConfig::default(),
+                                ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                            )
+                            .await
+                            .expect("UDP tunnel handshake");
+                        tunnel = bootstrap.take_transport();
+                        Ok(connector::MultitransportResult::Success)
+                    },
+                )
+                .await
+                .and_then(connector::ConnectionOutcome::into_connected)
+                .expect("finalize connection");
+                let mut tunnel = tunnel.expect("the server sent an Initiate Multitransport Request");
+
+                let mut stage = ActiveStageBuilder {
+                    static_channels: connection_result.static_channels,
+                    user_channel_id: connection_result.user_channel_id,
+                    io_channel_id: connection_result.io_channel_id,
+                    message_channel_id: connection_result.message_channel_id,
+                    share_id: connection_result.share_id,
+                    compression_type: connection_result.compression_type,
+                    enable_server_pointer: connection_result.enable_server_pointer,
+                    pointer_software_rendering: connection_result.pointer_software_rendering,
+                }
+                .build();
+                stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+                let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+                let reliable_udp = ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP;
+
+                // Both channels open, and the first wave played over TCP: nothing is on the tunnel yet.
+                let mut caps_seen = false;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !(caps_seen && probe.lock().unwrap().dvc_waves.len() == 1) {
+                        tokio::select! {
+                            caps = caps_rx.recv(), if !caps_seen => {
+                                caps.expect("capabilities reached the EGFX handler");
+                                caps_seen = true;
+                            }
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the server opened both channels and sent the first wave");
+                assert_eq!(probe.lock().unwrap().dvc_waves, [AUDIO_SAMPLE.to_vec()]);
+                let egfx_channel_id = egfx_channel
+                    .lock()
+                    .unwrap()
+                    .expect("the client opened the EGFX channel");
+
+                ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                    messages: ironrdp_dvc::encode_dvc_messages(
+                        egfx_channel_id,
+                        vec![Box::new(RawDvcPayload(b"first egfx batch".to_vec()))],
+                        ironrdp::svc::ChannelFlags::empty(),
+                    )
+                    .expect("encode EGFX batch"),
+                }))
+                .unwrap();
+
+                // Process TCP until the Soft-Sync Request has moved the channels, holding back the response.
+                let held_response = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let (action, frame) = framed.read_pdu().await.expect("read PDU");
+                        let mut responses = Vec::new();
+                        for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                            if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                responses.push(frame);
+                            }
+                        }
+                        if stage.dvc_tunnel_for_channel(egfx_channel_id) == Some(reliable_udp) {
+                            break responses;
+                        }
+                        for frame in responses {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                    }
+                })
+                .await
+                .expect("the server sent a Soft-Sync Request");
+
+                let tunneled: Vec<u32> = (0..32)
+                    .filter(|id| stage.dvc_tunnel_for_channel(*id) == Some(reliable_udp))
+                    .collect();
+                assert_eq!(
+                    tunneled.len(),
+                    2,
+                    "the request lists EGFX and the audio channel, and nothing else: {tunneled:?}"
+                );
+                assert!(tunneled.contains(&egfx_channel_id));
+                for frame in held_response {
+                    framed.write_all(&frame).await.expect("write Soft-Sync Response");
+                }
+
+                // The second wave: sent over the tunnel, played by the client, and confirmed back over the tunnel.
+                // Its permit comes back once the server has written it to the tunnel.
+                let permits = Arc::new(tokio::sync::Semaphore::new(1));
+                ev.send(ServerEvent::RdpsndWithValidity {
+                    message: RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 1),
+                    permit: Some(Arc::clone(&permits).try_acquire_owned().unwrap()),
+                    is_current: Box::new(|| true),
+                })
+                .unwrap();
+                // oracle: spec MS-RDPEA §3.3.5.2.1.6 (a Wave Confirm tells the server the client consumed the sample)
+                // The wait ends once the server has seen both confirms, and it panics if one never comes.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        {
+                            let probe = probe.lock().unwrap();
+                            if probe.dvc_waves.len() == 2 && probe.confirmed_blocks.len() == 2 {
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            // The server confirms on its own task, so the condition above is checked again soon.
+                            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            payload = tunnel.recv() => {
+                                let payload = payload.expect("tunnel open");
+                                let (replies, _) = stage
+                                    .process_dvc_tunnel(&mut image, reliable_udp, &payload)
+                                    .expect("DVC data for a tunneled channel");
+                                for reply in replies.messages() {
+                                    let reply = reply.encode_unframed_pdu().expect("encode a tunnel reply");
+                                    tunnel.send(reply).await.expect("send on the tunnel");
+                                }
+                            }
+                            pdu = framed.read_pdu() => {
+                                let (action, frame) = pdu.expect("read PDU");
+                                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                        framed.write_all(&frame).await.expect("write response frame");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the second wave arrived over the tunnel and the server saw it confirmed: {:?}",
+                        probe.lock().unwrap()
+                    )
+                });
+                assert_eq!(
+                    probe.lock().unwrap().dvc_waves,
+                    [AUDIO_SAMPLE.to_vec(), AUDIO_SAMPLE.to_vec()]
+                );
+                // oracle: mutant holding the flow-control permit after the tunnel write, so it never comes back.
+                // The server handles the audio event and the confirm of its wave one after the other in one loop.
+                // The probe's confirmed_blocks is written by the server's handler.
+                // Seeing both confirms therefore means the permit, dropped right after the write, is already back.
+                assert_eq!(permits.available_permits(), 1);
+
+                // The first Quit disconnects this client, the second stops the idle server.
+                ev.send(ServerEvent::Quit("bye".into())).unwrap();
+                ev.send(ServerEvent::Quit("done".into())).unwrap();
             });
 
             tokio::try_join!(server, client).expect("join");
@@ -6039,7 +6409,8 @@ impl GfxServerFactory for WindowGfxFactory {
 /// Display that forwards each Display Control layout it receives, without applying it.
 struct LayoutDisplay {
     display: TestDisplay,
-    layouts: UnboundedSender<(u16, u16)>,
+    monitor_count: u32,
+    layouts: UnboundedSender<DisplayControlMonitorLayout>,
 }
 
 #[async_trait::async_trait]
@@ -6052,12 +6423,134 @@ impl RdpServerDisplay for LayoutDisplay {
         self.display.updates(ctx).await
     }
 
-    fn request_layout(&mut self, layout: ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout) {
-        let (width, height) = layout.desktop_size();
-        self.layouts
-            .send((u16::try_from(width).unwrap(), u16::try_from(height).unwrap()))
-            .unwrap();
+    async fn monitor_count(&mut self) -> u32 {
+        self.monitor_count
     }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        self.layouts.send(layout).unwrap();
+    }
+}
+
+// oracle: spec MS-RDPBCGR §2.2.12.1 and §2.2.1.3.10 (the session's layout and corresponding monitor attributes).
+// oracle: spec MS-RDPEDISP §3.1.5.2 (the server forwards each valid live monitor layout to the display handler).
+#[tokio::test]
+async fn monitor_layout_survives_activation_and_live_display_changes() {
+    use ironrdp::displaycontrol::client::DisplayControlClient;
+    use ironrdp::displaycontrol::pdu::{DeviceScaleFactor, MonitorLayoutEntry, MonitorOrientation};
+
+    let (layouts, mut requests) = mpsc::unbounded_channel();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let seen = Arc::new(StdMutex::new(None));
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(test_tls_identity().make_acceptor().unwrap())
+        .with_no_input()
+        .with_display_handler(LayoutDisplay {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            monitor_count: 2,
+            layouts,
+        })
+        .with_connection_handler(Some(Box::new(ConnectionInfoRecorder(Arc::clone(&seen)))))
+        .with_honor_client_monitor_layout(true)
+        .build();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        Box::pin(server.run_connection(stream)).await
+    };
+    let client = async {
+        let monitors = vec![
+            gcc::Monitor {
+                left: -512,
+                top: 0,
+                right: -1,
+                bottom: 767,
+                flags: gcc::MonitorFlags::empty(),
+            },
+            gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: 511,
+                bottom: 767,
+                flags: gcc::MonitorFlags::PRIMARY,
+            },
+        ];
+        let attributes = [150, 200].map(|desktop_scale_factor| gcc::ExtendedMonitorInfo {
+            physical_width: 240,
+            physical_height: 360,
+            orientation: gcc::MonitorOrientation::Portrait,
+            desktop_scale_factor,
+            device_scale_factor: 140,
+        });
+        let mut config = default_client_config();
+        config.monitor_layout = Some(gcc::ClientMonitorData {
+            monitors: monitors.clone(),
+        });
+        config.monitor_extended_layout = Some(gcc::ClientMonitorExtendedData {
+            extended_monitors_info: attributes.to_vec(),
+        });
+        let (mut framed, result) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(config, client_addr).with_static_channel(
+                DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+            )
+        })
+        .await;
+        assert_eq!(result.monitor_layout.unwrap().monitors, monitors);
+        let mut stage = ActiveStageBuilder {
+            static_channels: result.static_channels,
+            user_channel_id: result.user_channel_id,
+            io_channel_id: result.io_channel_id,
+            message_channel_id: result.message_channel_id,
+            share_id: result.share_id,
+            compression_type: result.compression_type,
+            enable_server_pointer: result.enable_server_pointer,
+            pointer_software_rendering: result.pointer_software_rendering,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+        let scaled = |entry: MonitorLayoutEntry, scale| {
+            entry
+                .with_orientation(MonitorOrientation::Portrait)
+                .with_physical_dimensions(240, 360)
+                .unwrap()
+                .with_device_scale_factor(DeviceScaleFactor::Scale140Percent)
+                .with_desktop_scale_factor(scale)
+                .unwrap()
+        };
+        let secondary = MonitorLayoutEntry::new_secondary(512, 768)
+            .unwrap()
+            .with_position(-512, 0)
+            .unwrap();
+        let primary = scaled(MonitorLayoutEntry::new_primary(512, 768).unwrap(), 200);
+        let rescaled = DisplayControlMonitorLayout::new(&[scaled(secondary, 175), primary.clone()]).unwrap();
+        let removed = DisplayControlMonitorLayout::new(&[primary]).unwrap();
+        for layout in [rescaled, removed] {
+            let frame = loop {
+                if let Some(frame) = stage.encode_monitor_layout(&layout) {
+                    break frame.unwrap();
+                }
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            };
+            framed.write_all(&frame).await.unwrap();
+            assert_eq!(requests.recv().await.unwrap(), layout);
+        }
+        let info = seen.lock().unwrap().take().unwrap();
+        assert_eq!(info.client_monitors, monitors);
+        assert_eq!(info.client_monitors_ex, attributes);
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = serve => panic!("server ended before the display updates: {result:?}"),
+            () = client => {}
+        }
+    })
+    .await
+    .expect("monitor changes reached the display");
 }
 
 /// An `ironrdp-client` session with RDPGFX and Display Control against a server whose
@@ -6065,7 +6558,7 @@ impl RdpServerDisplay for LayoutDisplay {
 struct GfxResizeSession {
     pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
     events: UnboundedSender<ServerEvent>,
-    layouts: UnboundedReceiver<(u16, u16)>,
+    layouts: UnboundedReceiver<DisplayControlMonitorLayout>,
     input: ironrdp_client::rdp::RdpInputSender,
     output: ironrdp_client::output_channel::OutputEventReceiver,
 }
@@ -6093,9 +6586,82 @@ impl GfxResizeSession {
             })
             .unwrap();
     }
+
+    async fn confirm_resize(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+        assert_eq!(
+            self.next_layout().await.desktop_size(),
+            (u32::from(width), u32::from(height))
+        );
+        self.reset((width, height)).await;
+    }
+
+    fn assert_connected(event: &ironrdp_client::rdp::RdpOutputEvent) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        assert!(
+            !matches!(
+                event,
+                RdpOutputEvent::DisplayResizeFallback(_) | RdpOutputEvent::Terminated(_)
+            ),
+            "unexpected session event: {event:?}"
+        );
+    }
+
+    async fn next_layout(&mut self) -> DisplayControlMonitorLayout {
+        loop {
+            tokio::select! {
+                layout = self.layouts.recv() => return layout.unwrap(),
+                output = self.output.recv() => Self::assert_connected(&output.expect("client remains connected")),
+            }
+        }
+    }
+
+    async fn reset(&mut self, expected: (u16, u16)) {
+        use ironrdp_client::rdp::RdpOutputEvent;
+
+        let messages = {
+            let handle = Arc::clone(&self.pipelines.lock().unwrap()[0]);
+            let mut gfx = handle.lock().unwrap();
+            gfx.resize(expected.0, expected.1);
+            ironrdp_dvc::encode_dvc_messages(
+                gfx.channel_id().unwrap(),
+                gfx.drain_output(),
+                ironrdp_svc::ChannelFlags::empty(),
+            )
+            .unwrap()
+        };
+        self.events
+            .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                messages,
+            }))
+            .unwrap();
+        loop {
+            match self.output.recv().await.expect("client remains connected") {
+                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
+                event => Self::assert_connected(&event),
+            }
+        }
+    }
+
+    async fn expect_fallback(&mut self) {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        loop {
+            let event = self.output.recv().await.expect("client reports the fallback");
+            if let RdpOutputEvent::DisplayResizeFallback(reason) = event {
+                assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
+                break;
+            }
+            Self::assert_connected(&event);
+            if let RdpOutputEvent::DesktopSize(size) = event {
+                assert_ne!((size.width, size.height), (1200, 800), "unexpected resize completion");
+            }
+        }
+    }
 }
 
-async fn with_gfx_resize_session<F, Fut>(timeout: Duration, body: F)
+async fn with_gfx_resize_session<F, Fut>(monitor_count: u32, body: F)
 where
     F: FnOnce(GfxResizeSession) -> Fut,
     Fut: Future<Output = ()>,
@@ -6116,6 +6682,7 @@ where
                 rx: Arc::new(Mutex::new(display_rx)),
                 offers_display_control: true,
             },
+            monitor_count,
             layouts: layout_tx,
         })
         .with_gfx_factory(Some(Box::new(WindowGfxFactory {
@@ -6153,7 +6720,7 @@ where
             let input = client.input_sender();
             let client_task = tokio::task::spawn_local(client.run());
             let result = tokio::time::timeout(
-                timeout,
+                Duration::from_secs(15),
                 body(GfxResizeSession {
                     pipelines,
                     events,
@@ -6176,53 +6743,17 @@ where
 async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting() {
     use ironrdp_client::rdp::RdpOutputEvent;
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+    with_gfx_resize_session(1, |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
-        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        assert_eq!(session.layouts.recv().await.unwrap().desktop_size(), (1200, 800));
         session.resize(1600, 900);
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The final reset is server-initiated, with no request outstanding.
         for expected in [(1200, 800), (1600, 900), (1280, 720)] {
-            let messages = {
-                let handle = Arc::clone(&session.pipelines.lock().unwrap()[0]);
-                let mut gfx = handle.lock().unwrap();
-                gfx.resize(expected.0, expected.1);
-                ironrdp_dvc::encode_dvc_messages(
-                    gfx.channel_id().unwrap(),
-                    gfx.drain_output(),
-                    ironrdp_svc::ChannelFlags::empty(),
-                )
-                .unwrap()
-            };
-            session
-                .events
-                .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
-                    messages,
-                }))
-                .unwrap();
-            loop {
-                match session.output.recv().await.expect("client remains connected") {
-                    RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
-                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
-                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                    _ => {}
-                }
-            }
+            session.reset(expected).await;
             if expected == (1200, 800) {
-                loop {
-                    tokio::select! {
-                        layout = session.layouts.recv() => {
-                            assert_eq!(layout, Some((1600, 900)));
-                            break;
-                        }
-                        output = session.output.recv() => match output.expect("client remains connected") {
-                            RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
-                            RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                            _ => {}
-                        }
-                    }
-                }
+                assert_eq!(session.next_layout().await.desktop_size(), (1600, 900));
             }
         }
         assert!(matches!(
@@ -6248,30 +6779,174 @@ async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_re
     .await;
 }
 
-/// Negative control: a server that accepts the layout but never resets its graphics still gets the
-/// reconnect fallback, so a reset is what completes the resize, not the layout being received.
-// oracle: spec MS-RDPEDISP §1.3
+// oracle: mutant a repeated confirmed layout is sent again, leaving the following resize queued.
 #[tokio::test]
-async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
-    use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+async fn a_confirmed_resize_does_not_require_a_second_reset() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        // An unsolicited reset at the current size keeps the last confirmed layout.
+        session.reset((1200, 800)).await;
+        session.resize(1200, 800);
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
 
-    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+// oracle: mutant holding up the queue until the server reports exactly the requested size.
+#[tokio::test]
+async fn a_server_adjusted_size_releases_the_next_layout() {
+    with_gfx_resize_session(1, |mut session| async move {
         session.wait_for_graphics().await;
         session.resize(1200, 800);
-        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
-        loop {
-            match session.output.recv().await.expect("client reports the fallback") {
-                RdpOutputEvent::DisplayResizeFallback(reason) => {
-                    assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
-                    break;
-                }
-                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == (1200, 800) => {
-                    panic!("the resize completed without a graphics reset")
-                }
-                RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
-                _ => {}
-            }
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.resize(1440, 900);
+        session.reset((1280, 800)).await;
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
+
+// oracle: mutant an ignored scale change forces the next pixel resize to reconnect.
+#[tokio::test]
+async fn an_ignored_scale_change_does_not_block_a_resize() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        session
+            .input
+            .try_send(ironrdp_client::rdp::RdpInputEvent::Resize {
+                width: 1200,
+                height: 800,
+                scale_factor: 150,
+                physical_size: None,
+            })
+            .unwrap();
+        let scaled = session.next_layout().await;
+        assert_eq!(scaled.monitors()[0].desktop_scale_factor(), Some(150));
+        // The server sends no reset for the scale change.
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+        session.reset((1440, 900)).await;
+        assert_eq!(session.pipelines.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
+// oracle: mutant reconnecting or treating a physical size as confirmed after a silent server.
+#[tokio::test]
+async fn an_ignored_physical_size_can_be_retried_after_the_deadline() {
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        let request = |width_mm| RdpInputEvent::Resize {
+            width: 1200,
+            height: 800,
+            scale_factor: 100,
+            physical_size: Some((width_mm, 200)),
+        };
+        session.input.try_send(request(300)).unwrap();
+        assert_eq!(
+            session.next_layout().await.monitors()[0].physical_dimensions(),
+            Some((300, 200))
+        );
+
+        // Retry just after the deadline, when the timer and input may both be ready.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        for width_mm in [300, 320] {
+            session.input.try_send(request(width_mm)).unwrap();
+            assert_eq!(
+                session.next_layout().await.monitors()[0].physical_dimensions(),
+                Some((width_mm, 200))
+            );
+            session.reset((1200, 800)).await;
         }
+    })
+    .await;
+}
+
+// oracle: mutant comparing the original monitor layout before fitting it to the server limit.
+#[tokio::test]
+async fn a_repeated_layout_fitted_to_one_monitor_is_sent_only_once() {
+    use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        let layout = DisplayControlMonitorLayout::new(&[
+            MonitorLayoutEntry::new_primary(1200, 800).unwrap(),
+            MonitorLayoutEntry::new_secondary(800, 800)
+                .unwrap()
+                .with_position(1200, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        session
+            .input
+            .try_send(RdpInputEvent::MonitorLayout(layout.clone()))
+            .unwrap();
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.reset((1200, 800)).await;
+        session.input.try_send(RdpInputEvent::MonitorLayout(layout)).unwrap();
+        session.resize(1440, 900);
+        assert_eq!(session.next_layout().await.desktop_size(), (1440, 900));
+    })
+    .await;
+}
+
+// oracle: mutant completing a resize as soon as the server receives the layout.
+#[tokio::test]
+async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.expect_fallback().await;
+    })
+    .await;
+}
+
+// oracle: mutant cancelling the fallback on a reset at the original size.
+#[tokio::test]
+async fn an_unrelated_reset_keeps_the_resize_fallback() {
+    with_gfx_resize_session(1, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.next_layout().await.desktop_size(), (1200, 800));
+        session.reset((DESKTOP_WIDTH, DESKTOP_HEIGHT)).await;
+        session.expect_fallback().await;
+    })
+    .await;
+}
+
+// oracle: mutant treating a change in topology within the same bounds as metadata.
+#[tokio::test]
+async fn two_monitors_replacing_one_keep_the_resize_fallback() {
+    use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+    use ironrdp_client::rdp::RdpInputEvent;
+
+    with_gfx_resize_session(2, |mut session| async move {
+        session.wait_for_graphics().await;
+        session.confirm_resize(1200, 800).await;
+        let layout = DisplayControlMonitorLayout::new(&[
+            MonitorLayoutEntry::new_primary(600, 800).unwrap(),
+            MonitorLayoutEntry::new_secondary(600, 800)
+                .unwrap()
+                .with_position(600, 0)
+                .unwrap(),
+        ])
+        .unwrap();
+        session
+            .input
+            .try_send(RdpInputEvent::MonitorLayout(layout.clone()))
+            .unwrap();
+        assert_eq!(session.next_layout().await, layout);
+        session.expect_fallback().await;
     })
     .await;
 }
@@ -6841,7 +7516,12 @@ fn logon_notification(info: &SaveSessionInfoPdu) -> Option<(InfoType, Option<(St
     let logon = match &info.info_data {
         InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info })
         | InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }) => {
-            Some((logon_info.user_name.clone(), logon_info.domain_name.clone()))
+            let [user, domain] = [&logon_info.user_name, &logon_info.domain_name].map(|name| {
+                name.to_native()
+                    .expect("test server sends valid logon names")
+                    .into_owned()
+            });
+            Some((user, domain))
         }
         InfoData::PlainNotify => None,
         InfoData::LogonExtended(_) => return None,
@@ -8078,6 +8758,7 @@ pub(super) fn default_client_config() -> connector::Config {
         autologon: false,
         enable_audio_playback: true,
         enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
         audio_playback_mode: None,
         license_cache: None,
         compression_type: None,
@@ -8423,6 +9104,26 @@ where
     }
 }
 
+/// Reads server PDUs until an RTT Measure Request ([MS-RDPBCGR] 2.2.14.1.1) comes on the message channel, and returns
+/// its sequence number.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+async fn read_rtt_request<S>(framed: &mut Framed<TokioStream<S>>, message_channel_id: u16) -> u16
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    loop {
+        let (_, frame) = framed.read_pdu().await.expect("read server PDU");
+        if let Ok(indication) = pdu::mcs::decode_send_data_indication(&frame)
+            && indication.channel_id == message_channel_id
+            && let Ok(request) = decode::<pdu::rdp::autodetect::AutoDetectReqPdu>(indication.user_data)
+            && let pdu::rdp::autodetect::AutoDetectRequest::RttRequest { sequence_number, .. } = request.request
+        {
+            return sequence_number;
+        }
+    }
+}
+
 struct WriteGate<S> {
     inner: S,
     paused: Arc<AtomicBool>,
@@ -8511,6 +9212,91 @@ async fn idle_heartbeats_continue_after_a_queued_heartbeat_is_written() {
     )
     .await
     .expect("heartbeat test finished");
+}
+
+// oracle: spec MS-RDPBCGR §1.3.9 (Continuous Auto-Detection: the server sends RTT Measure Requests after the connection
+// sequence), §2.2.14.1.1 (each request carries a sequence number)
+// oracle: mutant sending probes only for the application's `AutoDetectRttRequest` event, or the same sequence number
+// twice
+#[tokio::test]
+async fn a_server_that_enables_rtt_probes_sends_them_without_events() {
+    let (mut server, _display_tx) = hybrid_server();
+    server.enable_autodetect();
+    server.enable_rtt_probes(Duration::from_millis(100));
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        local.run_until(async {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let addr = handle
+                .local_addr()
+                .await
+                .expect("local address")
+                .expect("listener bound");
+            let (mut framed, result) = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await
+            .expect("connect");
+            let channel_id = result.message_channel_id.expect("message channel");
+
+            let first = tokio::time::timeout(Duration::from_secs(3), read_rtt_request(&mut framed, channel_id))
+                .await
+                .expect("a probe arrives although the application sent no event");
+            let second = tokio::time::timeout(Duration::from_secs(3), read_rtt_request(&mut framed, channel_id))
+                .await
+                .expect("the next probe arrives");
+            assert_ne!(first, second, "each probe has its own sequence number");
+            server_task.abort();
+        }),
+    )
+    .await
+    .expect("RTT probe test finished");
+}
+
+// oracle: mutant starting the probe timer without `enable_rtt_probes`, which sends probes the application did not ask
+// for
+#[tokio::test]
+async fn a_server_without_rtt_probes_sends_none_on_its_own() {
+    let (mut server, _display_tx) = hybrid_server();
+    server.enable_autodetect();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        local.run_until(async {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let addr = handle
+                .local_addr()
+                .await
+                .expect("local address")
+                .expect("listener bound");
+            let (mut framed, result) = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await
+            .expect("connect");
+            let channel_id = result.message_channel_id.expect("message channel");
+
+            // The probe interval of the test above is 100 ms, so a window of seven of them is long enough to see one.
+            let probe =
+                tokio::time::timeout(Duration::from_millis(700), read_rtt_request(&mut framed, channel_id)).await;
+            assert!(
+                probe.is_err(),
+                "a probe arrived with no event and no probe interval: {probe:?}"
+            );
+            server_task.abort();
+        }),
+    )
+    .await
+    .expect("no-probe test finished");
 }
 
 // oracle: spec MS-RDPBCGR §1.3.10, §2.2.16.1
@@ -10700,7 +11486,7 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         redirection_handle
             .redirect(ServerRedirectionPdu {
                 session_id: 7,
-                target_net_address: Some("127.0.0.1".to_owned()),
+                target_net_address: Some("127.0.0.1".into()),
                 load_balance_info: Some(b"Cookie: msts=16777343.15629.0000\r\n".to_vec()),
                 password: Some(COOKIE.to_vec()),
                 ..ServerRedirectionPdu::default()
@@ -10909,7 +11695,7 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
                             .redirect(ServerRedirectionPdu {
                                 session_id: 7,
                                 flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                target_net_address: Some("127.0.0.1".to_owned()),
+                                target_net_address: Some("127.0.0.1".into()),
                                 password: Some(b"encrypted-password".to_vec()),
                                 redirection_guid: Some(b"guid".to_vec()),
                                 target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -11018,8 +11804,8 @@ async fn follows_redirection_under_strict_validation(report_certificate: bool) -
                         redirection_handle
                             .redirect(ServerRedirectionPdu {
                                 session_id: 1,
-                                target_net_address: Some("127.0.0.1".to_owned()),
-                                target_fqdn: Some("localhost".to_owned()),
+                                target_net_address: Some("127.0.0.1".into()),
+                                target_fqdn: Some("localhost".into()),
                                 target_certificate: report_certificate
                                     .then(|| TargetCertificateContainer::from_certificate_der(certificate.clone())),
                                 ..ServerRedirectionPdu::default()
@@ -11056,9 +11842,113 @@ async fn strict_validation_accepts_the_target_certificate_the_redirecting_server
     assert!(follows_redirection_under_strict_validation(true).await);
 }
 
+// oracle: spec MS-RDPBCGR §2.2.13.1
+// Without a TargetCertificate, the target's certificate is trusted only as any other is, and neither the strict
+// validation nor the client's callback trusts it.
 #[tokio::test]
 async fn strict_validation_rejects_an_unreported_target_certificate() {
     assert!(!follows_redirection_under_strict_validation(false).await);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-client/PROTOCOL.md §Overall connection timeout (each connection, including a redirection target, gets the full duration again)
+// oracle: mutant redirection target bounded by the deadline of the client's first connection
+#[tokio::test]
+async fn a_silent_redirection_target_fails_at_the_full_connection_timeout() {
+    use ironrdp::pdu::rdp::server_redirection::ServerRedirectionPdu;
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{ConnectionTimeout, RdpClient, RdpOutputEvent};
+
+    let timeout = Duration::from_secs(2);
+    let (mut server, _display_tx) = hybrid_server();
+    let redirection_handle = server.server_redirection_handle();
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.run().await;
+        });
+        let server_addr = local_addr_of(&ev).await;
+        // Redirection keeps the client's port, so a relay forwards the first connection to the server and holds the
+        // redirected one without answering.
+        let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the relay");
+        let relay_port = relay.local_addr().expect("relay address").port();
+        let relay_task = tokio::spawn(async move {
+            let (mut client, _) = relay.accept().await.expect("accept the first connection");
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(server_addr).await.expect("connect to the server");
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+            let (_silent, _) = relay.accept().await.expect("accept the redirected connection");
+            core::future::pending::<()>().await;
+        });
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", relay_port))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .with_connection_timeout(timeout)
+            .build()
+            .expect("client configuration");
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let client_task = tokio::task::spawn_local(client.run());
+
+        let (redirected_at, error) = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut redirected_at = None;
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::Connected => {
+                        assert!(redirected_at.is_none(), "the client connected to the silent target");
+                        // The session outlives the first connection's deadline before the server redirects it.
+                        tokio::time::sleep(timeout + Duration::from_secs(1)).await;
+                        redirection_handle
+                            .redirect(ServerRedirectionPdu {
+                                session_id: 1,
+                                target_net_address: Some("127.0.0.1".into()),
+                                ..ServerRedirectionPdu::default()
+                            })
+                            .expect("the server is running");
+                    }
+                    RdpOutputEvent::ServerRedirected { .. } => redirected_at = Some(Instant::now()),
+                    RdpOutputEvent::ConnectionFailure(error) => {
+                        return (redirected_at.expect("the client follows the redirection"), error);
+                    }
+                    RdpOutputEvent::Terminated(result) => unreachable!("the session ended: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the redirected connection times out");
+        let elapsed = redirected_at.elapsed();
+
+        // The client reports the redirection just before it connects to the target, which starts the target's timer.
+        let early = Duration::from_millis(500);
+        assert!(
+            timeout.saturating_sub(early) <= elapsed && elapsed < timeout + Duration::from_secs(5),
+            "the target failed {elapsed:?} after the redirection: {error}"
+        );
+        let timed_out = error
+            .source()
+            .and_then(|source| source.downcast_ref::<ConnectionTimeout>())
+            .unwrap_or_else(|| panic!("the error's source names the timeout: {error}"));
+        assert_eq!(timed_out.timeout(), timeout);
+        assert_eq!(timed_out.disconnect_reason(), 264);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
+        relay_task.abort();
+        server_task.abort();
+    }))
+    .await;
 }
 
 /// Level and message of the "Connection ended" events that `ironrdp_server::server`
@@ -11369,7 +12259,7 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
                                     .redirect(ServerRedirectionPdu {
                                         session_id: 7,
                                         flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                        target_net_address: Some("127.0.0.1".to_owned()),
+                                        target_net_address: Some("127.0.0.1".into()),
                                         password: Some(b"encrypted-password".to_vec()),
                                         redirection_guid: Some(b"guid".to_vec()),
                                         target_certificate: Some(TargetCertificateContainer::from_certificate_der(

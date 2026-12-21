@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod addins;
 mod assistance;
+mod audio_endpoints;
 mod audio_playback;
 mod avd;
 mod avd_directstream;
@@ -9,6 +10,7 @@ mod background_graphics;
 mod cloud;
 mod cloud_pc_policy;
 mod config;
+mod connection_timeout;
 mod core_input;
 mod egfx_cache;
 mod entra;
@@ -17,6 +19,7 @@ mod input;
 mod multipoint;
 mod network_characteristics;
 mod output_channel;
+mod progressive;
 mod rds;
 mod rdstls_redirection;
 mod remote_guard;
@@ -29,6 +32,7 @@ mod timezone;
 mod timezone_rules;
 mod twain;
 mod viewer_rail;
+mod viewer_resize;
 mod viewer_teams_video;
 mod windows_zones_oracle;
 #[cfg(windows)]

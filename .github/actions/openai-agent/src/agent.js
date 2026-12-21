@@ -3,6 +3,7 @@
 const Ajv = require("ajv");
 const { APIConnectionError, APIConnectionTimeoutError, APIError } = require("openai");
 
+const { requestControls } = require("./config");
 const { ActionError, fail } = require("./errors");
 const {
   DEFAULT_OUTPUT_REPAIRS, DEFAULT_REQUEST_RETRIES, DEFAULT_STAGE_TIMEOUT_MS,
@@ -84,6 +85,10 @@ class AgentFailure extends Error {
 function providerFailure(error) {
   const status = Number(error?.status);
   if (status === 401) return failure("provider credential rejected", "provider-credential");
+  // OpenRouter reserves credit for active requests until their costs settle.
+  if (status === 402 && error.error?.metadata?.reason === "in_flight_budget_exhausted") {
+    return failure("provider rate limit reached", "provider-rate-limit", true);
+  }
   if (status === 402) return failure("provider quota exhausted", "provider-quota");
   if (status === 403) return failure("provider access forbidden", "provider-access");
   if (status === 408) return failure("provider request timed out", "provider-timeout", true);
@@ -475,6 +480,7 @@ async function runAgent({
       config.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     output_format: config.output_format || "json_object",
   };
+  const controls = requestControls(config, client.baseURL);
   const validateOutput = compileOutputValidator(schema, normalizer);
   const state = {
     providerCalls: 0,
@@ -666,14 +672,15 @@ async function runAgent({
     const request = {
       model: config.model,
       messages,
-      reasoning_effort: "high",
+      ...controls,
       stream: true,
       stream_options: { include_usage: true },
     };
     if (allowTools) {
       request.tools = TOOLS;
       request.tool_choice = "auto";
-      request.parallel_tool_calls = false;
+      // Strict routing excludes endpoints that do not advertise this optional preference.
+      if (controls.provider === undefined) request.parallel_tool_calls = false;
     } else if (schema.type === "object") {
       // Enable strict output only for models that support the configured schema.
       request.response_format = config.output_format === "json_schema"
@@ -695,7 +702,10 @@ async function runAgent({
           maxRetries: 0,
           signal: stage.controller.signal,
           timeout: stage.remaining(),
-          fetchOptions: responseBodyMonitorFetchOptions(monitor),
+          fetchOptions: {
+            ...responseBodyMonitorFetchOptions(monitor),
+            ...(controls.provider === undefined ? {} : { redirect: "error" }),
+          },
         }), state);
         const response = await consumeCompletionStream(stream, stage, state, metrics);
         if (monitor.failure) throw monitor.failure;
@@ -752,7 +762,6 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   let contentBytes = 0;
   let modelDataBytes = 0;
   let finishReason = null;
-  let usage;
   let sawChoice = false;
   let sawIndexedToolCall = false;
   let sawIndexlessToolCall = false;
@@ -767,21 +776,20 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         break;
       }
       const chunk = next.value;
-      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk) ||
-          !Array.isArray(chunk.choices)) {
+      if (chunk === null || typeof chunk !== "object" || Array.isArray(chunk)) {
         throw malformedStream(state, metrics, "chunk-invalid");
       }
-      if (chunk.usage !== null && typeof chunk.usage === "object" &&
-          !Array.isArray(chunk.usage)) {
-        usage = chunk.usage;
-      }
+      metrics?.observeStreamMetadata(chunk);
+      if (!Array.isArray(chunk.choices)) throw malformedStream(state, metrics, "chunk-invalid");
+      const hasUsage = chunk.usage !== null && typeof chunk.usage === "object" && !Array.isArray(chunk.usage);
       if (finishReason !== null && chunk.choices.length === 0) {
         // OpenAI conventionally appends usage in an otherwise empty final chunk.
         continue;
       }
       for (const choice of chunk.choices) {
         if (finishReason !== null) {
-          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason);
+          const postFinishShape = classifyPostFinishChoice(chunk.choices, choice, finishReason, hasUsage);
+          if (postFinishShape === "usage") continue;
           if (postFinishShape === undefined) {
             metrics?.recordIgnoredPostFinishEmptyDeltaChoice(
               choice.finish_reason === finishReason,
@@ -925,7 +933,6 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   };
   return {
     choices: [{ message, finish_reason: finishReason }],
-    ...(usage === undefined ? {} : { usage }),
   };
 
   function append(fragment, target, isContent = false) {
@@ -999,7 +1006,7 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   }
 }
 
-function classifyPostFinishChoice(choices, choice, finishReason) {
+function classifyPostFinishChoice(choices, choice, finishReason, hasUsage) {
   if (choices.length !== 1) return "choice-count";
   if (choice === null || typeof choice !== "object" || Array.isArray(choice)) {
     return "choice-object";
@@ -1028,6 +1035,11 @@ function classifyPostFinishChoice(choices, choice, finishReason) {
   if (hasReasoning && !emptyStreamText(delta.reasoning_content)) return "delta-reasoning";
   if (Object.hasOwn(delta, "tool_calls")) return "delta-tool-calls";
   const keys = Reflect.ownKeys(delta);
+  // OpenRouter repeats the finish marker on its final accounting frame.
+  if (hasUsage && choice.finish_reason === finishReason && keys.length === 2 &&
+      hasContent && delta.content === "" && Object.hasOwn(delta, "role") && delta.role === "assistant") {
+    return "usage";
+  }
   if (keys.some((key) => key !== "content" && key !== "reasoning_content")) {
     return "delta-extension";
   }

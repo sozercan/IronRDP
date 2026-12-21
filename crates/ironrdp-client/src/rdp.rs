@@ -1219,6 +1219,16 @@ struct ResizeRequest {
 }
 
 impl ResizeRequest {
+    fn matches_size(&self, desktop_size: (u16, u16)) -> bool {
+        (self.width, self.height) == desktop_size
+    }
+
+    /// Reconnecting at the same pixel size cannot apply scale or physical dimensions.
+    /// An explicit monitor layout can change the topology within unchanged bounds.
+    fn is_metadata_only(&self, desktop_size: (u16, u16)) -> bool {
+        self.layout.is_none() && self.matches_size(desktop_size)
+    }
+
     fn from_layout(layout: DisplayControlMonitorLayout) -> Self {
         let (width, height) = layout.desktop_size();
         Self {
@@ -1339,6 +1349,13 @@ struct TimedResizeRequest {
     deadline: tokio::time::Instant,
 }
 
+struct InFlightResize {
+    request: ResizeRequest,
+    deadline: tokio::time::Instant,
+    /// Desktop size when the request was sent.
+    from_size: (u16, u16),
+}
+
 // The 8s timeout reflects a 30-connection comparison where 3s was too short during slow post-login DVC negotiation.
 const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -1354,8 +1371,10 @@ const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
 
 #[derive(Default)]
 struct ResizeQueue {
-    in_flight: Option<TimedResizeRequest>,
+    in_flight: Option<InFlightResize>,
     pending: Option<TimedResizeRequest>,
+    /// Last request followed by a matching reset or reactivation.
+    confirmed_layout: Option<ResizeRequest>,
 }
 
 impl ResizeQueue {
@@ -1368,45 +1387,90 @@ impl ResizeQueue {
         }
     }
 
-    fn defer(&mut self, request: ResizeRequest) {
+    fn submit(&mut self, request: ResizeRequest) {
+        let now = tokio::time::Instant::now();
+        if let Some(sent) = &self.in_flight {
+            // A retry can win the select against an already elapsed deadline.
+            if sent.request == request && now < sent.deadline {
+                // Returning to the layout in flight supersedes any intervening request.
+                self.pending = None;
+                return;
+            }
+            if sent.request.is_metadata_only(sent.from_size) {
+                // A server can silently ignore metadata.
+                // A later pixel resize must not wait for that request or inherit its deadline.
+                self.in_flight = None;
+                self.confirmed_layout = None;
+            }
+        }
         self.pending = Some(TimedResizeRequest {
             request,
-            deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            deadline: now + DISPLAY_CONTROL_READY_TIMEOUT,
         });
     }
 
-    fn mark_in_flight(&mut self, request: ResizeRequest) {
-        self.in_flight = Some(TimedResizeRequest {
+    fn mark_in_flight(&mut self, request: ResizeRequest, desktop_size: (u16, u16)) {
+        self.in_flight = Some(InFlightResize {
             request,
             deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            from_size: desktop_size,
         });
     }
 
-    fn completed(&mut self) {
-        self.in_flight = None;
+    fn completed(&mut self, desktop_size: (u16, u16)) {
+        self.confirmed_layout.take_if(|last| !last.matches_size(desktop_size));
+        let Some(sent) = self.in_flight.take() else {
+            return;
+        };
+        if sent.request.matches_size(desktop_size) {
+            // A size match links this reset to a request.
+            // It cannot tell us which individual scale or physical attributes the server honored.
+            self.confirmed_layout = Some(sent.request);
+        } else if sent.from_size == desktop_size {
+            // An unrelated reset at the starting size must not cancel the fallback.
+            self.in_flight = Some(sent);
+        }
+        // A different size is an adjustment by the server.
+        // Reconnecting to insist on our dimensions would not help.
     }
 
-    fn timed_out_request(&self, now: tokio::time::Instant) -> Option<(ResizeRequest, DisplayResizeFallbackReason)> {
-        if let Some(in_flight) = self.in_flight.as_ref()
-            && now >= in_flight.deadline
+    fn take_ready(&mut self, active_stage: &ActiveStage) -> Option<ResizeRequest> {
+        if self.in_flight.is_some() || self.pending.is_none() || active_stage.display_control_ready() == Some(false) {
+            return None;
+        }
+        self.pending.take().map(|pending| pending.request)
+    }
+
+    fn timed_out_request(
+        &mut self,
+        now: tokio::time::Instant,
+        desktop_size: (u16, u16),
+    ) -> Option<(ResizeRequest, DisplayResizeFallbackReason)> {
+        if let Some(sent) = self.in_flight.as_ref()
+            && now >= sent.deadline
         {
+            if sent.request.is_metadata_only(sent.from_size) {
+                self.in_flight = None;
+                self.confirmed_layout = None;
+                return None;
+            }
             return Some((
                 self.pending
                     .as_ref()
-                    .map_or_else(|| in_flight.request.clone(), |pending| pending.request.clone()),
+                    .map_or_else(|| sent.request.clone(), |pending| pending.request.clone()),
                 DisplayResizeFallbackReason::ReactivationTimedOut,
             ));
         }
 
-        self.pending
-            .as_ref()
-            .filter(|pending| now >= pending.deadline)
-            .map(|pending| {
-                (
-                    pending.request.clone(),
-                    DisplayResizeFallbackReason::CapabilitiesTimedOut,
-                )
-            })
+        let pending = self.pending.as_ref().filter(|pending| now >= pending.deadline)?;
+        if self.in_flight.is_none() && pending.request.is_metadata_only(desktop_size) {
+            self.pending = None;
+            return None;
+        }
+        Some((
+            pending.request.clone(),
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        ))
     }
 }
 
@@ -2167,16 +2231,22 @@ impl RdpClient {
                     }
                 }
                 Ok(RdpControlFlow::TransportFailure(error)) => {
-                    if self
-                        .try_auto_reconnect(
-                            auto_reconnect_policy,
-                            &mut reconnect_attempt,
-                            auto_reconnect_cookie.as_ref(),
-                        )
-                        .await
-                    {
-                        continue;
-                    }
+                    let error = match transport_failure_end(error) {
+                        Ok(error) => {
+                            if self
+                                .try_auto_reconnect(
+                                    auto_reconnect_policy,
+                                    &mut reconnect_attempt,
+                                    auto_reconnect_cookie.as_ref(),
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            error
+                        }
+                        Err(error) => error,
+                    };
                     if !self.send_output_event(RdpOutputEvent::Terminated(Err(error))).await {
                         self.emit_user_initiated_termination();
                     }
@@ -2307,21 +2377,78 @@ impl AutoReconnectPolicy {
     }
 }
 
-fn is_transport_read_error(error: &io::Error) -> bool {
-    !error
-        .get_ref()
-        .is_some_and(|source| source.is::<ironrdp_core::DecodeError>())
+/// Why reading from the server failed, which decides how the session ends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReadFailure {
+    /// The transport failed, so the session reconnects when it can.
+    Transport,
+    /// The calling service ended the DirectStream session.
+    ///
+    /// Windows App does not reconnect it, and ends the connection with the mapped disconnect reason; see
+    /// [When the connection fails].
+    ///
+    /// [When the connection fails]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-directstream/PROTOCOL.md#when-the-connection-fails
+    #[cfg(feature = "avd-directstream")]
+    Terminated(ironrdp_directstream_tokio::SessionTerminated),
+    /// The server sent something the client cannot decode.
+    Protocol,
 }
 
-fn is_transport_session_error(error: &(dyn core::error::Error + 'static)) -> bool {
-    let mut source = Some(error);
-    while let Some(error) = source {
-        if let Some(error) = error.downcast_ref::<io::Error>() {
-            return is_transport_read_error(error);
+impl ReadFailure {
+    pub(crate) fn of(error: &io::Error) -> Self {
+        let Some(source) = error.get_ref() else {
+            return Self::Transport;
+        };
+        #[cfg(feature = "avd-directstream")]
+        if let Some(terminated) = ironrdp_directstream_tokio::SessionTerminated::from_io_error(error) {
+            return Self::Terminated(terminated);
         }
-        source = error.source();
+        if source.is::<ironrdp_core::DecodeError>() {
+            Self::Protocol
+        } else {
+            Self::Transport
+        }
     }
-    false
+
+    /// The failure of the first I/O error in the chain of `error`; without one, the failure is the protocol's.
+    pub(crate) fn in_chain(error: &(dyn core::error::Error + 'static)) -> Self {
+        let mut source = Some(error);
+        while let Some(error) = source {
+            if let Some(error) = error.downcast_ref::<io::Error>() {
+                return Self::of(error);
+            }
+            source = error.source();
+        }
+        Self::Protocol
+    }
+
+    /// The error the session ends with after `error`, raised while it did `context`.
+    ///
+    /// It is `Ok` when the session reconnects, if it can.
+    pub(crate) fn end<E>(self, context: &'static str, error: E) -> Result<SessionError, SessionError>
+    where
+        E: core::error::Error + Send + Sync + 'static,
+    {
+        match self {
+            Self::Transport => Ok(ironrdp_session::custom_err!(context, error)),
+            #[cfg(feature = "avd-directstream")]
+            Self::Terminated(terminated) => Err(ironrdp_session::custom_err!("DirectStream session", terminated)),
+            Self::Protocol => Err(ironrdp_session::custom_err!(context, error)),
+        }
+    }
+}
+
+/// The error the session ends with after a transport failure `error`, such as a failed write: `Ok` when it reconnects,
+/// if it can.
+///
+/// A write fails like a read once the calling service ended the DirectStream session, and then ends the session with
+/// the termination as its source, without reconnecting.
+pub(crate) fn transport_failure_end(error: SessionError) -> Result<SessionError, SessionError> {
+    #[cfg(feature = "avd-directstream")]
+    if let ReadFailure::Terminated(terminated) = ReadFailure::in_chain(&error) {
+        return Err(ironrdp_session::custom_err!("DirectStream session", terminated));
+    }
+    Ok(error)
 }
 
 async fn cancelable_operation<T>(
@@ -2336,6 +2463,131 @@ async fn cancelable_operation<T>(
         biased;
         _ = close_receiver.changed() => None,
         result = operation => Some(result),
+    }
+}
+
+/// Disconnect reason Windows App reports when its overall connection timer fires.
+pub const CONNECTION_TIMEOUT_DISCONNECT_REASON: u32 = 264;
+
+/// A connection did not complete within the connection timeout of its transport connecting.
+///
+/// Windows App disconnects with [`CONNECTION_TIMEOUT_DISCONNECT_REASON`]; the client fails the connection with a
+/// `connection timeout` error whose source is this error.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionTimeout {
+    timeout: Duration,
+    step: ConnectStep,
+}
+
+impl ConnectionTimeout {
+    /// The disconnect reason Windows App reports, [`CONNECTION_TIMEOUT_DISCONNECT_REASON`].
+    pub fn disconnect_reason(&self) -> u32 {
+        CONNECTION_TIMEOUT_DISCONNECT_REASON
+    }
+
+    /// The timeout that elapsed.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl core::fmt::Display for ConnectionTimeout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "connection timeout of {:?} elapsed during {} (disconnect reason {})",
+            self.timeout, self.step, CONNECTION_TIMEOUT_DISCONNECT_REASON
+        )
+    }
+}
+
+impl core::error::Error for ConnectionTimeout {}
+
+/// A step of the connection sequence that runs after the transport is connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectStep {
+    #[cfg(feature = "dsgfx")]
+    DirectStreamGraphics,
+    Negotiation,
+    #[cfg(feature = "vmconnect")]
+    Preconnection,
+    TlsUpgrade,
+    #[cfg(feature = "entra-auth")]
+    EntraAuthentication,
+    RdCleanPathHandshake,
+    Finalization,
+}
+
+impl core::fmt::Display for ConnectStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            #[cfg(feature = "dsgfx")]
+            Self::DirectStreamGraphics => "the DirectStream graphics setup",
+            Self::Negotiation => "the X.224 negotiation",
+            #[cfg(feature = "vmconnect")]
+            Self::Preconnection => "the preconnection blob",
+            Self::TlsUpgrade => "the TLS upgrade",
+            #[cfg(feature = "entra-auth")]
+            Self::EntraAuthentication => "the Microsoft Entra authentication",
+            Self::RdCleanPathHandshake => "the RDCleanPath handshake",
+            Self::Finalization => "CredSSP or the connection finalization",
+        })
+    }
+}
+
+/// The overall connection timeout of one connection, started once its transport connected.
+///
+/// Windows App likewise arms its overall connection timer when a transport connects, and cancels it when the
+/// connection completes or its transport disconnects.
+/// Each connection sequence takes the timer its caller started and bounds its own steps with it, so a connection that
+/// times out fails like any other, and a fallback to another transport starts a timer of its own.
+// UNTESTED: that a fallback after a timeout from a direct attempt to the gateway gets a timer of its own; the suite has
+// no gateway server.
+// UNTESTED: that a vmconnect handshake over a DirectStream data channel runs under the timer that bounded the graphics
+// setup; the suite connects no client over DirectStream.
+// When adding a transport, start its timer once it connects and pass it on.
+pub(crate) struct ConnectionTimer {
+    timeout: Duration,
+    /// `None` when the timeout is too large to add to the clock, so it never elapses.
+    deadline: Option<tokio::time::Instant>,
+    step: core::cell::Cell<ConnectStep>,
+}
+
+impl ConnectionTimer {
+    /// Starts `timeout` now, for a connection whose transport has just connected and that begins with `first_step`.
+    pub(crate) fn start(timeout: Duration, first_step: ConnectStep) -> Self {
+        Self {
+            timeout,
+            deadline: tokio::time::Instant::now().checked_add(timeout),
+            step: core::cell::Cell::new(first_step),
+        }
+    }
+
+    /// Records that the connection has moved on to `step`, which a timeout names.
+    pub(crate) fn enter(&self, step: ConnectStep) {
+        self.step.set(step);
+    }
+
+    /// Runs `steps`, failing them once the timeout has elapsed since the timer started.
+    ///
+    /// See [Overall connection timeout] in `PROTOCOL.md` for the span this covers.
+    ///
+    /// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+    pub(crate) async fn bound<T>(&self, steps: impl Future<Output = ConnectorResult<T>>) -> ConnectorResult<T> {
+        let Some(deadline) = self.deadline else {
+            return steps.await;
+        };
+        tokio::time::timeout_at(deadline, steps).await.unwrap_or_else(|_| {
+            let (timeout, step) = (self.timeout, self.step.get());
+            Err(ironrdp_connector::reason_err!(
+                "connection timeout",
+                "the connection did not complete within {timeout:?} of its transport connecting; {step} was still running"
+            )
+            .with_source(ConnectionTimeout { timeout, step }))
+        })
     }
 }
 
@@ -2979,6 +3231,10 @@ fn build_connector(
         ));
     let graphics = {
         let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder);
+        #[cfg(feature = "parallel-graphics")]
+        if config.parallel_graphics_enabled() {
+            egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
+        }
         #[cfg(feature = "dsgfx")]
         {
             egfx = egfx.with_extended_capabilities(config.extensions.egfx_extended_capabilities.clone());
@@ -3406,8 +3662,10 @@ fn build_connector(
 
     // Audio endpoint redirection: the RDPAUDIO channels, which play and capture on several local devices.
     #[cfg(feature = "audio-endpoints")]
+    let audio_endpoints;
+    #[cfg(feature = "audio-endpoints")]
     {
-        drdynvc = crate::audio_endpoints::attach(
+        (drdynvc, audio_endpoints) = crate::audio_endpoints::attach(
             drdynvc,
             config.channels.audio_endpoints,
             &config.channels.audio,
@@ -3416,10 +3674,18 @@ fn build_connector(
             input_sender,
         );
     }
+    #[cfg(not(feature = "audio-endpoints"))]
+    let audio_endpoints = false;
 
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);
+    // The Client Info flag of audio endpoint redirection is set exactly when the device enumerator channel is
+    // registered.
+    // The data channels are registered only for the directions that are on, so with one direction off the flag is set
+    // while that direction's data channel is not served: a server that opens it gets NO_LISTENER, as for any channel the
+    // client does not register.
+    connector_config.redirect_multiple_audio_devices = audio_endpoints;
     #[cfg(feature = "nano-side")]
     let enable_udp = enable_udp || crate::avd_nano_side::enabled(&config.properties);
     #[cfg(feature = "udp")]
@@ -3502,6 +3768,14 @@ fn build_connector(
 
     if config.restricted_admin {
         connector = connector.with_restricted_admin()?;
+    }
+
+    // UNTESTED: the test suites build the client without `native-sspi`, so nothing checks that selecting the Windows
+    // SSPI reaches CredSSP.
+    // Every connection attempt, including reconnection and redirection, must build its connector here.
+    #[cfg(all(windows, feature = "native-sspi"))]
+    if config.sspi_backend == crate::config::SspiBackend::Windows {
+        connector = connector.with_credssp_security_provider(Arc::new(ironrdp_sspi_native::WindowsSspi));
     }
 
     #[cfg(feature = "entra-auth")]
@@ -3693,6 +3967,30 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
+
+/// Decoding another ready graphics PDU can take longer than a display refresh.
+/// Give queued input a few chances to catch up after a slow decode.
+/// Periodically re-enable both readers even under continuous input.
+#[derive(Default)]
+struct InputPriority {
+    /// INVARIANT: at most eight consecutive turns may gate both reads.
+    deferred_turns: u8,
+}
+
+impl InputPriority {
+    // Catch up after a stall without waiting for more input or a reserved slot.
+    // Control work can also win a turn, so count decisions instead of events.
+    const LIMIT: u8 = 8;
+
+    fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
+        if self.deferred_turns == Self::LIMIT || input.is_empty() {
+            self.deferred_turns = 0;
+            return false;
+        }
+        self.deferred_turns += 1;
+        true
+    }
+}
 
 struct FastPathInputBatcher {
     interval: Duration,
@@ -3891,7 +4189,8 @@ async fn connect_direct(
             auto_reconnect_cookie,
         )?;
         let framed = ironrdp_tokio::TokioFramed::new(stream);
-        return Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await;
+        let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+        return Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await;
     }
 
     #[cfg(feature = "nano")]
@@ -3908,7 +4207,8 @@ async fn connect_direct(
             auto_reconnect_cookie,
         )?;
         let framed = ironrdp_tokio::TokioFramed::new(stream);
-        match Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await {
+        let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+        match Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await {
             Ok(output) => return Ok(output),
             Err(error) => warn!(%error, "RDP connection over the Nano bridge failed; continuing over TCP"),
         }
@@ -3960,17 +4260,23 @@ async fn connect_direct(
     )?;
     #[cfg(feature = "vmconnect")]
     if config.vm_id().is_some() {
+        let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Preconnection);
         return Box::pin(vmconnect_handshake_and_finalize(
             framed,
             connector,
             config,
+            timer,
             pcb_deadline,
         ))
         .await;
     }
     #[cfg(not(feature = "udp"))]
     let udp_peer = None;
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+    let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+    Box::pin(security_upgrade_and_finalize(
+        framed, connector, config, timer, udp_peer,
+    ))
+    .await
 }
 
 /// Opens the TCP connection of a direct transport.
@@ -3989,7 +4295,8 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
         .map(|hop| hop.connect_hosts.as_slice())
         .filter(|hosts| !hosts.is_empty());
     let Some(hosts) = hosts else {
-        return connect_tcp(&config.destination.to_string(), config.tcp_connect_attempt_timeout)
+        let destination = config.initial_tcp_destination.as_ref().unwrap_or(&config.destination);
+        return connect_tcp(&destination.to_string(), config.tcp_connect_attempt_timeout)
             .await
             .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e));
     };
@@ -4104,7 +4411,8 @@ async fn connect_named_pipe(
         auto_reconnect_cookie,
     )?;
 
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+    let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await
 }
 
 /// Hyper-V socket RDP stream to a service inside a local VM (e.g. the WSLg RDP server).
@@ -4147,7 +4455,8 @@ async fn connect_hvsocket(
         auto_reconnect_cookie,
     )?;
 
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+    let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation);
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, timer, None)).await
 }
 
 /// RDS gateway TCP → gateway auth → TLS connection.
@@ -4195,6 +4504,7 @@ async fn connect_gateway(
             client_addr,
             tunnel_policy: GatewayTunnelPolicy::Http(tunnel_policy),
             udp_peer: None,
+            timer: ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation),
         },
         (input_sender, output_event_sender),
         cliprdr_factory,
@@ -4233,6 +4543,7 @@ async fn connect_gateway_rpch(
             client_addr,
             tunnel_policy: GatewayTunnelPolicy::Rpch(redirection_flags),
             udp_peer: None,
+            timer: ConnectionTimer::start(config.connection_timeout, ConnectStep::Negotiation),
         },
         (input_sender, output_event_sender),
         cliprdr_factory,
@@ -4249,6 +4560,10 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
         gw_user: gw.username.clone(),
         gw_pass: gw.password.clone(),
         smart_card: gw.smart_card.clone(),
+        sspi_backend: match config.sspi_backend {
+            crate::config::SspiBackend::Sspi => ironrdp_mstsgu::GwSspiBackend::Sspi,
+            crate::config::SspiBackend::Windows => ironrdp_mstsgu::GwSspiBackend::Windows,
+        },
         server: config.destination.name().to_owned(),
     }
 }
@@ -4264,6 +4579,8 @@ pub(crate) struct GatewayConnectionInfo {
     pub(crate) client_addr: SocketAddr,
     pub(crate) tunnel_policy: GatewayTunnelPolicy,
     pub(crate) udp_peer: Option<SocketAddr>,
+    /// The connection timeout, started once the tunnel or channel to the server connected.
+    pub(crate) timer: ConnectionTimer,
 }
 
 #[cfg(feature = "gateway")]
@@ -4329,6 +4646,7 @@ where
         client_addr,
         tunnel_policy,
         udp_peer,
+        timer,
     } = connection_info;
     let (input_sender, output_event_sender) = event_senders;
     #[cfg(any(feature = "clipboard", feature = "rdpdr", feature = "usb", feature = "pnp"))]
@@ -4439,11 +4757,15 @@ where
             framed,
             connector,
             config,
+            timer,
             pcb_deadline,
         ))
         .await;
     }
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+    Box::pin(security_upgrade_and_finalize(
+        framed, connector, config, timer, udp_peer,
+    ))
+    .await
 }
 
 /// RDCleanPath WebSocket → RDCleanPath handshake connection.
@@ -4482,60 +4804,64 @@ async fn connect_rdcleanpath_transport(
         .map_err(|e| ironrdp_connector::custom_err!("WS connect", e))?;
     let ws = crate::ws::websocket_compat(ws);
     let mut framed = ironrdp_tokio::TokioFramed::new(ws);
+    let timer = ConnectionTimer::start(config.connection_timeout, ConnectStep::RdCleanPathHandshake);
+    Box::pin(timer.bound(async {
+        let mut connector = build_connector(
+            config,
+            client_addr,
+            (input_sender, output_event_sender),
+            cliprdr_factory,
+            rdpdr_factory,
+            RdpdrDevicePolicy::ALLOW_ALL,
+            true,
+            false,
+            auto_reconnect_cookie,
+        )?;
 
-    let mut connector = build_connector(
-        config,
-        client_addr,
-        (input_sender, output_event_sender),
-        cliprdr_factory,
-        rdpdr_factory,
-        RdpdrDevicePolicy::ALLOW_ALL,
-        true,
-        false,
-        auto_reconnect_cookie,
-    )?;
+        let destination = config.destination.to_string();
+        let mut network_client = ReqwestNetworkClient::new();
+        let server_name = ironrdp_connector::ServerName::from(&config.destination);
+        let (upgraded, server_public_key, server_certificate) = rdcleanpath_handshake(
+            &mut framed,
+            &mut connector,
+            &mut network_client,
+            RDCleanPathHandshakeParams {
+                server_name: server_name.clone(),
+                destination,
+                proxy_auth_token: rdcp.auth_token.clone(),
+                #[cfg(feature = "vmconnect")]
+                vmconnect: config
+                    .vm_id()
+                    .zip(config.vmconnect_mode())
+                    .map(|(id, mode)| (id.to_owned(), mode)),
+                kerberos_config: config.kerberos_config.clone(),
+            },
+        )
+        .await?;
+        // UNTESTED: the target certificate is checked before `connect_finalize`, which presents the RDSTLS password.
+        // Checking it later would hand the password to a server other than the reported target.
+        // When changing this function, keep the check between the RDCleanPath handshake and `connect_finalize`.
+        check_target_certificate(config, || Ok(server_certificate))?;
 
-    let destination = config.destination.to_string();
-    let mut network_client = ReqwestNetworkClient::new();
-    let server_name = ironrdp_connector::ServerName::from(&config.destination);
-    let (upgraded, server_public_key, server_certificate) = rdcleanpath_handshake(
-        &mut framed,
-        &mut connector,
-        &mut network_client,
-        RDCleanPathHandshakeParams {
-            server_name: server_name.clone(),
-            destination,
-            proxy_auth_token: rdcp.auth_token.clone(),
-            #[cfg(feature = "vmconnect")]
-            vmconnect: config
-                .vm_id()
-                .zip(config.vmconnect_mode())
-                .map(|(id, mode)| (id.to_owned(), mode)),
-            kerberos_config: config.kerberos_config.clone(),
-        },
-    )
-    .await?;
-    // UNTESTED: the target certificate is checked before `connect_finalize`, which presents the RDSTLS password.
-    // Checking it later would hand the password to a server other than the reported target.
-    // When changing this function, keep the check between the RDCleanPath handshake and `connect_finalize`.
-    check_target_certificate(config, || Ok(server_certificate))?;
+        timer.enter(ConnectStep::Finalization);
+        let connection_result = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut network_client,
+            server_name,
+            server_public_key,
+            config.kerberos_config.clone(),
+        )
+        .await?;
 
-    let connection_result = ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut framed,
-        &mut network_client,
-        server_name,
-        server_public_key,
-        config.kerberos_config.clone(),
-    )
-    .await?;
+        let (ws, leftover_bytes) = framed.into_inner();
+        let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(ws);
+        let upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
 
-    let (ws, leftover_bytes) = framed.into_inner();
-    let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(ws);
-    let upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
-
-    Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+        Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+    }))
+    .await
 }
 
 // ── Shared security upgrade + finalize ────────────────────────────────────────
@@ -4546,6 +4872,7 @@ async fn security_upgrade_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    timer: ConnectionTimer,
     #[cfg_attr(
         not(feature = "udp"),
         expect(
@@ -4558,30 +4885,237 @@ async fn security_upgrade_and_finalize<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+    timer.enter(ConnectStep::Negotiation);
+    Box::pin(timer.bound(async {
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
-    // Only the explicit standard-RDP opt-in (NamedPipe / local plain transports) skips TLS.
-    // A bare `enable_tls = false` + `enable_credssp = false` still fails earlier in the connector.
-    if config.connector.enable_standard_rdp_security && !config.connector.enable_tls && !config.connector.enable_credssp
-    {
-        // Such a configuration requests standard RDP security only, except for an RDSTLS redirection, which requests
-        // RDSTLS and TLS; skipping TLS for either would send the redirection password in the clear.
-        // UNTESTED: a selection other than standard RDP security ends the connection here. Only a named pipe
-        // transport, built on Windows, reaches this branch, so no test does; when changing it, check that no
-        // selection that implies TLS continues without it.
-        if let ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } = connector.state
-            && !selected_protocol.is_standard_rdp_security()
+        // Only the explicit standard-RDP opt-in (NamedPipe / local plain transports) skips TLS.
+        // A bare `enable_tls = false` + `enable_credssp = false` still fails earlier in the connector.
+        if config.connector.enable_standard_rdp_security
+            && !config.connector.enable_tls
+            && !config.connector.enable_credssp
         {
-            return Err(ironrdp_connector::reason_err!(
-                "Initiation",
-                "the server selected {selected_protocol}, which needs TLS, on a transport configured without it"
-            ));
+            // Such a configuration requests standard RDP security only, except for an RDSTLS redirection, which requests
+            // RDSTLS and TLS; skipping TLS for either would send the redirection password in the clear.
+            // UNTESTED: a selection other than standard RDP security ends the connection here. Only a named pipe
+            // transport, built on Windows, reaches this branch, so no test does; when changing it, check that no
+            // selection that implies TLS continues without it.
+            if let ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } =
+                connector.state
+                && !selected_protocol.is_standard_rdp_security()
+            {
+                return Err(ironrdp_connector::reason_err!(
+                    "Initiation",
+                    "the server selected {selected_protocol}, which needs TLS, on a transport configured without it"
+                ));
+            }
+            debug!("Skipping TLS upgrade (standard RDP security / plain transport)");
+            let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+            let (stream, leftover_bytes) = framed.into_inner();
+            let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(stream);
+            let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
+
+            timer.enter(ConnectStep::Finalization);
+            let connection_result = ironrdp_tokio::connect_finalize(
+                upgraded,
+                connector,
+                &mut upgraded_framed,
+                &mut ReqwestNetworkClient::new(),
+                (&config.destination).into(),
+                Vec::new(),
+                config.kerberos_config.clone(),
+            )
+            .await?;
+
+            return Ok((connection_result, upgraded_framed, UdpTunnel::default()));
         }
-        debug!("Skipping TLS upgrade (standard RDP security / plain transport)");
+
+        debug!("TLS upgrade");
+        timer.enter(ConnectStep::TlsUpgrade);
+
+        let (initial_stream, leftover_bytes) = framed.into_inner();
+
+        // The UDP transport presents the same server certificate, so it is validated the same way.
+        let callback =
+            redirection_certificate_callback(config).or_else(|| config.certificate_validation_callback().cloned());
+        // Entra joined PCs present a device identity rather than a DNS certificate.
+        // A configured peer is mandatory even when the platform accepts the certificate.
+        #[cfg(feature = "entra-peer")]
+        let peer = config.entra_auth.as_ref().and_then(|auth| auth.peer.as_ref());
+        #[cfg(feature = "entra-peer")]
+        let callback = if let Some(peer) = peer {
+            let peer = peer.clone();
+            let verify: ironrdp_tls::CertificateValidationCallback =
+                Arc::new(move |der, _, _| peer.verify(der).is_ok());
+            Some(verify)
+        } else {
+            callback
+        };
+        let tls_upgrade = if let Some(callback) = callback.clone() {
+            ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
+                initial_stream,
+                config.destination.name(),
+                &config.destination.to_string(),
+                callback,
+            )
+            .await
+        } else {
+            ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                config.destination.name(),
+                config.certificate_validation(),
+            )
+            .await
+        };
+        let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
+        #[cfg(feature = "entra-peer")]
+        if let Some(peer) = peer {
+            use x509_cert::der::Encode as _;
+
+            let der = tls_cert
+                .to_der()
+                .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?;
+            peer.verify(&der)
+                .map_err(|e| ironrdp_connector::reason_err!("Entra peer", "{e}"))?;
+        }
+        check_target_certificate(config, || {
+            use x509_cert::der::Encode as _;
+
+            tls_cert
+                .to_der()
+                .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))
+        })?;
+
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-        let (stream, leftover_bytes) = framed.into_inner();
-        let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(stream);
+
+        let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
         let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
+
+        #[cfg(feature = "entra-auth")]
+        if let Some(auth) = &config.entra_auth {
+            timer.enter(ConnectStep::EntraAuthentication);
+            perform_entra_auth(&mut upgraded_framed, &mut connector, auth).await?;
+        }
+
+        let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
+            .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
+            .to_owned();
+        timer.enter(ConnectStep::Finalization);
+
+        #[cfg(feature = "udp")]
+        let udp_tls = ironrdp_rdpeudp_tokio::UdpTlsConfig {
+            certificate_validation: config.certificate_validation,
+            certificate_validation_callback: callback,
+            certificate_validation_endpoint: config.destination.to_string(),
+        };
+        #[cfg(feature = "nano-side")]
+        let side_tunnel_settings = if crate::avd_nano_side::enabled(&config.properties) {
+            use x509_cert::der::Encode as _;
+
+            Some(crate::avd_nano_side::SideTunnelSettings {
+                server_name: config.destination.name().to_owned(),
+                tls: udp_tls.clone(),
+                main_server_certificate: tls_cert
+                    .to_der()
+                    .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?,
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "nano-side")]
+        let multitransport = udp_peer.is_some() || side_tunnel_settings.is_some();
+        #[cfg(all(feature = "udp", not(feature = "nano-side")))]
+        let multitransport = udp_peer.is_some();
+        #[cfg(feature = "udp")]
+        if multitransport {
+            let mut udp_state = UdpBootstrapState::default();
+            let udp_config = udp_peer.map(|udp_peer| UdpBootstrapConfig {
+                peer: udp_peer,
+                server_name: config.destination.name().to_owned(),
+                offer_version: config.udp_offer_version,
+                tls: udp_tls,
+            });
+            let connection_result = ironrdp_tokio::connect_finalize_with_multitransport_data(
+                upgraded,
+                connector,
+                &mut upgraded_framed,
+                &mut ReqwestNetworkClient::new(),
+                (&config.destination).into(),
+                server_public_key,
+                config.kerberos_config.clone(),
+                async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+                       request_data: Vec<u8>,
+                       soft_sync: bool| {
+                    // Only the side tunnel reads the request's raw body.
+                    #[cfg(not(feature = "nano-side"))]
+                    drop(request_data);
+                    if udp_state.attempted_protocols.contains(&request.requested_protocol) {
+                        return Ok(ironrdp_connector::MultitransportResult::Failure(
+                            MultitransportResponsePdu::E_ABORT,
+                        ));
+                    }
+                    udp_state.attempted_protocols.push(request.requested_protocol);
+
+                    #[cfg(feature = "nano-side")]
+                    if let Some(settings) = &side_tunnel_settings
+                        && soft_sync
+                        && let Some(side_request) =
+                            crate::avd_nano_side::SideTunnelRequest::from_request_data(&request_data)
+                    {
+                        // The tunnel is set up during the session, once the client's ICE description can go over CONCTRL,
+                        // so the response goes out before the tunnel exists. MS-RDPBCGR 2.2.15.2 reads S_OK as a completed
+                        // request, but E_ABORT forbids creating the tunnel afterwards (3.2.5.15.2). The host reads S_OK only
+                        // as ready for Soft-Sync, and moves no channel before the tunnel is bound: see "Moving channels" in
+                        // `crates/ironrdp-rdpnano/PROTOCOL.md`. A Soft-Sync request for a tunnel that then fails is left
+                        // unanswered, which keeps the channels on the main connection.
+                        info!(
+                            request_id = request.request_id,
+                            "Multitransport request carries an ICE description"
+                        );
+                        udp_state.side_tunnel = Some((side_request, settings.clone()));
+                        return Ok(ironrdp_connector::MultitransportResult::Success);
+                    }
+                    let Some(udp_config) = udp_config.clone() else {
+                        return Ok(ironrdp_connector::MultitransportResult::Failure(
+                            MultitransportResponsePdu::E_ABORT,
+                        ));
+                    };
+
+                    if !soft_sync {
+                        warn!(
+                            request_id = request.request_id,
+                            requested_protocol = ?request.requested_protocol,
+                            "Rejecting multitransport request without Soft-Sync"
+                        );
+                        return Ok(ironrdp_connector::MultitransportResult::Failure(
+                            MultitransportResponsePdu::E_ABORT,
+                        ));
+                    }
+
+                    match bootstrap_udp_transport(request, udp_config.clone()).await {
+                        Ok(transport) => {
+                            udp_state.transport = Some(transport);
+                            Ok(ironrdp_connector::MultitransportResult::Success)
+                        }
+                        Err(error) => {
+                            warn!(%error, "Reliable UDP bootstrap failed; continuing with TCP");
+                            Ok(ironrdp_connector::MultitransportResult::Failure(
+                                MultitransportResponsePdu::E_ABORT,
+                            ))
+                        }
+                    }
+                },
+            )
+            .await?;
+            let udp_tunnel = UdpTunnel {
+                transport: udp_state.transport,
+                bootstrap: udp_config,
+                attempted_protocols: udp_state.attempted_protocols,
+                #[cfg(feature = "nano-side")]
+                side_tunnel: udp_state.side_tunnel,
+            };
+            return Ok((connection_result, upgraded_framed, udp_tunnel));
+        }
 
         let connection_result = ironrdp_tokio::connect_finalize(
             upgraded,
@@ -4589,209 +5123,14 @@ where
             &mut upgraded_framed,
             &mut ReqwestNetworkClient::new(),
             (&config.destination).into(),
-            Vec::new(),
-            config.kerberos_config.clone(),
-        )
-        .await?;
-
-        return Ok((connection_result, upgraded_framed, UdpTunnel::default()));
-    }
-
-    debug!("TLS upgrade");
-
-    let (initial_stream, leftover_bytes) = framed.into_inner();
-
-    // The UDP transport presents the same server certificate, so it is validated the same way.
-    let callback =
-        redirection_certificate_callback(config).or_else(|| config.certificate_validation_callback().cloned());
-    // Entra joined PCs present a device identity rather than a DNS certificate.
-    // A configured peer is mandatory even when the platform accepts the certificate.
-    #[cfg(feature = "entra-peer")]
-    let peer = config.entra_auth.as_ref().and_then(|auth| auth.peer.as_ref());
-    #[cfg(feature = "entra-peer")]
-    let callback = if let Some(peer) = peer {
-        let peer = peer.clone();
-        let verify: ironrdp_tls::CertificateValidationCallback = Arc::new(move |der, _, _| peer.verify(der).is_ok());
-        Some(verify)
-    } else {
-        callback
-    };
-    let tls_upgrade = if let Some(callback) = callback.clone() {
-        ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
-            initial_stream,
-            config.destination.name(),
-            &config.destination.to_string(),
-            callback,
-        )
-        .await
-    } else {
-        ironrdp_tls::upgrade_with_certificate_validation(
-            initial_stream,
-            config.destination.name(),
-            config.certificate_validation(),
-        )
-        .await
-    };
-    let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
-    #[cfg(feature = "entra-peer")]
-    if let Some(peer) = peer {
-        use x509_cert::der::Encode as _;
-
-        let der = tls_cert
-            .to_der()
-            .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?;
-        peer.verify(&der)
-            .map_err(|e| ironrdp_connector::reason_err!("Entra peer", "{e}"))?;
-    }
-    check_target_certificate(config, || {
-        use x509_cert::der::Encode as _;
-
-        tls_cert
-            .to_der()
-            .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))
-    })?;
-
-    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-
-    let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
-    let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
-
-    #[cfg(feature = "entra-auth")]
-    if let Some(auth) = &config.entra_auth {
-        perform_entra_auth(&mut upgraded_framed, &mut connector, auth).await?;
-    }
-
-    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
-        .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
-        .to_owned();
-
-    #[cfg(feature = "udp")]
-    let udp_tls = ironrdp_rdpeudp_tokio::UdpTlsConfig {
-        certificate_validation: config.certificate_validation,
-        certificate_validation_callback: callback,
-        certificate_validation_endpoint: config.destination.to_string(),
-    };
-    #[cfg(feature = "nano-side")]
-    let side_tunnel_settings = if crate::avd_nano_side::enabled(&config.properties) {
-        use x509_cert::der::Encode as _;
-
-        Some(crate::avd_nano_side::SideTunnelSettings {
-            server_name: config.destination.name().to_owned(),
-            tls: udp_tls.clone(),
-            main_server_certificate: tls_cert
-                .to_der()
-                .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?,
-        })
-    } else {
-        None
-    };
-    #[cfg(feature = "nano-side")]
-    let multitransport = udp_peer.is_some() || side_tunnel_settings.is_some();
-    #[cfg(all(feature = "udp", not(feature = "nano-side")))]
-    let multitransport = udp_peer.is_some();
-    #[cfg(feature = "udp")]
-    if multitransport {
-        let mut udp_state = UdpBootstrapState::default();
-        let udp_config = udp_peer.map(|udp_peer| UdpBootstrapConfig {
-            peer: udp_peer,
-            server_name: config.destination.name().to_owned(),
-            offer_version: config.udp_offer_version,
-            tls: udp_tls,
-        });
-        let connection_result = ironrdp_tokio::connect_finalize_with_multitransport_data(
-            upgraded,
-            connector,
-            &mut upgraded_framed,
-            &mut ReqwestNetworkClient::new(),
-            (&config.destination).into(),
             server_public_key,
             config.kerberos_config.clone(),
-            async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
-                   request_data: Vec<u8>,
-                   soft_sync: bool| {
-                // Only the side tunnel reads the request's raw body.
-                #[cfg(not(feature = "nano-side"))]
-                drop(request_data);
-                if udp_state.attempted_protocols.contains(&request.requested_protocol) {
-                    return Ok(ironrdp_connector::MultitransportResult::Failure(
-                        MultitransportResponsePdu::E_ABORT,
-                    ));
-                }
-                udp_state.attempted_protocols.push(request.requested_protocol);
-
-                #[cfg(feature = "nano-side")]
-                if let Some(settings) = &side_tunnel_settings
-                    && soft_sync
-                    && let Some(side_request) =
-                        crate::avd_nano_side::SideTunnelRequest::from_request_data(&request_data)
-                {
-                    // The tunnel is set up during the session, once the client's ICE description can go over CONCTRL,
-                    // so the response goes out before the tunnel exists. MS-RDPBCGR 2.2.15.2 reads S_OK as a completed
-                    // request, but E_ABORT forbids creating the tunnel afterwards (3.2.5.15.2). The host reads S_OK only
-                    // as ready for Soft-Sync, and moves no channel before the tunnel is bound: see "Moving channels" in
-                    // `crates/ironrdp-rdpnano/PROTOCOL.md`. A Soft-Sync request for a tunnel that then fails is left
-                    // unanswered, which keeps the channels on the main connection.
-                    info!(
-                        request_id = request.request_id,
-                        "Multitransport request carries an ICE description"
-                    );
-                    udp_state.side_tunnel = Some((side_request, settings.clone()));
-                    return Ok(ironrdp_connector::MultitransportResult::Success);
-                }
-                let Some(udp_config) = udp_config.clone() else {
-                    return Ok(ironrdp_connector::MultitransportResult::Failure(
-                        MultitransportResponsePdu::E_ABORT,
-                    ));
-                };
-
-                if !soft_sync {
-                    warn!(
-                        request_id = request.request_id,
-                        requested_protocol = ?request.requested_protocol,
-                        "Rejecting multitransport request without Soft-Sync"
-                    );
-                    return Ok(ironrdp_connector::MultitransportResult::Failure(
-                        MultitransportResponsePdu::E_ABORT,
-                    ));
-                }
-
-                match bootstrap_udp_transport(request, udp_config.clone()).await {
-                    Ok(transport) => {
-                        udp_state.transport = Some(transport);
-                        Ok(ironrdp_connector::MultitransportResult::Success)
-                    }
-                    Err(error) => {
-                        warn!(%error, "Reliable UDP bootstrap failed; continuing with TCP");
-                        Ok(ironrdp_connector::MultitransportResult::Failure(
-                            MultitransportResponsePdu::E_ABORT,
-                        ))
-                    }
-                }
-            },
         )
         .await?;
-        let udp_tunnel = UdpTunnel {
-            transport: udp_state.transport,
-            bootstrap: udp_config,
-            attempted_protocols: udp_state.attempted_protocols,
-            #[cfg(feature = "nano-side")]
-            side_tunnel: udp_state.side_tunnel,
-        };
-        return Ok((connection_result, upgraded_framed, udp_tunnel));
-    }
 
-    let connection_result = ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut upgraded_framed,
-        &mut ReqwestNetworkClient::new(),
-        (&config.destination).into(),
-        server_public_key,
-        config.kerberos_config.clone(),
-    )
-    .await?;
-
-    Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+        Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+    }))
+    .await
 }
 
 /// Validation callback that accepts the target certificate reported by a server redirection
@@ -4912,11 +5251,16 @@ async fn acquire_entra_aad_nonce(auth: &crate::entra::EntraAuthSession) -> Conne
 }
 
 /// Hyper-V console connect via ironrdp-vmconnect, then shared RDP tail.
+///
+/// Like `security_upgrade_and_finalize`, it runs under the timer its transport started, entering its own first step.
+/// Over a DirectStream data channel, that timer has already bounded the graphics setup, as it does for the RDP security
+/// upgrade.
 #[cfg(feature = "vmconnect")]
 async fn vmconnect_handshake_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    timer: ConnectionTimer,
     pcb_deadline: tokio::time::Instant,
 ) -> ConnectorResult<ConnectOutput>
 where
@@ -4929,42 +5273,58 @@ where
         .vmconnect_mode()
         .ok_or_else(|| ironrdp_connector::general_err!("vmconnect path requires a console mode"))?;
 
-    // MS-RDPEPS: complete PCB within ten seconds of TCP connection creation.
-    let pcb_sent = tokio::time::timeout_at(
-        pcb_deadline,
-        ironrdp_vmconnect::send_preconnection_blob(&mut framed, vm_id, mode),
-    )
-    .await
-    .map_err(|_| ironrdp_connector::general_err!("timed out writing preconnection blob"))??;
-
-    debug!("TLS upgrade");
-
-    let (initial_stream, leftover_bytes) = framed.into_inner();
-    let (tls_stream, tls_cert) = ironrdp_tls::upgrade(initial_stream, config.destination.name())
-        .await
-        .map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
-
-    let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
-    let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
-
-    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
-        .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
-        .to_owned();
-
-    let mut network_client = ReqwestNetworkClient::new();
-    let server_name = ironrdp_connector::ServerName::from(&config.destination);
-    #[cfg(windows)]
-    let upgraded = if config.vmconnect_current_user() {
-        ironrdp_vmconnect::connect_front_with_current_user(
-            pcb_sent,
-            &mut upgraded_framed,
-            &mut connector,
-            server_name.clone(),
-            &server_public_key,
+    timer.enter(ConnectStep::Preconnection);
+    Box::pin(timer.bound(async {
+        // MS-RDPEPS: complete PCB within ten seconds of TCP connection creation.
+        let pcb_sent = tokio::time::timeout_at(
+            pcb_deadline,
+            ironrdp_vmconnect::send_preconnection_blob(&mut framed, vm_id, mode),
         )
-        .await?
-    } else {
-        ironrdp_vmconnect::connect_front(
+        .await
+        .map_err(|_| ironrdp_connector::general_err!("timed out writing preconnection blob"))??;
+
+        debug!("TLS upgrade");
+        timer.enter(ConnectStep::TlsUpgrade);
+
+        let (initial_stream, leftover_bytes) = framed.into_inner();
+        let (tls_stream, tls_cert) = ironrdp_tls::upgrade(initial_stream, config.destination.name())
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
+
+        let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
+        let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
+
+        let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
+            .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
+            .to_owned();
+
+        let mut network_client = ReqwestNetworkClient::new();
+        let server_name = ironrdp_connector::ServerName::from(&config.destination);
+        timer.enter(ConnectStep::Finalization);
+        #[cfg(windows)]
+        let upgraded = if config.vmconnect_current_user() {
+            ironrdp_vmconnect::connect_front_with_current_user(
+                pcb_sent,
+                &mut upgraded_framed,
+                &mut connector,
+                server_name.clone(),
+                &server_public_key,
+            )
+            .await?
+        } else {
+            ironrdp_vmconnect::connect_front(
+                pcb_sent,
+                &mut upgraded_framed,
+                &mut connector,
+                &mut network_client,
+                server_name.clone(),
+                &server_public_key,
+                config.kerberos_config.clone(),
+            )
+            .await?
+        };
+        #[cfg(not(windows))]
+        let upgraded = ironrdp_vmconnect::connect_front(
             pcb_sent,
             &mut upgraded_framed,
             &mut connector,
@@ -4973,32 +5333,22 @@ where
             &server_public_key,
             config.kerberos_config.clone(),
         )
-        .await?
-    };
-    #[cfg(not(windows))]
-    let upgraded = ironrdp_vmconnect::connect_front(
-        pcb_sent,
-        &mut upgraded_framed,
-        &mut connector,
-        &mut network_client,
-        server_name.clone(),
-        &server_public_key,
-        config.kerberos_config.clone(),
-    )
-    .await?;
+        .await?;
 
-    let connection_result = ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut upgraded_framed,
-        &mut network_client,
-        server_name,
-        server_public_key,
-        config.kerberos_config.clone(),
-    )
-    .await?;
+        let connection_result = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut upgraded_framed,
+            &mut network_client,
+            server_name,
+            server_public_key,
+            config.kerberos_config.clone(),
+        )
+        .await?;
 
-    Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+        Ok((connection_result, upgraded_framed, UdpTunnel::default()))
+    }))
+    .await
 }
 
 // ── RDCleanPath handshake ─────────────────────────────────────────────────────
@@ -5389,6 +5739,48 @@ fn rail_request(
             ActiveSessionIteration::outputs(Vec::new())
         }
     }
+}
+
+fn synchronize_rail_desktop(
+    active_stage: &mut ActiveStage,
+    outputs: &[ActiveStageOutput],
+    release_deadline: &mut Option<tokio::time::Instant>,
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    use ironrdp_pdu::window::{DesktopOrder, WindowingOrder};
+
+    // MS-RDPERP 3.3.5.1.8 brackets the snapshot, which may span several updates.
+    let Some(rail) = active_stage.get_svc_processor_mut::<RailClient>() else {
+        return Ok(None);
+    };
+    let mut completed = false;
+    for output in outputs {
+        let ActiveStageOutput::WindowingOrders(orders) = output else {
+            continue;
+        };
+        for order in orders {
+            let WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(desktop)) = order else {
+                continue;
+            };
+            if desktop.arc_began {
+                *release_deadline = None;
+                rail.begin_desktop_synchronization();
+                completed = false;
+            } else if desktop.arc_completed {
+                *release_deadline = None;
+                completed = true;
+            }
+        }
+    }
+    if !completed {
+        return Ok(None);
+    }
+    let Some((messages, route)) =
+        crate::svc_transport::with_rail(active_stage, RailClient::complete_desktop_synchronization)
+    else {
+        return Ok(None);
+    };
+    let messages = messages.map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
+    route.encode(active_stage, messages.into())
 }
 
 #[cfg(feature = "rdpdr")]
@@ -5795,6 +6187,7 @@ async fn active_session(
     let mut last_input = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
+    let mut input_priority = InputPriority::default();
     let mut fake_events_interval =
         fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
     let mut resize_queue = ResizeQueue::default();
@@ -5835,6 +6228,7 @@ async fn active_session(
     let mut after_graphics = None;
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
+        let framebuffer_size = (image.width(), image.height());
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
@@ -5913,6 +6307,51 @@ async fn active_session(
             iteration
         } else if !pending && let Some(outputs) = after_graphics.take() {
             ActiveSessionIteration::outputs(outputs)
+        } else if !graceful_shutdown_sent && let Some(mut request) = resize_queue.take_ready(&active_stage) {
+            // Send new and deferred requests through the same RAIL and DVC routing paths.
+            // Compare the layout after preparing it, since the server may accept fewer monitors.
+            match request.prepare(&mut active_stage) {
+                Some(Err(error)) if request.layout.is_some() => {
+                    if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                _ if request.matches_size(framebuffer_size)
+                    && resize_queue.confirmed_layout.as_ref() == Some(&request) =>
+                {
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                Some(batch) => {
+                    let iteration = ActiveSessionIteration::with_outputs(batch?, Vec::new());
+                    let (width, height) = (request.width, request.height);
+                    resize_queue.mark_in_flight(request, framebuffer_size);
+                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                        rail_client.update_desktop_size(width, height)
+                    }) {
+                        Some((messages, route)) => {
+                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
+                        }
+                        None => iteration,
+                    }
+                }
+                None if request.is_metadata_only(framebuffer_size) => ActiveSessionIteration::outputs(Vec::new()),
+                None => {
+                    // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
+                    return Ok(reconnect_after_resize_fallback(
+                        &mut reader,
+                        &mut writer,
+                        &mut active_stage,
+                        &mut image,
+                        close_receiver,
+                        request,
+                        DisplayResizeFallbackReason::DisplayControlUnavailable,
+                    )
+                    .await);
+                }
+            }
         } else {
             #[cfg(feature = "udp")]
             if active_stage.reliable_udp_dvc_tunnel_in_use() && udp_tunnel.transport.is_none() {
@@ -5920,6 +6359,12 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
+            // Only new transport reads yield to the input queue.
+            // A move already waiting for its send interval leaves the readers eligible.
+            // UNTESTED: a timer must still be able to fire with queued input.
+            // Hold a full input queue across the deadline and check for the timed output.
+            // An idle select has already checked its guards when new input arrives.
+            let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -5944,7 +6389,7 @@ async fn active_session(
                         ActiveSessionIteration::with_outputs(batch, outputs)
                     }
                 }
-                frame = reader.read_pdu(), if can_read => {
+                frame = reader.read_pdu(), if can_read && !defer_read => {
                     received_from_server = true;
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
@@ -5955,12 +6400,11 @@ async fn active_session(
                         {
                             break 'outer GracefulDisconnectReason::UserInitiated;
                         }
-                        Err(error) if is_transport_read_error(&error) => {
-                            return Ok(RdpControlFlow::TransportFailure(
-                                ironrdp_session::custom_err!("read frame", error),
-                            ));
+                        Err(error) => {
+                            return ReadFailure::of(&error)
+                                .end("read frame", error)
+                                .map(RdpControlFlow::TransportFailure);
                         }
-                        Err(error) => return Err(ironrdp_session::custom_err!("read frame", error)),
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
                     let mut outputs =
@@ -6025,7 +6469,7 @@ async fn active_session(
                     {
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
-                } => {
+                }, if !defer_read => {
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -6138,47 +6582,8 @@ async fn active_session(
                             }
                             _ => unreachable!("only resize events reach this arm"),
                         };
-                        let mut request = request;
-                        if resize_queue.in_flight.is_some() || active_stage.display_control_ready() == Some(false) {
-                            resize_queue.defer(request);
-                            ActiveSessionIteration::outputs(Vec::new())
-                        } else if let Some(dvc_batch) = request.prepare(&mut active_stage) {
-                            match dvc_batch {
-                                Err(error) if request.layout.is_some() => {
-                                    if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
-                                        return Ok(RdpControlFlow::TerminatedGracefully(
-                                            GracefulDisconnectReason::UserInitiated,
-                                        ));
-                                    }
-                                    ActiveSessionIteration::outputs(Vec::new())
-                                }
-                                dvc_batch => {
-                                    let (width, height) = (request.width, request.height);
-                                    resize_queue.mark_in_flight(request);
-                                    let iteration = ActiveSessionIteration::with_outputs(dvc_batch?, Vec::new());
-                                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
-                                        rail_client.update_desktop_size(width, height)
-                                    }) {
-                                        Some((messages, route)) => {
-                                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
-                                        }
-                                        None => iteration,
-                                    }
-                                }
-                            }
-                        } else {
-                            // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            return Ok(reconnect_after_resize_fallback(
-                                &mut reader,
-                                &mut writer,
-                                &mut active_stage,
-                                &mut image,
-                                close_receiver,
-                                request,
-                                DisplayResizeFallbackReason::DisplayControlUnavailable,
-                            )
-                            .await);
-                        }
+                        resize_queue.submit(request);
+                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::FastPath(events) => {
                         trace!(?events);
@@ -6569,24 +6974,24 @@ async fn active_session(
                     ActiveSessionIteration::channel(outgoing)
                 }
                 _ = async {
-                match resize_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => core::future::pending().await,
-                }
+                    match resize_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => core::future::pending().await,
+                    }
                 } => {
-                let (request, reason) = resize_queue
-                    .timed_out_request(tokio::time::Instant::now())
-                    .expect("resize deadline must correspond to a queued request");
-                return Ok(reconnect_after_resize_fallback(
-                    &mut reader,
-                    &mut writer,
-                    &mut active_stage,
-                    &mut image,
-                    close_receiver,
-                    request,
-                    reason,
-                )
-                .await);
+                    if let Some((request, reason)) = resize_queue.timed_out_request(tokio::time::Instant::now(), framebuffer_size) {
+                        return Ok(reconnect_after_resize_fallback(
+                            &mut reader,
+                            &mut writer,
+                            &mut active_stage,
+                            &mut image,
+                            close_receiver,
+                            request,
+                            reason,
+                        )
+                        .await);
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
                 }
                 _ = async {
                     match rail_queue_release_deadline {
@@ -6735,6 +7140,18 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
+        if !shutting_down
+            && crate::svc_transport::push(
+                synchronize_rail_desktop(&mut active_stage, &iteration.outputs, &mut rail_queue_release_deadline)?,
+                &mut iteration.outputs,
+                &mut iteration.dvc_batch,
+                &mut iteration.more_dvc_batches,
+            )
+        {
+            // Released RAIL requests travel on their own channel, whatever produced the iteration.
+            iteration.reply_tunnel = None;
+        }
+
         // UNTESTED: drive changes made before the server opens the RDPDR dynamic channel reach the server once it does.
         #[cfg(feature = "rdpdr")]
         if !pending_drive_changes.is_empty()
@@ -6853,7 +7270,7 @@ async fn active_session(
         if let Some((width, height)) = active_stage.take_graphics_output_reset() {
             // MS-RDPEDISP 1.3: graphics-pipeline sessions reset surfaces instead of reactivating.
             debug!(width, height, "Graphics pipeline output reset completed");
-            resize_queue.completed();
+            resize_queue.completed((width, height));
             desktop_update_extent = None;
             if !send_active_output_event(
                 output_event_sender,
@@ -7177,17 +7594,10 @@ async fn active_session(
                         };
                         let written = match written {
                             Ok(written) => written,
-                            Err(error) if is_transport_session_error(&error) => {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                    "read deactivation-reactivation sequence step",
-                                    error
-                                )));
-                            }
                             Err(error) => {
-                                return Err(ironrdp_session::custom_err!(
-                                    "read deactivation-reactivation sequence step",
-                                    error
-                                ));
+                                return ReadFailure::in_chain(&error)
+                                    .end("read deactivation-reactivation sequence step", error)
+                                    .map(RdpControlFlow::TransportFailure);
                             }
                         };
                         if written.size().is_some() {
@@ -7228,7 +7638,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
-                            resize_queue.completed();
+                            resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),
                                 connection_activation.user_channel_id(),
@@ -7581,99 +7991,6 @@ async fn active_session(
                 GracefulDisconnectReason::UserInitiated,
             ));
         }
-
-        if !graceful_shutdown_sent
-            && resize_queue.in_flight.is_none()
-            && let Some(pending) = resize_queue.pending.as_ref()
-        {
-            let mut request = pending.request.clone();
-            match active_stage.display_control_ready() {
-                Some(true) => 'pending_resize: {
-                    let batch = match request
-                        .prepare(&mut active_stage)
-                        .ok_or_else(|| ironrdp_session::general_err!("Display Control became unavailable"))?
-                    {
-                        Err(error) if request.layout.is_some() => {
-                            resize_queue.pending = None;
-                            if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
-                            }
-                            break 'pending_resize;
-                        }
-                        batch => batch?,
-                    };
-                    resize_queue.pending = None;
-                    resize_queue.mark_in_flight(request);
-                    let channel_id = batch.channel_id();
-                    let messages = batch.into_messages();
-                    #[cfg(feature = "udp")]
-                    let route_over_udp =
-                        active_stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP);
-                    #[cfg(not(feature = "udp"))]
-                    let route_over_udp = {
-                        let _ = channel_id;
-                        false
-                    };
-                    if route_over_udp {
-                        #[cfg(feature = "udp")]
-                        {
-                            let Some(transport) = udp_tunnel.transport.as_ref() else {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::general_err!(
-                                    "reliable UDP tunnel is unavailable for a Soft-Sync channel"
-                                )));
-                            };
-                            for message in messages {
-                                let payload = message
-                                    .encode_unframed_pdu()
-                                    .map_err(|error| ironrdp_session::custom_err!("encode tunneled resize", error))?;
-                                let Some(result) = cancelable_operation(transport.send(payload), close_receiver).await
-                                else {
-                                    return Ok(RdpControlFlow::TerminatedGracefully(
-                                        GracefulDisconnectReason::UserInitiated,
-                                    ));
-                                };
-                                if let Err(error) = result {
-                                    return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                        "write pending resize over reliable UDP",
-                                        error
-                                    )));
-                                }
-                            }
-                        }
-                    } else {
-                        let response_frame = active_stage.encode_dvc_messages(messages)?;
-                        let Some(result) =
-                            cancelable_operation(writer.write_all(&response_frame), close_receiver).await
-                        else {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
-                        };
-                        if let Err(error) = result {
-                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                "write pending resize",
-                                error
-                            )));
-                        }
-                    }
-                }
-                None => {
-                    return Ok(reconnect_after_resize_fallback(
-                        &mut reader,
-                        &mut writer,
-                        &mut active_stage,
-                        &mut image,
-                        close_receiver,
-                        request,
-                        DisplayResizeFallbackReason::DisplayControlUnavailable,
-                    )
-                    .await);
-                }
-                Some(false) => {}
-            }
-        }
     };
 
     Ok(match active_stage.take_server_error_info() {
@@ -7733,6 +8050,52 @@ fn process_clipboard_message(
         Some(svc_messages) => route.encode(active_stage, svc_messages),
         None => Ok(None),
     }
+}
+
+/// Run the active loop on already-connected in-memory transports.
+/// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
+#[cfg(all(feature = "__test", feature = "udp"))]
+#[doc(hidden)]
+pub async fn __test_active_session(
+    connection: ConnectionResult,
+    tcp: tokio::io::DuplexStream,
+    udp: ironrdp_rdpeudp_tokio::UdpTransport,
+    mut input: mpsc::Receiver<RdpInputEvent>,
+    mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    mut close: watch::Receiver<bool>,
+) -> SessionResult<bool> {
+    let (output, _events) = crate::output_channel::output_channel(8);
+    let (_graceful, mut graceful) = watch::channel(false);
+    let tunnel = UdpTunnel {
+        transport: Some(udp),
+        ..Default::default()
+    };
+    Box::pin(active_session(
+        UpgradedFramed::new(Box::new(tcp)),
+        connection,
+        tunnel,
+        None,
+        &output,
+        false,
+        &mut input,
+        &mut channel,
+        &mut close,
+        &mut graceful,
+        Some(Duration::from_millis(5)),
+        None,
+        &mut None,
+        &mut 0,
+        &SessionStatus::default(),
+        #[cfg(feature = "telemetry")]
+        Instant::now(),
+    ))
+    .await
+    .map(|exit| {
+        matches!(
+            exit,
+            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+        )
+    })
 }
 
 #[cfg(feature = "__test")]
@@ -7863,6 +8226,16 @@ pub(crate) fn __test_process_clipboard_message(
     event: ClipboardMessage,
 ) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
     let iteration = ActiveSessionIteration::channel(process_clipboard_message(active_stage, event)?);
+    Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+pub(crate) fn __test_rail_desktop_orders(
+    active_stage: &mut ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
+    let input = [ActiveStageOutput::WindowingOrders(orders)];
+    let iteration = ActiveSessionIteration::channel(synchronize_rail_desktop(active_stage, &input, &mut None)?);
     Ok((iteration.dvc_batch, iteration.outputs))
 }
 
@@ -8393,15 +8766,15 @@ mod tests {
         let first = resize_request(1024, 768);
         let latest = resize_request(1600, 900);
         let mut queue = ResizeQueue::default();
-        queue.mark_in_flight(first);
+        queue.mark_in_flight(first, (800, 600));
         let deadline = queue.deadline().expect("in-flight resize must have a deadline");
-        queue.defer(latest.clone());
+        queue.submit(latest.clone());
 
         assert_eq!(
-            queue.timed_out_request(deadline),
+            queue.timed_out_request(deadline, (800, 600)),
             Some((latest.clone(), DisplayResizeFallbackReason::ReactivationTimedOut))
         );
-        queue.completed();
+        queue.completed((1024, 768));
         assert!(queue.in_flight.is_none());
         assert_eq!(
             queue.pending.as_ref().map(|pending| pending.request.clone()),
@@ -8514,12 +8887,15 @@ mod tests {
     fn resize_queue_times_out_while_waiting_for_display_control_capabilities() {
         let request = resize_request(1280, 720);
         let mut queue = ResizeQueue::default();
-        queue.defer(request.clone());
+        queue.submit(request.clone());
         let deadline = queue.deadline().expect("pending resize must have a deadline");
 
-        assert_eq!(queue.timed_out_request(deadline - Duration::from_millis(1)), None);
         assert_eq!(
-            queue.timed_out_request(deadline),
+            queue.timed_out_request(deadline - Duration::from_millis(1), (800, 600)),
+            None
+        );
+        assert_eq!(
+            queue.timed_out_request(deadline, (800, 600)),
             Some((request, DisplayResizeFallbackReason::CapabilitiesTimedOut))
         );
     }
@@ -8539,27 +8915,32 @@ mod tests {
         assert_eq!(AutoReconnectPolicy::new(0).next_attempt(0, true), None);
     }
 
+    // oracle: mutant decode error classified as a transport failure; error chain not followed past its first error
     #[test]
     fn protocol_decode_errors_do_not_trigger_auto_reconnect() {
         let decode_error = ironrdp_pdu::find_size(&[0x01]).expect_err("invalid fast-path action must fail");
         let protocol_error = io::Error::other(decode_error);
 
-        assert!(!is_transport_read_error(&protocol_error));
-        assert!(is_transport_read_error(&io::Error::from(
-            io::ErrorKind::ConnectionReset
-        )));
+        assert!(matches!(ReadFailure::of(&protocol_error), ReadFailure::Protocol));
+        assert!(matches!(
+            ReadFailure::of(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            ReadFailure::Transport
+        ));
 
         let transport_error = ironrdp_session::custom_err!(
             "read activation",
             ironrdp_connector::custom_err!("read frame", io::Error::from(io::ErrorKind::ConnectionReset))
         );
-        assert!(is_transport_session_error(&transport_error));
+        assert!(matches!(
+            ReadFailure::in_chain(&transport_error),
+            ReadFailure::Transport
+        ));
 
         let protocol_error = ironrdp_session::custom_err!(
             "read activation",
             ironrdp_connector::custom_err!("read frame", protocol_error)
         );
-        assert!(!is_transport_session_error(&protocol_error));
+        assert!(matches!(ReadFailure::in_chain(&protocol_error), ReadFailure::Protocol));
     }
 
     #[test]
@@ -8650,6 +9031,53 @@ mod tests {
         assert!(clone.auto_reconnect_cookie_available());
         sender.session_status.set_auto_reconnect_cookie_available(false);
         assert!(!clone.auto_reconnect_cookie_available());
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2872#issuecomment-7844040574
+    #[test]
+    fn token_only_redirect_preserves_the_tcp_route_and_server_identity() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap();
+            let target_host = "127.0.0.1";
+            let replacement = tokio::net::TcpListener::bind((target_host, 0)).await.unwrap();
+            let target_peer = replacement.local_addr().unwrap();
+            let mut config = test_config_builder()
+                .with_destination(crate::config::Destination::from_parts("127.0.0.2", target_peer.port()))
+                .with_initial_tcp_destination(crate::config::Destination::new(peer.to_string()).unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                peer
+            );
+            let redirect = ServerRedirectionPdu {
+                load_balance_info: Some(b"routing-token\r\n".to_vec()),
+                ..Default::default()
+            };
+            crate::redirection::apply_server_redirection(&mut config, &redirect).unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                peer
+            );
+            assert_eq!(config.destination().name(), "127.0.0.2");
+            let target = ServerRedirectionPdu {
+                target_net_address: Some(target_host.into()),
+                target_fqdn: Some("127.0.0.3".into()),
+                ..Default::default()
+            };
+            crate::redirection::apply_server_redirection(&mut config, &target).unwrap();
+            crate::redirection::apply_server_redirection(&mut config, &redirect).unwrap();
+            assert_eq!(
+                tcp_connect_destination(&config).await.unwrap().peer_addr().unwrap(),
+                target_peer
+            );
+            assert_eq!(config.destination().name(), "127.0.0.3");
+        });
     }
 
     #[test]
