@@ -549,55 +549,34 @@ pub fn avc_to_annex_b_into(data: &[u8], out: &mut Vec<u8>) {
 /// ```
 #[must_use]
 pub fn annex_b_to_avc(data: &[u8]) -> Vec<u8> {
+    // Both prefix lengths end in 00 00 01. Find all boundaries in one pass.
+    let mut codes = memchr::memmem::find_iter(data, &[0, 0, 1]);
+    let Some(first) = codes.next() else {
+        return Vec::new();
+    };
+
     let mut result = Vec::with_capacity(data.len());
-    let mut i = 0;
-
-    while i < data.len() {
-        // Find start code (00 00 01 or 00 00 00 01)
-        let start;
-
-        if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
-            start = i + 4;
-        } else if i + 3 <= data.len() && data[i..i + 3] == [0, 0, 1] {
-            start = i + 3;
-        } else {
-            i += 1;
-            continue;
-        }
-
-        // Find next start code or end of data
-        let mut end = data.len();
-        for j in start..data.len().saturating_sub(2) {
-            if data[j..j + 3] == [0, 0, 1] {
-                // Could be 3-byte or 4-byte start code
-                // Check if there's a leading zero (4-byte)
-                if j > 0 && data[j - 1] == 0 {
-                    end = j - 1;
-                } else {
-                    end = j;
-                }
-                break;
-            }
-        }
-
-        // Write length-prefixed NAL unit
-        let nal_data = &data[start..end];
-        if !nal_data.is_empty() {
-            // NAL units in H.264 are limited to ~4GB (32-bit length), so truncation is not a concern
+    let mut write_unit = |unit: &[u8]| {
+        if !unit.is_empty() {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::as_conversions,
                 reason = "NAL unit length fits in u32"
             )]
-            let len = nal_data.len() as u32;
+            let len = unit.len() as u32;
             result.extend_from_slice(&len.to_be_bytes());
-            result.extend_from_slice(nal_data);
+            result.extend_from_slice(unit);
         }
+    };
 
-        // Move to end of current NAL unit; next iteration will find the next start code
-        i = end;
+    let mut start = first + 3;
+    for code in codes {
+        // Exclude the leading zero of a four-byte start code from the preceding unit.
+        let end = code - usize::from(data[code - 1] == 0);
+        write_unit(&data[start..end]);
+        start = code + 3;
     }
-
+    write_unit(&data[start..]);
     result
 }
 

@@ -3339,6 +3339,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "memchr",
  "openh264",
  "tracing",
  "visibility",

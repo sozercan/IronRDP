@@ -49,18 +49,21 @@ fn annex_b_to_avc_4byte_start_code() {
     assert_eq!(&avc[4..7], &[0x67, 0x42, 0x00]);
 }
 
+// oracle: mutant counting the fourth start-code byte as payload, emitting an empty unit or trimming the final zero.
 #[test]
 fn annex_b_to_avc_multiple_nals() {
-    // Two NAL units
     let annex_b = [
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, // SPS
-        0x00, 0x00, 0x01, 0x68, 0xCE, // PPS with 3-byte start
+        0, 0, 1, 0x67, 0x42, // SPS
+        0, 0, 0, 1, 0x68, 0xCE, // PPS
+        0, 0, 1, // empty unit
+        0, 0, 1, 0x65, 0, 0, 3, 1, 0, // slice with an emulation prevention byte
     ];
-    let avc = annex_b_to_avc(&annex_b);
-
-    // First NAL: 4 bytes length + 2 bytes data
-    // Second NAL: 4 bytes length + 2 bytes data
-    assert!(avc.len() >= 12);
+    assert_eq!(
+        annex_b_to_avc(&annex_b),
+        [
+            0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x68, 0xCE, 0, 0, 0, 6, 0x65, 0, 0, 3, 1, 0,
+        ],
+    );
 }
 
 #[test]
