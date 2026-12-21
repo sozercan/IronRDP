@@ -89,14 +89,101 @@ fn fixture(
     }
 }
 
+impl Fixture {
+    fn next_desktop(&mut self) -> ironrdp_client::rdp::DesktopUpdate {
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            assert!(self.session.as_mut().poll(&mut cx).is_pending());
+            match core::pin::pin!(self.events.recv()).poll(&mut cx) {
+                Poll::Ready(Some(RdpOutputEvent::DesktopUpdate(update))) => return update,
+                Poll::Ready(Some(_)) => continue,
+                _ => panic!("missing desktop update"),
+            }
+        }
+    }
+}
+
+type Pixel = (u16, u16, [u8; 4]);
+
+// One Fast-Path frame can contain several bitmap updates, each with its own rectangles.
+fn bitmap_frame(updates: &[&[Pixel]]) -> Vec<u8> {
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+    use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, UpdateCode};
+    use ironrdp_pdu::geometry::InclusiveRectangle;
+
+    let mut data = Vec::new();
+    for update in updates {
+        let rectangles = update
+            .iter()
+            .map(|(x, y, pixel)| BitmapData {
+                rectangle: InclusiveRectangle {
+                    left: *x,
+                    top: *y,
+                    right: *x,
+                    bottom: *y,
+                },
+                width: 1,
+                height: 1,
+                bits_per_pixel: 24,
+                compression_flags: Compression::empty(),
+                compressed_data_header: None,
+                bitmap_data: pixel,
+            })
+            .collect();
+        let bitmap = encode_vec(&BitmapUpdateData { rectangles }).unwrap();
+        data.push(UpdateCode::Bitmap.as_u8());
+        data.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_le_bytes());
+        data.extend_from_slice(&bitmap);
+    }
+    let mut frame = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), data.len())).unwrap();
+    frame.extend(data);
+    frame
+}
+
+// oracle: a full first image, then only the changed pixels, with no copy across a gap.
+#[tokio::test(start_paused = true)]
+async fn desktop_damage_joins_tiles_but_keeps_distant_pixels_separate() {
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture(1024, 1, channel, close);
+    let mut cx = Context::from_waker(Waker::noop());
+    let pixel = |x, y, blue| (x, y, [blue, 0, 0, 0]);
+    let initial = bitmap_frame(&[&[pixel(0, 0, 1)]]);
+    let sparse = bitmap_frame(&[&[pixel(0, 0, 2), pixel(127, 95, 3)]]);
+    let tiled = bitmap_frame(&[
+        &[pixel(4, 4, 4)],
+        &[pixel(5, 4, 5)],
+        &[pixel(4, 5, 6)],
+        &[pixel(5, 5, 7)],
+        &[pixel(7, 5, 8)],
+    ]);
+    // Repainting the same pixel should still report one final value.
+    let dense = bitmap_frame(&[&[pixel(9, 9, 9), pixel(9, 9, 10)]]);
+    for frame in [initial, sparse, tiled, dense] {
+        live.peer.write_all(&frame).await.unwrap();
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(live.next_desktop().buffer().len(), 128 * 96);
+    for (x, y, pixels) in [
+        (0, 0, &[2][..]),
+        (127, 95, &[3]),
+        (4, 4, &[4, 5, 6, 7]),
+        (7, 5, &[8]),
+        (9, 9, &[10]),
+    ] {
+        let update = live.next_desktop();
+        let r = update.region();
+        assert_eq!((r.left, r.top, update.buffer().len()), (x, y, pixels.len()));
+        assert_eq!(update.buffer(), pixels);
+    }
+}
+
 // oracle: the server must receive the key before the display consumes even the first bitmap.
 // Successive paints of the same pixel must still arrive in wire order.
 #[tokio::test(start_paused = true)]
 async fn stalled_desktop_delivers_input_without_losing_paints() {
     use ironrdp_core::encode_vec;
-    use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
-    use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, UpdateCode};
-    use ironrdp_pdu::geometry::InclusiveRectangle;
     use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
 
     let (_channels, channel) = mpsc::unbounded_channel();
@@ -104,27 +191,7 @@ async fn stalled_desktop_delivers_input_without_losing_paints() {
     let mut live = fixture(1024, 1, channel, close);
     let mut cx = Context::from_waker(Waker::noop());
     for blue in 1..=12 {
-        let bitmap = encode_vec(&BitmapUpdateData {
-            rectangles: vec![BitmapData {
-                rectangle: InclusiveRectangle {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                width: 1,
-                height: 1,
-                bits_per_pixel: 24,
-                compression_flags: Compression::empty(),
-                compressed_data_header: None,
-                bitmap_data: &[blue, 0, 0, 0],
-            }],
-        })
-        .unwrap();
-        let mut frame = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), 3 + bitmap.len())).unwrap();
-        frame.push(UpdateCode::Bitmap.as_u8());
-        frame.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_le_bytes());
-        frame.extend_from_slice(&bitmap);
+        let frame = bitmap_frame(&[&[(0, 0, [blue, 0, 0, 0])]]);
         live.peer.write_all(&frame).await.unwrap();
         assert!(live.session.as_mut().poll(&mut cx).is_pending());
     }
@@ -142,14 +209,7 @@ async fn stalled_desktop_delivers_input_without_losing_paints() {
     assert_eq!(sent, expected);
 
     for blue in 1..=12 {
-        let update = loop {
-            assert!(live.session.as_mut().poll(&mut cx).is_pending());
-            match core::pin::pin!(live.events.recv()).poll(&mut cx) {
-                Poll::Ready(Some(RdpOutputEvent::DesktopUpdate(update))) => break update,
-                Poll::Ready(Some(_)) => continue,
-                _ => panic!("missing desktop update"),
-            }
-        };
+        let update = live.next_desktop();
         assert_eq!(update.buffer()[0], blue);
         assert_eq!(update.buffer().len(), if blue == 1 { 128 * 96 } else { 1 });
     }

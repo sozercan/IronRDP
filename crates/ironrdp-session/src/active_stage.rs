@@ -165,6 +165,12 @@ impl ActiveStage {
         self.fast_path_processor.take_bitmap_recovery_request()
     }
 
+    /// Allow sparse bitmap updates to report multiple graphics regions instead
+    /// of one bounding box. Reapply after replacing the fast-path processor.
+    pub fn set_split_bitmap_updates(&mut self, enabled: bool) {
+        self.fast_path_processor.split_bitmap_updates = enabled;
+    }
+
     /// Takes the exact framebuffer regions changed by the most recent processing call.
     pub fn take_damage_regions(&mut self) -> Vec<InclusiveRectangle> {
         core::mem::take(&mut self.damage_regions)

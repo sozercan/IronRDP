@@ -144,6 +144,7 @@ pub struct Processor {
     /// repeatedly triggering redraw traffic.
     bitmap_recovery_requested: bool,
     bitmap_recovery_pending: bool,
+    pub(crate) split_bitmap_updates: bool,
     #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     qoiz_decompressor: qoiz::Decompressor,
     /// Renders drawing orders when they were negotiated.
@@ -401,7 +402,13 @@ impl Processor {
         bitmap_update: BitmapUpdateData<'_>,
     ) -> SessionResult<Vec<UpdateKind>> {
         let mut buf = Vec::new();
-        let mut update_kind = UpdateKind::None;
+        let mut bounds: Option<InclusiveRectangle> = None;
+        // Keep a single update for snapshot consumers and bound the number of
+        // deliveries a single bitmap PDU can trigger on a dirty-region client.
+        let split = self.split_bitmap_updates && (2..=32).contains(&bitmap_update.rectangles.len());
+        let mut regions = Vec::new();
+        let mut pixels = 0_u64;
+        let area = |r: &InclusiveRectangle| u64::from(r.width()) * u64::from(r.height());
 
         for update in bitmap_update.rectangles {
             trace!("{update:?}");
@@ -566,16 +573,28 @@ impl Processor {
             };
 
             if let Some(update_rectangle) = applied_rectangle {
-                match update_kind {
-                    UpdateKind::Region(current) => update_kind = UpdateKind::Region(current.union(&update_rectangle)),
-                    _ => update_kind = UpdateKind::Region(update_rectangle),
+                if split {
+                    pixels += area(&update_rectangle);
+                    regions.push(UpdateKind::Region(update_rectangle.clone()));
                 }
+                bounds = Some(match bounds {
+                    Some(current) => current.union(&update_rectangle),
+                    None => update_rectangle,
+                });
             } else {
                 self.request_bitmap_recovery();
             }
         }
 
-        Ok(vec![update_kind])
+        let Some(bounds) = bounds else {
+            return Ok(vec![UpdateKind::None]);
+        };
+        // Extra deliveries are only worthwhile when they save substantial
+        // copying. Dense and overlapping changes still use one packed image.
+        if split && area(&bounds) > pixels * 2 {
+            return Ok(regions);
+        }
+        Ok(vec![UpdateKind::Region(bounds)])
     }
 
     /// Process a pointer update, shared between fast-path and slow-path pipelines.
@@ -1020,6 +1039,7 @@ impl ProcessorBuilder {
             palette: Palette::system_default(),
             bitmap_recovery_requested: false,
             bitmap_recovery_pending: false,
+            split_bitmap_updates: false,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             qoiz_decompressor: qoiz::Decompressor::default(),
             order_renderer: None,

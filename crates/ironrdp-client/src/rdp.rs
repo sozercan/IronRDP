@@ -5907,6 +5907,32 @@ fn process_rdpdr_drive_change(
     route.encode(active_stage, messages)
 }
 
+// Pack consecutive tiles from the same completed framebuffer as rows, then
+// stack rows. Never bridge a gap or reorder damage. Limit joined copies to
+// 2 MiB so a large desktop can still yield to input between deliveries.
+fn join_desktop_tiles(regions: &mut Vec<InclusiveRectangle>) {
+    for vertical in [false, true] {
+        regions.dedup_by(|next, last| {
+            let adjacent = if vertical {
+                last.left == next.left && last.right == next.right && last.bottom.checked_add(1) == Some(next.top)
+            } else {
+                last.top == next.top && last.bottom == next.bottom && last.right.checked_add(1) == Some(next.left)
+            };
+            if !adjacent {
+                return false;
+            }
+            let width = u64::from(next.right) + 1 - u64::from(last.left);
+            let height = u64::from(next.bottom) + 1 - u64::from(last.top);
+            if width * height > (2 << 20) / 4 {
+                return false;
+            }
+            last.right = next.right;
+            last.bottom = next.bottom;
+            true
+        });
+    }
+}
+
 fn pack_desktop_update(
     image: &DecodedImage,
     width: NonZeroU16,
@@ -6172,6 +6198,7 @@ async fn active_session(
     };
     active_stage.set_window_support_level(window_support_level);
     active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
+    active_stage.set_split_bitmap_updates(desktop_update_enabled);
     set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
@@ -7374,6 +7401,8 @@ async fn active_session(
                             });
                         } else if desktop_damage_regions.is_empty() {
                             desktop_damage_regions.push(region);
+                        } else if desktop_damage_regions.len() > 1 {
+                            join_desktop_tiles(&mut desktop_damage_regions);
                         }
                         // Only suspend a final desktop paint. A following control event must
                         // never overtake it, and a worker or UDP tunnel can supply newer pixels.
@@ -7690,6 +7719,7 @@ async fn active_session(
                             }
                             active_stage.set_window_support_level(window_support_level);
                             active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
+                            active_stage.set_split_bitmap_updates(desktop_update_enabled);
                             set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,
