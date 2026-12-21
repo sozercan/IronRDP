@@ -1557,9 +1557,9 @@ impl Compositor {
             // A small correction inside a large scroll is cheaper as a separate paint.
             // If it cannot be queued, EndFrame falls back to the final bitmap.
             let area = |r: &ExclusiveRectangle| u32::from(r.right - r.left) * u32::from(r.bottom - r.top);
-            if !self
+            if self
                 .pending_scroll
-                .is_some_and(|(index, _)| index + 1 == self.frame.len())
+                .is_none_or(|(index, _)| index + 1 != self.frame.len())
             {
                 return;
             }
