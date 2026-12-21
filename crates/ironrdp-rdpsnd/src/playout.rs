@@ -20,7 +20,7 @@
 //!   whether it arrives in one piece or several, up to [`MAX_ADAPTIVE_TARGET`]. It shrinks again
 //!   once the buffer has kept unused headroom for two ten-second windows.
 //!   An underrun followed by a longer silence is the end of a sound and leaves the target alone,
-//!   and so does the first second of a stream, when the sender's own start-up burst arrives.
+//!   and so do the first seconds of a sound, when the sender's own pauses and bursts arrive.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -42,10 +42,12 @@ const DRIFT_CORRECTION_DIVISOR: usize = 200;
 /// A configured latency above this value is kept as is and never adapted.
 pub const MAX_ADAPTIVE_TARGET: Duration = Duration::from_millis(400);
 
-/// Device time at the start of a stream during which the target does not grow.
+/// Device time at the start of a sound during which the target does not grow.
 ///
-/// A sender starts a sound with a pause and a burst that say nothing about the connection.
-const SETTLING_TIME: Duration = Duration::from_secs(1);
+/// A sender starts a sound with pauses and bursts, and Windows steps through its codecs, for
+/// several seconds. They say nothing about the connection, and a target grown for them would
+/// delay everything that follows.
+const SETTLING_TIME: Duration = Duration::from_secs(8);
 
 /// Device time after a stall ends during which more of the audio it held up may still arrive.
 const BURST_TIME: Duration = Duration::from_millis(200);
@@ -86,8 +88,10 @@ pub struct PlayoutController {
     min_backlog: usize,
     /// Frames of silence since an underrun, until playback resumes.
     starved: Option<usize>,
-    /// Frames of device time left before the target may grow.
+    /// Frames of device time left before the target may grow, and where it restarts for each
+    /// sound.
     settling: usize,
+    settling_time: usize,
     /// Frames of device time left in which a backlog is the rest of the burst that ended a stall.
     recovering: usize,
     /// Length of that time, in frames.
@@ -143,6 +147,7 @@ impl PlayoutController {
             min_backlog: frames(Duration::from_millis(200)),
             starved: None,
             settling: frames(SETTLING_TIME),
+            settling_time: frames(SETTLING_TIME),
             recovering: 0,
             burst: frames(BURST_TIME),
             window_played: 0,
@@ -275,11 +280,14 @@ impl PlayoutController {
                 }
             }
             self.recovering = 0;
-            if let Some(silent) = self.starved.take()
-                && self.stalled(silent)
-            {
-                self.grow(buffered);
-                self.recovering = self.burst;
+            if let Some(silent) = self.starved.take() {
+                if self.limit < silent {
+                    // The silence ended a sound, and this is the start of the next one.
+                    self.settling = self.settling_time;
+                } else if self.stalled(silent) {
+                    self.grow(buffered);
+                    self.recovering = self.burst;
+                }
             }
             self.buffering_level = 0;
             self.buffering_stalled = 0;

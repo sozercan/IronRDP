@@ -292,8 +292,8 @@ fn interactive_playback_recovers_on_the_first_period_after_a_stall_at_the_start(
 #[test]
 fn interactive_playback_keeps_the_burst_that_ends_a_stall() {
     let mut controller = PlayoutController::new(RATE, Duration::from_millis(60));
-    // A second of steady playback ends the settling time.
-    for _ in 0..=48_000 / PERIOD {
+    // Steady playback through the settling time at the start of a sound.
+    for _ in 0..=9 * 48_000 / PERIOD {
         assert!(matches!(
             controller.next_period(2_880 + PERIOD, PERIOD),
             Period::Play { skip: 0, .. }
@@ -347,6 +347,8 @@ impl Link {
     const BLOCK: usize = 46 * 48;
     /// A CoreAudio-sized device callback.
     const CALLBACK: usize = 512;
+    /// Blocks that outlast the settling time at the start of a sound.
+    const SETTLED: usize = 9_000 / 46;
 
     fn new(latency_ms: u64) -> Self {
         Self::with(latency_ms, Self::BLOCK, Self::CALLBACK)
@@ -430,7 +432,7 @@ fn jitter(max_ms: usize) -> impl FnMut(usize) -> usize {
 #[test]
 fn stall_that_lets_one_block_through_keeps_the_burst_that_ends_it() {
     let mut link = Link::new(60);
-    link.play(40, |_| 0);
+    link.play(Link::SETTLED, |_| 0);
     let (underruns, skipped) = (link.underruns, link.skipped);
 
     link.play(40, |index| match index {
@@ -504,7 +506,7 @@ fn calm_connection_returns_to_the_configured_latency() {
     let mut link = Link::new(60);
     let floor = link.controller.target();
 
-    link.play(10_000 / 46, jitter(150));
+    link.play(20_000 / 46, jitter(150));
     let grown = link.controller.target();
     assert!(floor < grown);
     let skipped = link.skipped;
@@ -547,7 +549,7 @@ fn latency_above_the_adaptive_limit_is_kept() {
 #[test]
 fn burst_split_across_two_callbacks_is_kept() {
     let mut link = Link::new(60);
-    link.play(40, |_| 0);
+    link.play(Link::SETTLED, |_| 0);
     let skipped = link.skipped;
 
     // Eight blocks are held up. Two arrive before one callback and the other six before the next.
@@ -555,7 +557,7 @@ fn burst_split_across_two_callbacks_is_kept() {
     link.arrivals.extend([resumed; 2]);
     link.arrivals.extend([resumed + Link::CALLBACK; 6]);
     link.run();
-    link.play(40, |_| 0);
+    link.play(Link::SETTLED, |_| 0);
 
     assert_eq!(link.skipped, skipped, "late audio was discarded");
 }
@@ -567,7 +569,7 @@ fn single_stall_is_drained_without_discarding_audio(#[values(128, 512, 1024)] pe
     let mut link = Link::with(60, Link::BLOCK, period);
     let floor = link.controller.target();
 
-    link.play(240_000 / 46, |index| if index == 50 { 375 * 48 } else { 0 });
+    link.play(240_000 / 46, |index| if index == 250 { 375 * 48 } else { 0 });
 
     assert_eq!(link.skipped, 0);
     assert_eq!(link.controller.target(), floor);
@@ -596,7 +598,7 @@ fn recurring_stalls_keep_the_target_they_need(
 #[test]
 fn recovery_time_does_not_outlast_the_sound() {
     let mut link = Link::new(60);
-    link.play(40, |_| 0);
+    link.play(Link::SETTLED, |_| 0);
 
     // A 100 ms stall ends with the last two blocks of the sound, then nothing for a minute.
     let resumed = link.now + 2 * Link::BLOCK + 100 * 48;
@@ -632,7 +634,7 @@ fn backlog_that_was_kept_is_not_cut_by_the_next_block(#[case] latency_ms: u64, #
 #[test]
 fn burst_split_under_the_discard_threshold_still_grows_the_target() {
     let mut link = Link::new(60);
-    link.play(40, |_| 0);
+    link.play(Link::SETTLED, |_| 0);
 
     let resumed = link.now + 8 * Link::BLOCK;
     link.arrivals.extend([resumed; 3]);
@@ -669,4 +671,28 @@ fn stalls_further_apart_than_a_window_keep_the_target(
 
     assert_eq!(link.underruns, underruns, "underruns after the target adapted");
     assert_eq!(link.skipped, 0, "audio was discarded");
+}
+
+// oracle: regression, Windows pauses twice in the first seconds of every sound. Each pause grew the target, so a
+// call began 380 ms late and the ringing was still heard after it was answered.
+#[test]
+fn pauses_at_the_start_of_a_sound_leave_the_target_alone() {
+    let mut link = Link::new(60);
+    let floor = link.controller.target();
+    let pauses = |index: usize| match index {
+        80 => 190 * 48,
+        125 => 370 * 48,
+        _ => 0,
+    };
+
+    // The first sound of the stream, then a second one after two seconds of silence.
+    link.play(Link::SETTLED, pauses);
+    assert_eq!(link.controller.target(), floor);
+    link.silence(2 * 48_000);
+    link.play(Link::SETTLED, pauses);
+    assert_eq!(link.controller.target(), floor);
+
+    // Once the sound has settled, the same pause is the connection's and the target adapts.
+    link.play(40, |index| if index == 20 { 190 * 48 } else { 0 });
+    assert!(floor < link.controller.target());
 }

@@ -230,6 +230,8 @@ struct StreamShared {
     underruns: AtomicU64,
     /// Latency target the device callback currently keeps buffered, in frames.
     target_frames: AtomicU64,
+    /// Frames queued at the last device period: the delay actually added to the audio.
+    buffered_frames: AtomicU64,
     /// Whether the stream's audio session applies the master volume, leaving only balance in software.
     session_volume: AtomicBool,
     /// Delay between the device callback and the moment its samples reach the speaker.
@@ -349,6 +351,8 @@ impl Playout {
         let period = self.controller.next_period(buffered, requested);
         let target = u64::try_from(self.controller.target()).unwrap_or(u64::MAX);
         self.shared.target_frames.store(target, Ordering::Relaxed);
+        let queued = u64::try_from(buffered).unwrap_or(u64::MAX);
+        self.shared.buffered_frames.store(queued, Ordering::Relaxed);
         match period {
             Period::Silence => data.fill(0),
             Period::Play { skip, consume } => {
@@ -479,6 +483,7 @@ impl RdpsndBackend {
             skipped_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             target_frames: AtomicU64::new(0),
+            buffered_frames: AtomicU64::new(0),
             session_volume: AtomicBool::new(false),
             device_latency_us: AtomicU64::new(0),
         });
@@ -796,6 +801,8 @@ fn run_stream(config: &StreamConfig, playout: Playout, shared: &Arc<StreamShared
                         skipped_frames = skipped_now - skipped_frames,
                         underruns = underruns_now - underruns,
                         target_ms = target_now * 1_000 / u64::from(config.sample_rate.max(1)),
+                        buffered_ms = shared.buffered_frames.load(Ordering::Relaxed) * 1_000
+                            / u64::from(config.sample_rate.max(1)),
                         "Playback buffer corrections"
                     );
                     (skipped_frames, underruns, target_frames) = (skipped_now, underruns_now, target_now);
