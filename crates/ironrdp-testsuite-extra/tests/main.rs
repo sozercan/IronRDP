@@ -40,6 +40,7 @@ mod sspi_native;
 mod static_channel;
 mod teams_slimcore;
 mod teams_webrtc;
+mod tls_roots;
 mod vmconnect;
 mod volume;
 mod web_replay;

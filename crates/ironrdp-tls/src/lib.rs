@@ -44,7 +44,7 @@ pub use impl_::{
     upgrade_with_certificate_validation_callback_for_endpoint,
 };
 #[cfg(feature = "rustls-verifier")]
-pub use rustls_verifier::rustls_client_config;
+pub use rustls_verifier::{platform_root_certificates, rustls_client_config};
 
 /// Called when the Rustls backend cannot validate a server certificate.
 ///

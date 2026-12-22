@@ -1,5 +1,7 @@
+use core::time::Duration;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -99,7 +101,7 @@ fn server_cert_verifier(
 
     let verifier: Arc<dyn ServerCertVerifier> = match certificate_validation {
         CertificateValidation::Strict => rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(platform_root_certificates()?),
+            platform_root_certificates()?,
             Arc::clone(provider),
         )
         .build()
@@ -117,7 +119,50 @@ fn server_cert_verifier(
     })
 }
 
-fn platform_root_certificates() -> io::Result<rustls::RootCertStore> {
+/// How long loaded platform roots are reused.
+///
+/// A root the user adds or stops trusting takes effect after at most this long.
+const PLATFORM_ROOTS_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+struct PlatformRoots {
+    store: Arc<rustls::RootCertStore>,
+    loaded_at: Instant,
+}
+
+static PLATFORM_ROOTS: Mutex<Option<PlatformRoots>> = Mutex::new(None);
+
+/// Returns the root certificates the platform trusts, loading them if they were not loaded in the last five minutes.
+///
+/// Loading can take longer than the rest of a connection on a local network.
+/// On macOS, which evaluates the trust settings of every certificate, it takes about 150 ms.
+/// Every strict TLS configuration needs the roots, so an application can call this on a background thread before it
+/// connects.
+/// A connection that starts during the load waits for it instead of loading them again.
+///
+/// # Errors
+///
+/// Returns an error if the platform certificate store has no usable root. The next call tries again.
+pub fn platform_root_certificates() -> io::Result<Arc<rustls::RootCertStore>> {
+    let mut roots = PLATFORM_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    // UNTESTED: roots older than the limit must be loaded again, or a root the user stopped trusting stays accepted
+    // for as long as the process runs.
+    // When changing this condition, check it with a shorter limit.
+    if let Some(roots) = roots
+        .as_ref()
+        .filter(|roots| roots.loaded_at.elapsed() < PLATFORM_ROOTS_MAX_AGE)
+    {
+        return Ok(Arc::clone(&roots.store));
+    }
+
+    let store = Arc::new(load_platform_root_certificates()?);
+    *roots = Some(PlatformRoots {
+        store: Arc::clone(&store),
+        loaded_at: Instant::now(),
+    });
+    Ok(store)
+}
+
+fn load_platform_root_certificates() -> io::Result<rustls::RootCertStore> {
     let native_certificates = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     let (added, _) = roots.add_parsable_certificates(native_certificates.certs);
