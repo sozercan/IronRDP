@@ -4148,8 +4148,31 @@ async fn bootstrap_udp_transport(
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 
-/// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
+/// How long the server may stay silent before TCP probes it.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+/// How long each unanswered probe waits for the next, and how many end the connection.
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Opens a TCP connection that notices within seconds that the server is gone.
+///
+/// A connection that dies while the computer sleeps, or when it changes networks, often reports no
+/// error: without keepalive the session looks frozen for minutes before it reconnects.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let stream = connect_tcp_address(dest, attempt_timeout).await?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL)
+        .with_retries(TCP_KEEPALIVE_RETRIES);
+    if let Err(error) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+        // The connection still works; only a silent failure takes longer to notice.
+        warn!(%error, "Unable to enable TCP keepalive");
+    }
+    Ok(stream)
+}
+
+/// Connects to `dest`, abandoning each resolved address after `attempt_timeout`.
+async fn connect_tcp_address(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
         return TcpStream::connect(dest).await;
     };
@@ -9170,6 +9193,32 @@ mod tests {
 
             drop(listener);
             assert!(connect_tcp(&address, Some(Duration::from_secs(5))).await.is_err());
+        });
+    }
+
+    #[test]
+    fn tcp_connections_probe_a_silent_server() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback listener");
+            let address = listener.local_addr().expect("listener address").to_string();
+            let stream = connect_tcp(&address, None).await.expect("connect");
+            let socket = socket2::SockRef::from(&stream);
+            assert!(socket.keepalive().expect("read SO_KEEPALIVE"));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                assert_eq!(socket.tcp_keepalive_time().expect("idle time"), TCP_KEEPALIVE_IDLE);
+                assert_eq!(
+                    socket.tcp_keepalive_interval().expect("interval"),
+                    TCP_KEEPALIVE_INTERVAL
+                );
+                assert_eq!(socket.tcp_keepalive_retries().expect("retries"), TCP_KEEPALIVE_RETRIES);
+            }
         });
     }
 
