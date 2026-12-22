@@ -799,6 +799,63 @@ fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
 
+/// The largest sample, either way from zero, whose fixed-point products and their sums fit an i32.
+/// It stands for 512 levels, and an 8-bit image needs no more than 128.
+const MAX_NARROW_SAMPLE: i16 = 8191;
+
+/// Converts a tile with [`ycbcr_to_rgb`], in i32 lanes when every sample allows it.
+fn tile_to_rgba(
+    y: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cb: &[i16; COEFFICIENTS_PER_COMPONENT],
+    cr: &[i16; COEFFICIENTS_PER_COMPONENT],
+    pixels: &mut [u8],
+) {
+    // Folding over every sample, without an early exit, lets the check vectorize.
+    let is_narrow = |samples: &[i16; COEFFICIENTS_PER_COMPONENT]| {
+        samples.iter().fold(true, |narrow, sample| {
+            narrow & (-MAX_NARROW_SAMPLE..=MAX_NARROW_SAMPLE).contains(sample)
+        })
+    };
+    let samples = y.iter().zip(cb).zip(cr);
+    #[expect(
+        clippy::incompatible_msrv,
+        reason = "slice::as_chunks_mut is available in the pinned Rust 1.94 toolchain"
+    )]
+    let pixels = pixels.as_chunks_mut::<TILE_BYTES_PER_PIXEL>().0;
+    if is_narrow(y) && is_narrow(cb) && is_narrow(cr) {
+        for (pixel, ((&y, &cb), &cr)) in pixels.iter_mut().zip(samples) {
+            *pixel = narrow_ycbcr_to_rgba(y, cb, cr);
+        }
+    } else {
+        for (pixel, ((&y, &cb), &cr)) in pixels.iter_mut().zip(samples) {
+            let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
+            *pixel = [r, g, b, 0xFF];
+        }
+    }
+}
+
+/// [`ycbcr_to_rgb`] for samples up to [`MAX_NARROW_SAMPLE`], with an opaque alpha.
+///
+/// Packing the pixel into one integer lets the loop over a tile store whole vectors.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    reason = "each channel is clamped to 0..=255 before its cast"
+)]
+fn narrow_ycbcr_to_rgba(y: i16, cb: i16, cr: i16) -> [u8; TILE_BYTES_PER_PIXEL] {
+    let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
+    let half = 1i32 << (shift - 1);
+
+    let y = ((i32::from(y) + (128 << SAMPLE_FRACTION_BITS)) << 16) + half;
+    let cb = i32::from(cb);
+    let cr = i32::from(cr);
+
+    let r = ((y + cr * 91881) >> shift).clamp(0, 255) as u32;
+    let g = ((y - cb * 22554 - cr * 46802) >> shift).clamp(0, 255) as u32;
+    let b = ((y + cb * 116130) >> shift).clamp(0, 255) as u32;
+    (r | (g << 8) | (b << 16) | 0xFF00_0000).to_le_bytes()
+}
+
 /// Clamp i32 to i16 range.
 #[expect(
     clippy::as_conversions,
@@ -1162,14 +1219,7 @@ impl TileState {
         }
 
         // YCbCr to RGBA conversion.
-        for i in 0..64 * 64 {
-            let [r, g, b] = ycbcr_to_rgb(y_buf[i], cb_buf[i], cr_buf[i]);
-            let off = i * 4;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 0xFF;
-        }
+        tile_to_rgba(&y_buf, &cb_buf, &cr_buf, pixels);
     }
 }
 
@@ -3012,6 +3062,41 @@ mod tests {
         ];
         for (y, cb, cr, expected) in cases {
             assert_eq!(ycbcr_to_rgb(y, cb, cr), expected, "y={y} cb={cb} cr={cr}");
+        }
+    }
+
+    // oracle: reference ycbcr_to_rgb converts one pixel at a time in i64, which no sample overflows.
+    #[test]
+    fn tile_to_rgba_matches_the_wide_conversion() {
+        let narrow = MAX_NARROW_SAMPLE;
+        for extremes in [
+            [0, 0, 0, 1],
+            [-2048, 2047, -1, 0],
+            [-narrow, narrow, 0, 1],
+            // One step further must take the wide path.
+            [-narrow - 1, narrow + 1, -narrow, narrow],
+            [i16::MIN, i16::MAX, -20000, 20000],
+        ] {
+            let mut seed = 0x2545_F491u32;
+            let mut plane = |divisor: usize| -> [i16; COEFFICIENTS_PER_COMPONENT] {
+                core::array::from_fn(|i| {
+                    // Every combination of the extremes comes first, then samples spread between them.
+                    if i < 64 {
+                        return extremes[i / divisor % 4];
+                    }
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let limit = i32::from(extremes[1]);
+                    let sample = i32::try_from(seed >> 8).unwrap() % (2 * limit + 1) - limit;
+                    i16::try_from(sample).unwrap()
+                })
+            };
+            let (y, cb, cr) = (plane(1), plane(4), plane(16));
+            let mut pixels = vec![0; COEFFICIENTS_PER_COMPONENT * TILE_BYTES_PER_PIXEL];
+            tile_to_rgba(&y, &cb, &cr, &mut pixels);
+            for (i, pixel) in pixels.chunks_exact(TILE_BYTES_PER_PIXEL).enumerate() {
+                let [r, g, b] = ycbcr_to_rgb(y[i], cb[i], cr[i]);
+                assert_eq!(pixel, [r, g, b, 0xFF], "y={} cb={} cr={}", y[i], cb[i], cr[i]);
+            }
         }
     }
 
