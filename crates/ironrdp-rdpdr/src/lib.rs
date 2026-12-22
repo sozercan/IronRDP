@@ -830,6 +830,11 @@ impl Rdpdr {
             .poll_deferred_messages()
     }
 
+    /// Whether the backend may complete IRPs later, so that [`Self::poll_deferred_messages`] needs regular calls.
+    pub fn may_defer_messages(&self) -> bool {
+        self.backend.as_ref().is_none_or(|backend| backend.may_defer_messages())
+    }
+
     fn handle_device_io_request(
         &mut self,
         dev_io_req: DeviceIoRequest,

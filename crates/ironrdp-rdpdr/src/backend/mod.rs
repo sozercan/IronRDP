@@ -120,6 +120,14 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
         Ok(Vec::new())
     }
 
+    /// Whether [`Self::poll_deferred_messages`] can ever return a message.
+    ///
+    /// A client wakes up on a timer to poll a backend that returns `true`, even while the session is idle.
+    /// Return `false` only from a backend that completes every IRP before its handler returns.
+    fn may_defer_messages(&self) -> bool {
+        true
+    }
+
     fn handle_user_logged_on(&mut self, _rdpdr: &mut Rdpdr) -> PduResult<Vec<SvcMessage>> {
         Ok(Vec::new())
     }

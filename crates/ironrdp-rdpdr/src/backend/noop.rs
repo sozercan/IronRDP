@@ -16,6 +16,10 @@ pub struct NoopRdpdrBackend;
 impl_as_any!(NoopRdpdrBackend);
 
 impl RdpdrBackend for NoopRdpdrBackend {
+    fn may_defer_messages(&self) -> bool {
+        false
+    }
+
     fn handle_server_device_announce_response(&mut self, _pdu: ServerDeviceAnnounceResponse) -> PduResult<()> {
         Ok(())
     }

@@ -5813,6 +5813,15 @@ fn synchronize_rail_desktop(
     route.encode(active_stage, messages.into())
 }
 
+/// Whether an idle session has to wake up for messages that the device redirection backend completes later.
+#[cfg(feature = "rdpdr")]
+fn rdpdr_may_defer_messages(active_stage: &mut ActiveStage) -> bool {
+    crate::svc_transport::with_processor(active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+        rdpdr.may_defer_messages()
+    })
+    .is_some_and(|(may_defer, _)| may_defer)
+}
+
 #[cfg(feature = "rdpdr")]
 fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
     let Some((messages, route)) =
@@ -6236,6 +6245,9 @@ async fn active_session(
     let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
     #[cfg(feature = "rdpdr")]
     let mut rdpdr_deferred_interval = tokio::time::interval(Duration::from_millis(50));
+    // The interval stands still while no backend needs it, and must not catch up afterwards.
+    #[cfg(feature = "rdpdr")]
+    rdpdr_deferred_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Anti-idle: track the time of the last real input and the last known mouse position so we can
     // synthesize a no-op mouse move when the session has been idle for too long. Default to the
@@ -6331,10 +6343,14 @@ async fn active_session(
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
         };
+        #[cfg(feature = "rdpdr")]
+        let polls_rdpdr = rdpdr_may_defer_messages(&mut active_stage);
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
-            rdpdr_deferred_interval.tick().await;
-            #[cfg(not(feature = "rdpdr"))]
+            if polls_rdpdr {
+                rdpdr_deferred_interval.tick().await;
+                return;
+            }
             core::future::pending::<()>().await;
         };
         let side_tunnel_event = async {

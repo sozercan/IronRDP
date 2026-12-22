@@ -4059,3 +4059,13 @@ fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
     assert!(unwound.is_err());
     assert!(channel_events.lock().unwrap().is_empty());
 }
+
+// oracle: mutant returning false by default, which stops the client from polling a backend that predates the method.
+#[test]
+fn only_a_backend_that_opts_out_goes_unpolled() {
+    let overriding = Rdpdr::new(Box::new(NoopRdpdrBackend), "test".to_owned());
+    let inheriting = Rdpdr::new(Box::new(ResetTrackingRdpdrBackend::default()), "test".to_owned());
+
+    assert!(!overriding.may_defer_messages());
+    assert!(inheriting.may_defer_messages());
+}

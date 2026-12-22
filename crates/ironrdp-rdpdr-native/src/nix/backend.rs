@@ -584,6 +584,11 @@ impl core::fmt::Display for NixRdpdrBackendFactoryError {
 impl core::error::Error for NixRdpdrBackendFactoryError {}
 
 impl RdpdrBackend for NixRdpdrBackend {
+    // Lock requests that wait complete in the reply to the unlock or close that releases them.
+    fn may_defer_messages(&self) -> bool {
+        false
+    }
+
     fn max_filesystem_message_size(&self) -> Option<usize> {
         self.download_root.as_ref()?;
         Some(crate::download_policy::MAX_DOWNLOAD_MESSAGE_SIZE)
