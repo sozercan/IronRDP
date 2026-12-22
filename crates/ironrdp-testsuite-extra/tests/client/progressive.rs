@@ -134,8 +134,9 @@ fn the_caller_releases_and_reacquires_workers_between_batches(#[case] count: usi
 #[case::caller_only(1, 0)]
 #[case::one_spare(2, 1)]
 #[case::two_spare(3, 2)]
-#[case::more_spares_than_workers(4, 2)]
-fn the_pool_reserves_the_caller_and_caps_workers_at_two(#[case] cores: usize, #[case] expected: usize) {
+#[case::as_many_spares_as_workers(7, 6)]
+#[case::more_spares_than_workers(8, 6)]
+fn the_pool_reserves_the_caller_and_caps_workers_at_six(#[case] cores: usize, #[case] expected: usize) {
     assert_eq!(
         ironrdp_client::__test_progressive_worker_count(cores).unwrap(),
         expected

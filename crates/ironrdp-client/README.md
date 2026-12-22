@@ -37,7 +37,7 @@ The library is winit-agnostic. Output events are emitted on a bounded
 `tokio::sync::mpsc::Sender<RdpOutputEvent>` channel: the embedder is responsible
 for consuming them and dispatching them to whatever event loop or runtime it wishes.
 
-Enable `parallel-graphics` to decode large RemoteFX Progressive updates on the session thread and up to two reusable workers.
+Enable `parallel-graphics` to decode large RemoteFX Progressive updates on the session thread and up to six reusable workers.
 Sessions in the same process share the workers.
 Use `ConfigBuilder::with_parallel_graphics(false)` to keep a particular session on its own thread.
 When startup fails or only one CPU is available, the next large update after 30 seconds can try again.

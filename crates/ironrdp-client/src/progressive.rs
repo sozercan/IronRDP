@@ -11,6 +11,10 @@ use tokio::time::Instant;
 // Limit how long one session can hold the workers between batches.
 const MIN_TILES: usize = 32;
 const MAX_BATCH: usize = 192;
+// A 4K repaint gains little from more threads, because painting the decoded tiles stays serial.
+const MAX_WORKERS: usize = 6;
+// Give every thread several chunks, so that one on a slow core doesn't hold up the whole batch.
+const CHUNKS_PER_THREAD: usize = 4;
 const START_RETRY: Duration = Duration::from_secs(30);
 
 pub(crate) struct TileWorkers;
@@ -84,7 +88,9 @@ fn run_batches<'a>(
             continue;
         };
 
-        let chunk_size = batch.len().div_ceil(pool.current_num_threads() + 1);
+        let chunk_size = batch
+            .len()
+            .div_ceil((pool.current_num_threads() + 1) * CHUNKS_PER_THREAD);
         let (local, rest) = batch.split_at_mut(chunk_size);
         pool.in_place_scope(|scope| {
             for chunk in rest.chunks_mut(chunk_size) {
@@ -108,7 +114,7 @@ pub(super) fn build_pool(cores: usize) -> Result<Option<ThreadPool>, ThreadPoolB
         return Ok(None);
     }
     ThreadPoolBuilder::new()
-        .num_threads((cores - 1).min(2))
+        .num_threads((cores - 1).min(MAX_WORKERS))
         .thread_name(|index| format!("rdp-tile-{index}"))
         .build()
         .map(Some)
