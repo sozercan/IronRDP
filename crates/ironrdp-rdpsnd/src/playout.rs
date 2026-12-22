@@ -22,9 +22,9 @@
 //!   late enough to starve the device, the target grows to keep the burst that ends the stall,
 //!   whether it arrives in one piece or several, up to [`MAX_ADAPTIVE_TARGET`]. It shrinks again
 //!   once the buffer has kept unused headroom for two ten-second windows.
-//!   When the buffer stays empty longer than that limit, interactive playback returns to the
-//!   configured latency for the next sound. The first seconds of a sound do not grow the target,
-//!   as the sender's own pauses and bursts arrive.
+//!   After a long silence, interactive playback starts a new sound at the configured latency.
+//!   A burst that fills the gap keeps the connection's learned target.
+//!   The first seconds of a new sound do not grow the target, as the sender's own pauses and bursts arrive.
 //!
 //! The controller only does arithmetic on frame counts; [`stretch`] resamples the frames it selects
 //! to the period length.
@@ -110,6 +110,39 @@ impl WaveSize {
     }
 }
 
+/// Evidence that delayed audio belongs to the same sound after an empty buffer.
+#[derive(Debug, Clone)]
+struct Interruption {
+    target: usize,
+    gap: usize,
+    consumed: usize,
+    remaining: usize,
+    largest_wave: usize,
+    /// Extra frames held back from a trim at the configured target.
+    deferred_skip: usize,
+    /// Total frames received when the trim was scheduled, including frames already played.
+    deferred_end: usize,
+}
+
+impl Interruption {
+    fn defer_trim(&mut self, buffered: usize, ready: usize) {
+        self.deferred_skip = buffered.saturating_sub(ready);
+        self.deferred_end = buffered.saturating_add(self.consumed);
+    }
+
+    /// Limit any later discard to the batch that originally exceeded the limit.
+    fn trimmable(&self) -> usize {
+        self.deferred_skip.min(self.deferred_end.saturating_sub(self.consumed))
+    }
+
+    fn trimmed(&mut self, skip: usize, requested: usize) {
+        // Playback can already have used some of the opening. Exclude that
+        // extra headroom when comparing later arrivals with the running limit.
+        self.deferred_skip = self.deferred_skip.saturating_sub(skip);
+        self.consumed = self.consumed.saturating_add(skip).saturating_add(requested);
+    }
+}
+
 /// Jitter buffer policy; see the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct PlayoutController {
@@ -125,6 +158,7 @@ pub struct PlayoutController {
     min_backlog: usize,
     /// Frames of silence since an underrun, until playback resumes.
     starved: Option<usize>,
+    interruption: Option<Interruption>,
     /// Frames of device time left before the target may grow, and where it restarts for each
     /// sound.
     settling: usize,
@@ -188,6 +222,7 @@ impl PlayoutController {
             min_tolerance: frames(Duration::from_millis(10)),
             min_backlog: frames(Duration::from_millis(200)),
             starved: None,
+            interruption: None,
             settling: frames(SETTLING_TIME),
             settling_time: frames(SETTLING_TIME),
             recovering: 0,
@@ -217,11 +252,15 @@ impl PlayoutController {
         (target / 4).max(self.min_tolerance)
     }
 
+    fn resync_level_for(&self, target: usize) -> usize {
+        target + self.tolerance_for(target) + target.max(self.min_backlog)
+    }
+
     /// Moves the target, and the levels derived from it, to `target` frames.
     fn retarget(&mut self, target: usize) {
         self.target = target;
         self.tolerance = self.tolerance_for(target);
-        self.resync_level = target + self.tolerance + target.max(self.min_backlog);
+        self.resync_level = self.resync_level_for(target);
     }
 
     /// Returns whether `silent` frames of silence were a stall the target adapts to.
@@ -255,11 +294,23 @@ impl PlayoutController {
         self.previous_dip = previous_dip;
     }
 
+    fn needs_trim(&self, backlog: usize, requested: usize) -> bool {
+        self.target.saturating_add(self.tolerance.max(requested)) < backlog
+    }
+
     /// Starts playing from `buffered` frames, after trimming them to the target if `trim` is set.
     fn start(&mut self, buffered: usize, requested: usize, trim: bool, wave: usize) -> Option<Period> {
         let backlog = buffered.saturating_sub(wave);
-        if trim && self.target.saturating_add(self.tolerance.max(requested)) < backlog {
-            return Some(self.resync(buffered, requested, wave));
+        if trim && self.needs_trim(backlog, requested) {
+            if let Some(pending) = &mut self.interruption
+                && self.target == self.floor
+            {
+                // Remember the opening trim without losing the cushion in case
+                // the rest of the delayed burst is just one callback behind.
+                pending.defer_trim(buffered, self.target.saturating_add(requested).saturating_add(wave));
+            } else {
+                return Some(self.resync(buffered, requested, wave));
+            }
         }
         self.reset_level(buffered, wave);
         None
@@ -327,6 +378,7 @@ impl PlayoutController {
     pub fn cancel_recovery(&mut self) {
         self.recovering = 0;
         self.awaiting_burst = false;
+        self.interruption = None;
     }
 
     /// Decides what to do with a device period of `requested` frames when `buffered` frames are
@@ -354,11 +406,32 @@ impl PlayoutController {
         let backlog = buffered.saturating_sub(wave);
         let long_wave = self.opening_limit < wave;
         self.settling = self.settling.saturating_sub(requested);
+        // Include packets that arrived during the final device period.
+        let expired = self.interruption.as_ref().is_some_and(|pending| pending.remaining == 0);
+        let resume = self.resume_after_gap(buffered, requested, wave);
+        let trim = self.trim_fresh_opening(buffered, requested, wave, expired);
+        if expired && let Some(pending) = self.interruption.take() {
+            // Carry the retained headroom into the running ceiling. Otherwise
+            // the next on-time packet can cause a second, larger discard.
+            self.ceiling = self
+                .ceiling
+                .max(self.resync_level_for(self.floor).saturating_add(pending.deferred_skip));
+        }
+        if let Some(period) = trim {
+            return period;
+        }
         if self.is_buffering() {
+            // A confirmed catch-up ends starvation. Keep the opening prefill
+            // schedule even if the restored jitter target is much higher.
+            let prefill_target = if self.starved.is_some() {
+                self.target
+            } else {
+                self.floor
+            };
             // Start a short notification as soon as it meets the target. Only a wave
             // larger than an ordinary opening burst needs a separate startup cushion.
             let ready = if long_wave { backlog } else { buffered };
-            if ready < self.target || buffered < requested {
+            if ready < prefill_target || buffered < requested {
                 // A sound shorter than the target never fills the buffer: play what arrived once
                 // nothing more has come for as long as the target. When a long wave
                 // is playable, further arrivals must not restart the prefill timeout.
@@ -369,7 +442,7 @@ impl PlayoutController {
                     self.buffering_stalled = 0;
                 }
                 self.buffering_level = buffered;
-                if buffered == 0 || self.buffering_stalled < self.target {
+                if buffered == 0 || self.buffering_stalled < prefill_target {
                     // Holding a playable wave to build the cushion does not extend the outage.
                     if let Some(silent) = self.starved.as_mut()
                         && (wave == 0 || buffered < requested)
@@ -378,6 +451,15 @@ impl PlayoutController {
                         // Reset while empty. Waiting for the next sound to fill the old target
                         // can delay a short reply by the entire adaptive buffer a second time.
                         if self.trim_on_resume && buffered == 0 && self.limit < *silent && self.floor < self.target {
+                            self.interruption = Some(Interruption {
+                                target: self.target,
+                                gap: 0,
+                                consumed: 0,
+                                remaining: self.burst,
+                                largest_wave: 0,
+                                deferred_skip: 0,
+                                deferred_end: 0,
+                            });
                             self.retarget(self.floor);
                             self.reset_window(0);
                         }
@@ -385,11 +467,11 @@ impl PlayoutController {
                     return Period::Silence;
                 }
             }
-            self.cancel_recovery();
+            self.recovering = 0;
+            self.awaiting_burst = false;
             let mut trim = self.trim_on_resume && self.state == State::Rebuffering;
             if let Some(silent) = self.starved.take() {
                 if self.limit < silent {
-                    // The silence ended a sound, and this is the start of the next one.
                     self.settling = self.settling_time;
                     // The block that crosses the target may arrive with the preceding one.
                     // Keep that opening intact, but trim larger backlogs after an outage.
@@ -406,15 +488,24 @@ impl PlayoutController {
             self.buffering_level = 0;
             self.buffering_stalled = 0;
             self.state = State::Playing;
-            if let Some(period) = self.start(buffered, requested, trim, wave) {
+            if let Some(period) = self.start(buffered, requested, trim, resume.unwrap_or(wave)) {
                 return period;
             }
+        } else if let Some(reserve) = resume
+            && self.needs_trim(buffered.saturating_sub(reserve), requested)
+        {
+            let ready = self.target.saturating_add(requested).saturating_add(reserve);
+            return self.trim_playing(buffered, requested, buffered.saturating_sub(ready));
         }
         let recovering = self.recovering != 0;
         self.recovering = self.recovering.saturating_sub(requested);
 
         if buffered < requested {
             self.state = State::Rebuffering;
+            if let Some(pending) = &mut self.interruption {
+                pending.deferred_skip = 0;
+            }
+            self.consumed_after_gap(buffered);
             self.starved = Some(requested - buffered);
             return Period::Underrun { consume: buffered };
         }
@@ -454,7 +545,7 @@ impl PlayoutController {
             if let Some(period) = self.start(buffered, requested, self.trim_on_resume, wave) {
                 return period;
             }
-        } else if self.ceiling < buffered && self.resync_level < backlog {
+        } else if self.interruption.is_none() && self.ceiling < buffered && self.resync_level < backlog {
             // The opening ceiling and the allowance for the current wave overlap.
             // Only discard audio beyond both.
             return self.resync(buffered, requested, wave);
@@ -467,7 +558,7 @@ impl PlayoutController {
         } else {
             self.target.saturating_add(wave.midpoint(requested))
         };
-        let correction = (requested / DRIFT_CORRECTION_DIVISOR).max(1);
+        let correction = drift_correction(requested);
         let consume = if scaled(center.saturating_add(self.tolerance)) < self.level {
             (requested + correction).min(buffered)
         } else if self.level < scaled(center.saturating_sub(self.tolerance)) && correction < requested {
@@ -479,7 +570,137 @@ impl PlayoutController {
         // Subtracting a whole wave from a smoothed peak would hide recurring stalls.
         let cushion = if wave == 0 { level_frames } else { backlog };
         self.observe(cushion, buffered - consume, requested);
+        self.consumed_after_gap(consume);
         Period::Play { skip: 0, consume }
+    }
+
+    fn consumed_after_gap(&mut self, frames: usize) {
+        if let Some(pending) = &mut self.interruption {
+            pending.consumed = pending.consumed.saturating_add(frames);
+        }
+    }
+
+    // If another full silence would remain even after a follow-up, treat
+    // it as a fresh opening while there is still opening audio to trim.
+    // Otherwise let the follow-ups cover the rest of the burst window.
+    fn trim_fresh_opening(&mut self, buffered: usize, requested: usize, wave: usize, expired: bool) -> Option<Period> {
+        let pending = self.interruption.as_mut()?;
+        if self.target != self.floor || self.state != State::Playing || pending.deferred_skip == 0 {
+            return None;
+        }
+        let received = pending.consumed.saturating_add(buffered);
+        let follow_up = received.saturating_sub(pending.deferred_end);
+        let needed = burst_cushion(pending.remaining, requested).saturating_add(requested);
+        let still_silent = self.limit < pending.gap.saturating_sub(received);
+        if !expired && (follow_up == 0 || (!still_silent && follow_up < needed)) {
+            return None;
+        }
+
+        let ready = self.target.saturating_add(requested).saturating_add(wave);
+        let skip = pending.trimmable().min(buffered.saturating_sub(ready));
+        if skip == 0 {
+            return None;
+        }
+        Some(self.trim_playing(buffered, requested, skip))
+    }
+
+    fn trim_playing(&mut self, buffered: usize, requested: usize, skip: usize) -> Period {
+        // A shorter wave may already have replaced the opening size hint.
+        // Only the frames actually trimmed can lower its existing ceiling.
+        let ceiling = self.ceiling.saturating_sub(skip);
+        self.reset_level(buffered - skip, 0);
+        self.ceiling = self.ceiling.max(ceiling);
+        if let Some(pending) = &mut self.interruption {
+            pending.trimmed(skip, requested);
+        }
+        Period::Play {
+            skip,
+            consume: requested,
+        }
+    }
+
+    // A real pause and a stalled connection both drain the queue. Start at the floor
+    // while we wait up to one burst for the missing audio. Return the amount to
+    // protect beyond the target if we need to trim the resumed stream.
+    fn resume_after_gap(&mut self, buffered: usize, requested: usize, wave: usize) -> Option<usize> {
+        let allowance = self.resync_level_for(self.floor);
+        let pending = self.interruption.as_mut()?;
+        if pending.gap == 0 {
+            if buffered == 0 {
+                return None;
+            }
+            // Leave the silence marker intact for an ordinary opening that
+            // might still be filling when this window expires.
+            pending.gap = self.starved?;
+        }
+
+        let learned = pending.target;
+        let confirmed = self.target != self.floor;
+        let left = buffered.saturating_sub(pending.deferred_skip);
+        if self.state == State::Playing
+            && (buffered > self.ceiling || (confirmed && self.ceiling <= self.resync_level))
+            && left.saturating_sub(wave) > allowance
+        {
+            // A later batch can itself be a backlog. Only add to the allowed
+            // trim if this batch would have exceeded the running limit even
+            // after the original trim, including after confirmation.
+            pending.defer_trim(buffered, self.floor.saturating_add(requested).saturating_add(wave));
+            if !confirmed {
+                self.level = scaled(buffered);
+                self.ceiling = self.resync_level.max(buffered.saturating_add(self.tolerance));
+            }
+        }
+        let keep = if self.state == State::Playing {
+            buffered.saturating_sub(pending.trimmable()).saturating_sub(requested)
+        } else {
+            0
+        };
+        let elapsed = self.burst.saturating_sub(pending.remaining);
+        pending.remaining = pending.remaining.saturating_sub(requested);
+        let remaining = pending.remaining;
+        let split = pending.consumed > 0;
+        if !confirmed {
+            // Count earlier pieces even if already played. One long wave and its
+            // short tail can be a new notification, not a network catch-up.
+            let received = pending.consumed.saturating_add(buffered);
+            pending.largest_wave = pending.largest_wave.max(wave);
+            // As the window progresses, punctual packets cover playback time,
+            // not the earlier gap. Allow an opening burst or one large wave of
+            // scheduling skew and a callback for device rounding.
+            let paced = elapsed.saturating_sub(self.opening_limit.max(pending.largest_wave).saturating_add(requested));
+            if received.saturating_sub(paced) < pending.gap
+                || received.saturating_sub(pending.largest_wave) <= self.opening_limit
+            {
+                return None;
+            }
+            if self.state == State::Rebuffering {
+                pending.defer_trim(buffered, self.floor.saturating_add(requested).saturating_add(wave));
+            }
+            self.starved = None;
+            self.settling = 0;
+            self.retarget(learned);
+            self.reset_window(learned);
+        }
+        // A callback can consume a little extra for drift. Cover every period
+        // until the rest of the burst has had a chance to reach the device.
+        let needed = burst_cushion(remaining, requested);
+        // When playback already started, allow the ordinary opening cushion
+        // as well. A small follow-up should not get trimmed with the first batch.
+        let opening = self.floor.saturating_add(requested);
+        let needed = if split { needed.saturating_add(opening) } else { needed };
+        let reserve = if wave == 0 { self.tolerance } else { wave };
+        let reserve = reserve.max(needed.saturating_sub(self.target));
+        let minimum = keep.saturating_sub(self.target);
+        // A second large batch may follow the first. Leave normal arrivals intact.
+        if confirmed {
+            if (self.resync_level < self.ceiling && buffered <= self.ceiling)
+                || buffered.saturating_sub(reserve) <= self.target.saturating_add(self.min_backlog)
+            {
+                return None;
+            }
+            return Some(reserve.max(opening).max(minimum));
+        }
+        Some(reserve.max(minimum))
     }
 
     // Keep the target queued after serving this callback. Counting the current period as part
@@ -487,11 +708,24 @@ impl PlayoutController {
     fn resync(&mut self, buffered: usize, requested: usize, wave: usize) -> Period {
         let ready = self.target.saturating_add(requested).saturating_add(wave);
         self.reset_level(ready, wave);
+        let skip = buffered.saturating_sub(ready);
+        if let Some(pending) = &mut self.interruption {
+            pending.trimmed(skip, requested);
+        }
         Period::Play {
-            skip: buffered.saturating_sub(ready),
+            skip,
             consume: requested,
         }
     }
+}
+
+fn burst_cushion(remaining: usize, requested: usize) -> usize {
+    let periods = remaining.div_ceil(requested.max(1));
+    periods.saturating_mul(requested.saturating_add(drift_correction(requested)))
+}
+
+fn drift_correction(requested: usize) -> usize {
+    (requested / DRIFT_CORRECTION_DIVISOR).max(1)
 }
 
 fn scaled(frames: usize) -> u64 {

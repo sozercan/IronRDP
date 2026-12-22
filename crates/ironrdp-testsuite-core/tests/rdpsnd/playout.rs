@@ -611,6 +611,14 @@ impl Link {
         }
     }
 
+    /// A 60 ms interactive stream that has already adapted to 120 ms of jitter.
+    fn after_jitter() -> Self {
+        let mut link = Self::with(60, Self::BLOCK, PERIOD);
+        link.play(300, |i| if i == 250 { 120 * 48 } else { 0 });
+        assert!(120 * 48 < link.controller.target());
+        link
+    }
+
     /// Sends `blocks` blocks back to back and plays until the last one has arrived.
     fn play(&mut self, blocks: usize, late: impl FnMut(usize) -> usize) {
         self.send(blocks, late);
@@ -975,6 +983,37 @@ fn interactive_reply_after_silence_starts_with_both_blocks_intact(
     assert_eq!(link.skipped, skipped);
 }
 
+// oracle: regression, after a 600 ms outage the same 120 ms jitter that the connection
+// had already adapted to caused five more underruns and discarded speech.
+#[test]
+fn an_outage_does_not_forget_recurring_jitter() {
+    // Deliver all the late packets together or split them across two device callbacks.
+    for (block_ms, first) in [(46, 0), (46, 2), (46, 8), (185, 0), (185, 2)] {
+        let mut link = Link::with(60, block_ms * 48, Link::CALLBACK);
+        let outage = 30_000usize.div_ceil(block_ms);
+        link.send(59_000 / block_ms, |i| {
+            if i == outage {
+                600 * 48
+            } else if i == outage + first {
+                (600 - first * block_ms) * 48 + Link::CALLBACK
+            } else if i != 0 && i * block_ms % 2_000 < block_ms {
+                120 * 48
+            } else {
+                0
+            }
+        });
+
+        // Let the connection catch up, excluding the outage itself.
+        while link.now < 31 * 48_000 {
+            link.callback();
+        }
+        let (underruns, skipped) = (link.underruns, link.skipped);
+        link.run();
+        assert_eq!(link.underruns, underruns, "block: {block_ms}, first: {first}");
+        assert_eq!(link.skipped, skipped, "block: {block_ms}, first: {first}");
+    }
+}
+
 // oracle: mutant treating a network outage as a fresh start and playing the entire stale burst.
 #[rstest]
 fn interactive_playback_still_trims_a_backlog_after_long_silence(#[values(5, 15)] blocks: usize) {
@@ -985,4 +1024,421 @@ fn interactive_playback_still_trims_a_backlog_after_long_silence(#[values(5, 15)
     link.run();
     assert!(link.buffered <= link.controller.target());
     assert!(link.skipped > 0);
+}
+
+// oracle: regression, trimming the first ten packets to the floor left too little audio
+// to survive the next jitter spike, even after the final packets restored the target.
+#[test]
+fn a_split_catch_up_restores_the_cushion_even_when_the_second_batch_is_small() {
+    for (delay, count) in [(10, 2), (10, 4), (100, 4), (100, 2), (150, 1)] {
+        let mut link = Link::after_jitter();
+        let learned = link.controller.target();
+        link.silence(link.buffered + 480 * 48);
+        let skipped = link.skipped;
+        link.arrivals.extend([link.now; 10]);
+        link.arrivals.extend(core::iter::repeat_n(link.now + delay * 48, count));
+        link.run();
+        assert_eq!(link.controller.target(), learned, "delay: {delay}, count: {count}");
+
+        // Delaying the trim must not consume the small follow-up, which would
+        // fit the ordinary playback ceiling after a trim of the first batch.
+        assert!(link.skipped - skipped <= 10 * Link::BLOCK - 60 * 48 - PERIOD);
+
+        let underruns = link.underruns;
+        link.play(100, |i| Link::BLOCK + if i % 43 == 42 { 120 * 48 } else { 0 });
+        assert_eq!(link.underruns, underruns, "delay: {delay}, count: {count}");
+    }
+}
+
+// oracle: mutant counting a single long notification and its short tail as a network catch-up.
+#[test]
+fn a_long_notification_after_jitter_uses_the_configured_latency() {
+    let mut link = Link::after_jitter();
+    link.silence(link.buffered + 480 * 48);
+    let skipped = link.skipped;
+    link.queue(600 * 48);
+    link.silence(100 * 48);
+    link.queue(23 * 48);
+    link.silence(120 * 48);
+    assert_eq!(link.controller.target(), 60 * 48);
+    assert_eq!(link.skipped, skipped);
+}
+
+// oracle: mutant restoring the network target from audio queued while an output device reopened.
+#[test]
+fn a_reopened_device_does_not_confirm_an_outage() {
+    let mut link = Link::after_jitter();
+    link.silence(link.buffered + 480 * 48);
+    link.controller.cancel_recovery();
+    link.arrivals.extend([link.now; 12]);
+    link.run();
+    assert_eq!(link.controller.target(), 60 * 48);
+}
+
+// oracle: regression, ending the catch-up window trimmed a new reply that was already playing.
+#[test]
+fn a_new_reply_keeps_ordinary_arrivals_when_the_burst_window_ends() {
+    let mut link = Link::after_jitter();
+    link.silence(2 * 48_000);
+    let skipped = link.skipped;
+    let underruns = link.underruns;
+    link.arrivals
+        .extend([0, 50, 60, 100, 200, 200, 200, 320].map(|ms| link.now + ms * 48));
+    link.run();
+    assert_eq!(link.skipped, skipped);
+    assert_eq!(link.underruns, underruns);
+    assert_eq!(link.controller.target(), 60 * 48);
+}
+
+// oracle: regression, a long opening wave still raises the running ceiling after smaller waves retire its hint.
+#[test]
+fn a_long_opening_keeps_its_ceiling_when_the_burst_window_ends() {
+    for with_tail in [false, true] {
+        let mut link = Link::after_jitter();
+        link.silence(2 * 48_000);
+        let skipped = link.skipped;
+        link.queue(300 * 48);
+        if with_tail {
+            link.queue(46 * 48);
+            link.queue(23 * 48);
+            link.silence(220 * 48);
+            link.arrivals.extend([link.now; 5]);
+        } else {
+            link.silence(200 * 48);
+            link.arrivals.extend([link.now; 4]);
+        }
+        link.run();
+        assert_eq!(link.skipped, skipped, "with tail: {with_tail}");
+    }
+}
+
+// oracle: mutant allowing a large multi-packet opening to raise the ceiling for the whole call.
+#[test]
+fn an_unconfirmed_backlog_is_bounded_after_the_burst_window() {
+    let mut link = Link::after_jitter();
+    link.silence(2 * 48_000);
+    let skipped = link.skipped;
+    link.arrivals.extend([link.now; 15]);
+    link.silence(210 * 48);
+    assert!(link.skipped > skipped);
+    assert!(link.buffered <= link.controller.target());
+}
+
+// oracle: regression, prefill waited for a learned 380 ms on top of a 185 ms wave,
+// despite a playable 555 ms burst already covering the next arrival.
+#[test]
+fn a_confirmed_outage_plays_the_first_large_batch_immediately() {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(300, |i| if i == 250 { 375 * 48 } else { 0 });
+    let learned = link.controller.target();
+    assert!(370 * 48 < learned);
+    link.silence(link.buffered + 480 * 48);
+    for _ in 0..3 {
+        link.queue(185 * 48);
+    }
+    link.callback();
+    assert_eq!(link.controller.target(), learned);
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.buffered, (555 - 10) * 48);
+}
+
+// oracle: regression, an opening that filled just after the burst window lost the first 30 ms.
+#[test]
+fn a_reply_that_is_still_prefilling_at_burst_expiry_keeps_its_opening() {
+    let mut link = Link::after_jitter();
+    link.silence(2 * 48_000);
+    let skipped = link.skipped;
+    link.block = PERIOD;
+    link.arrivals
+        .extend([0, 50, 100, 150, 180, 220, 220, 220, 220, 220].map(|ms| link.now + ms * 48));
+    link.run();
+    assert!(!link.controller.is_buffering());
+    assert_eq!(link.skipped, skipped);
+}
+
+// oracle: regression, confirmation partway through prefill held a playable wave until the
+// full learned target accumulated instead of starting on the 60 ms schedule.
+#[test]
+fn confirming_the_outage_does_not_extend_an_active_prefill() {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD / 2);
+    link.play(300, |i| if i == 250 { 375 * 48 } else { 0 });
+    let learned = link.controller.target();
+    link.silence(link.buffered + 410 * 48);
+    link.arrivals.extend([link.now; 4]);
+    link.silence(195 * 48);
+    link.queue(185 * 48);
+    link.queue(46 * 48);
+    link.silence(70 * 48);
+    assert_eq!(link.controller.target(), learned);
+    assert!(!link.controller.is_buffering());
+}
+
+// oracle: regression, trimming the first batch to the learned 102 ms left too little
+// for the rest of the burst. Even 190 ms queued fell short with drift correction active.
+#[test]
+fn a_confirmed_burst_covers_the_wait_for_its_later_packets() {
+    for delay in [150, 195] {
+        let mut link = Link::with(60, Link::BLOCK, PERIOD);
+        link.play(300, |i| if i == 250 { 75 * 48 } else { 0 });
+        assert_eq!(link.controller.target(), 102 * 48);
+        link.silence(link.buffered + 420 * 48);
+        let underruns = link.underruns;
+        link.arrivals.extend([link.now; 10]);
+        link.arrivals.extend([link.now + delay * 48; 2]);
+        link.run();
+        assert_eq!(link.underruns, underruns, "delay: {delay}");
+    }
+}
+
+// oracle: regression, a deferred 22 ms trim lowered the opening ceiling, so
+// the first punctual block after the burst window discarded over 300 ms.
+#[test]
+fn a_long_reply_with_a_tail_survives_punctual_follow_ups() {
+    let mut link = Link::after_jitter();
+    link.silence(2 * 48_000);
+    let skipped = link.skipped;
+    link.queue(300 * 48);
+    link.queue(46 * 48);
+    link.queue(46 * 48);
+    link.play(20, |_| Link::BLOCK);
+    assert!(
+        link.skipped - skipped <= 22 * 48,
+        "skipped {} ms",
+        (link.skipped - skipped) / 48
+    );
+}
+
+// oracle: regression, catch-up expiry trimmed two late 185 ms waves a second time,
+// discarding audio that would fit the running queue after the original opening trim.
+#[test]
+fn an_unconfirmed_wave_pair_covers_the_next_arrival() {
+    let mut link = Link::after_jitter();
+    link.silence(link.buffered + 800 * 48);
+    let (skipped, underruns) = (link.skipped, link.underruns);
+    link.block = 185 * 48;
+    link.arrivals.extend([0, 0, 180, 180, 500].map(|ms| link.now + ms * 48));
+    link.run();
+    assert!(link.skipped - skipped <= 115 * 48);
+    assert_eq!(link.underruns, underruns);
+}
+
+// oracle: regression, applying the opening trim a second time dropped a batch within the running limit.
+#[test]
+fn a_confirming_batch_that_fits_while_playing_is_kept() {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(300, |i| if i == 250 { 75 * 48 } else { 0 });
+    link.silence(link.buffered + 420 * 48);
+    let (skipped, underruns) = (link.skipped, link.underruns);
+    link.block = 90 * 48;
+    link.arrivals
+        .extend([0, 90, 90, 90, 90, 310].map(|ms| link.now + ms * 48));
+    link.run();
+    assert_eq!(link.skipped, skipped);
+    assert_eq!(link.underruns, underruns);
+}
+
+// oracle: regression, the confirming batch retired a wave whose 375 ms opening ceiling still applied.
+#[test]
+fn a_confirming_batch_respects_the_long_opening_ceiling() {
+    for (block, batch, follow_up) in [(46, 180, 330), (40, 200, 210)] {
+        let mut link = Link::with(60, Link::BLOCK, PERIOD);
+        link.play(300, |i| if i == 250 { 75 * 48 } else { 0 });
+        link.silence(link.buffered + 420 * 48);
+        let (skipped, underruns) = (link.skipped, link.underruns);
+        link.queue(300 * 48);
+        link.block = block * 48;
+        link.arrivals.extend([link.now + batch * 48; 4]);
+        link.arrivals.push(link.now + follow_up * 48);
+        link.run();
+        assert_eq!(link.skipped, skipped);
+        assert_eq!(link.underruns, underruns);
+    }
+}
+
+// oracle: regression, cancelling a deferred trim left a punctual reply 205 ms behind for tens of seconds.
+#[test]
+fn a_new_reply_discards_a_deferred_opening_backlog() {
+    for pause in [420, 2_000] {
+        let mut link = Link::after_jitter();
+        link.silence(link.buffered + pause * 48);
+        let opening = 6 * Link::BLOCK;
+        link.arrivals.extend([link.now; 6]);
+        link.send(40, |_| Link::BLOCK);
+        let mut removed = 0;
+        while !link.arrivals.is_empty() {
+            let arrived = link.arrivals.iter().filter(|time| **time <= link.now).count();
+            let available = link.buffered + arrived * Link::BLOCK;
+            let skipped = link.skipped;
+            link.callback();
+            if link.skipped != skipped {
+                assert!(
+                    removed + link.skipped - skipped <= opening,
+                    "trim cut punctual follow-ups"
+                );
+            }
+            removed += available - link.buffered;
+        }
+        assert!(link.buffered <= 120 * 48, "buffered {} ms", link.buffered / 48);
+        assert_eq!(link.controller.target(), 60 * 48);
+    }
+}
+
+// oracle: regression, a third batch was cut more than the original opening trim
+// and another underrun occurred before the following 370 ms arrival.
+#[test]
+fn later_parts_of_a_confirmed_burst_keep_their_running_cushion() {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(300, |i| if i == 250 { 75 * 48 } else { 0 });
+    link.silence(link.buffered + 440 * 48);
+    let (skipped, underruns) = (link.skipped, link.underruns);
+    link.arrivals.extend([link.now; 9]);
+    link.arrivals
+        .extend([10, 80, 130, 180, 180, 180, 180, 370].map(|ms| link.now + ms * 48));
+    link.run();
+    assert_eq!(link.underruns, underruns);
+    assert!(link.skipped - skipped <= 9 * Link::BLOCK - 60 * 48 - PERIOD);
+}
+
+// oracle: regression, deferring only the first trim let a second batch leave the
+// queue 210 ms behind when the burst expired below the running threshold.
+#[test]
+fn a_backlog_during_an_unconfirmed_burst_is_still_trimmed() {
+    for (initial, arrivals, next) in [
+        (2, &[40, 40, 40, 40, 40][..], 100),
+        (5, &[40, 80, 120, 170, 200, 200, 200, 200, 200][..], 260),
+    ] {
+        let mut link = Link::after_jitter();
+        link.silence(link.buffered + 800 * 48);
+        link.arrivals.extend(core::iter::repeat_n(link.now, initial));
+        link.arrivals.extend(arrivals.iter().map(|ms| link.now + ms * 48));
+        link.play(40, |_| next * 48);
+        assert!(link.buffered <= 120 * 48, "queued {} ms", link.buffered / 48);
+    }
+}
+
+// oracle: regression, a deferred running trim for a 200 ms wave lost the
+// ceiling protecting it when shorter waves followed at the burst boundary.
+#[test]
+fn a_deferred_running_trim_keeps_the_ceiling_for_its_wave() {
+    let mut link = Link::after_jitter();
+    link.silence(link.buffered + 48_000);
+    let underruns = link.underruns;
+    link.arrivals.extend([link.now; 2]);
+    link.run();
+    for _ in 0..5 {
+        link.queue(Link::BLOCK);
+    }
+    link.queue(200 * 48);
+    link.silence(190 * 48);
+    link.block = 40 * 48;
+    link.arrivals.extend([link.now; 5]);
+    link.arrivals.push(link.now + 90 * 48);
+    link.run();
+    assert_eq!(link.underruns, underruns);
+}
+
+// oracle: regression, one packet in the middle of a delayed burst triggered
+// an opening trim that starved the device before the last group arrived.
+#[test]
+fn an_intermediate_packet_keeps_enough_to_finish_a_split_catch_up() {
+    let mut link = Link::after_jitter();
+    let (learned, skipped) = (link.controller.target(), link.skipped);
+    link.silence(link.buffered + 600 * 48);
+    let underruns = link.underruns;
+    link.arrivals.extend([link.now; 8]);
+    link.arrivals.push(link.now + 50 * 48);
+    link.arrivals.extend([link.now + 150 * 48; 5]);
+    link.run();
+    assert_eq!(link.underruns, underruns);
+    assert_eq!(link.controller.target(), learned);
+    assert!(link.skipped - skipped <= 8 * Link::BLOCK - 60 * 48 - PERIOD);
+}
+
+// oracle: regression, a partially applied opening trim counted against the
+// next batch, causing a second discard and starving the device at 300 ms.
+#[test]
+fn an_incomplete_opening_trim_does_not_force_a_second_discard() {
+    let mut link = Link::after_jitter();
+    link.silence(2 * 48_000);
+    let (skipped, underruns) = (link.skipped, link.underruns);
+    link.arrivals.extend([link.now; 4]);
+    link.arrivals
+        .extend([50, 100, 150, 150, 150, 150, 150, 300].map(|ms| link.now + ms * 48));
+    link.run();
+    assert_eq!(link.underruns, underruns);
+    assert!(link.skipped - skipped <= 4 * Link::BLOCK - 60 * 48 - PERIOD);
+}
+
+// oracle: regression, when long waves resumed over several callbacks the
+// later discard could exceed the total trims at the configured target.
+#[test]
+fn split_long_waves_do_not_spend_the_same_trim_twice() {
+    let mut link = Link::after_jitter();
+    link.silence(link.buffered + 600 * 48);
+    let skipped = link.skipped;
+    link.block = 185 * 48;
+    link.arrivals
+        .extend([0, 0, 0, 50, 150, 170].map(|ms| link.now + ms * 48));
+    link.run();
+    // At the floor the opening keeps one wave and the target after the
+    // callback. Two more waves arrive during the next 150 ms of playback.
+    let opening = 2 * link.block - 60 * 48 - PERIOD;
+    let later = 2 * link.block - 150 * 48;
+    assert!(link.skipped - skipped <= opening + later);
+}
+
+// oracle: regression, the first on-time waves after a three-part recovery
+// triggered a second discard 267 ms into resumed playback.
+#[test]
+fn a_recovered_stream_still_allows_the_next_punctual_wave() {
+    let mut link = Link::with(60, Link::BLOCK, Link::CALLBACK);
+    let outage = 30_000usize.div_ceil(46);
+    link.send(outage + 40, |i| match i.checked_sub(outage) {
+        Some(0) => 600 * 48,
+        Some(10) => 650 * 48 - 10 * Link::BLOCK,
+        Some(11) => 700 * 48 - 11 * Link::BLOCK,
+        _ if i != 0 && i * 46 % 2_000 < 46 => 120 * 48,
+        _ => 0,
+    });
+
+    while link.now < 30 * 48_000 {
+        link.callback();
+    }
+    let skipped = link.skipped;
+    link.run();
+    assert!(link.skipped - skipped <= 10 * Link::BLOCK - 60 * 48 - Link::CALLBACK);
+}
+
+// oracle: regression, restoring the learned target while applying a small opening
+// trim lowered the long wave's ceiling and discarded most of the following batch.
+#[test]
+fn restoring_the_target_preserves_the_trimmed_opening_ceiling() {
+    let mut link = Link::with(60, Link::BLOCK, PERIOD);
+    link.play(300, |i| if i == 250 { 75 * 48 } else { 0 });
+    link.silence(link.buffered + 420 * 48);
+    let (skipped, underruns) = (link.skipped, link.underruns);
+    link.queue(300 * 48);
+    link.arrivals
+        .extend([0, 0, 160, 160, 180, 180, 400].map(|ms| link.now + ms * 48));
+    link.run();
+    assert_eq!(link.underruns, underruns);
+    assert!(link.skipped - skipped <= 22 * 48);
+}
+
+// oracle: regression, waiting until the opening had played before trimming
+// left a fresh reply 70 ms late, even when subsequent arrivals were punctual.
+#[test]
+fn a_fresh_opening_after_silence_returns_to_interactive_latency() {
+    for (floor, block, count) in [(40u16, 40, 3), (40, 40, 6), (60, 46, 3), (60, 46, 6)] {
+        let mut link = Link::with(u64::from(floor), Link::BLOCK, PERIOD);
+        link.play(300, |i| if i == 250 { 120 * 48 } else { 0 });
+        assert!(link.controller.target() > 120 * 48);
+        link.silence(2 * 48_000);
+        let underruns = link.underruns;
+        link.block = block * 48;
+        link.arrivals.extend(core::iter::repeat_n(link.now, count));
+        link.play(40, |_| block * 48);
+        assert_eq!(link.underruns, underruns);
+        assert!(link.buffered <= (usize::from(floor) + 10) * 48);
+    }
 }
