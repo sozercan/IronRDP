@@ -719,3 +719,72 @@ fn offer_files_clears_previous_local_offer_when_pasteboard_has_no_files() {
         ClipboardMessage::SendFileContentsResponse(response) if !response.is_error() && response.data() == b"payload"
     ));
 }
+
+// oracle: https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+#[test]
+fn sensitive_text_is_offered_with_the_format_that_keeps_it_out_of_the_clipboard_history() {
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_ready();
+    clipboard.set_pasteboard_text("password", true);
+    clipboard.poll();
+    let ClipboardMessage::SendInitiateCopy(formats) = messages.try_recv().expect("format list") else {
+        panic!("expected a format list");
+    };
+    assert!(formats.contains(&ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)));
+    let marker = formats
+        .iter()
+        .find(|format| {
+            format
+                .name()
+                .is_some_and(|name| name.value() == "ExcludeClipboardContentFromMonitorProcessing")
+        })
+        .expect("the format that excludes the text from the history");
+
+    clipboard.request_local_format(marker.id());
+    assert!(matches!(
+        messages.try_recv().expect("format data"),
+        ClipboardMessage::SendFormatData(response) if !response.is_error() && !response.data().is_empty()
+    ));
+}
+
+// oracle: mutant that marks every copy as sensitive, which would empty the user's clipboard history.
+#[test]
+fn ordinary_text_after_sensitive_text_is_offered_alone() {
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_ready();
+    clipboard.set_pasteboard_text("password", true);
+    clipboard.poll();
+    let _ = messages.try_recv().expect("first format list");
+    clipboard.set_pasteboard_text("note", false);
+    clipboard.poll();
+    assert!(matches!(
+        messages.try_recv().expect("second format list"),
+        ClipboardMessage::SendInitiateCopy(formats)
+            if formats == [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+    ));
+}
+
+// oracle: mutant sending a password for an earlier offer, which lets Windows keep it in the clipboard history.
+#[test]
+fn sensitive_text_is_not_sent_for_an_earlier_offer_of_ordinary_text() {
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_ready();
+    clipboard.set_pasteboard_text("note", false);
+    clipboard.poll();
+    let _ = messages.try_recv().expect("format list of the note");
+
+    clipboard.set_pasteboard_text("password", true);
+    clipboard.request_local_format(ClipboardFormatId::CF_UNICODETEXT);
+    assert!(matches!(
+        messages.try_recv().expect("format data"),
+        ClipboardMessage::SendFormatData(response) if response.is_error()
+    ));
+
+    clipboard.poll();
+    let _ = messages.try_recv().expect("format list of the password");
+    clipboard.request_local_format(ClipboardFormatId::CF_UNICODETEXT);
+    assert!(matches!(
+        messages.try_recv().expect("format data"),
+        ClipboardMessage::SendFormatData(response) if !response.is_error()
+    ));
+}

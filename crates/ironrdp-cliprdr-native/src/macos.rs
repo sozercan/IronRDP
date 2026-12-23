@@ -14,6 +14,10 @@
 //! queue with a channel. An embedder that polls slowly can pass a waker to
 //! [`MacClipboard::with_waker`] to learn when the queue has something in it.
 //!
+//! Content that a Mac application marks as concealed or transient, such as a
+//! password, is offered with the format that keeps it out of the clipboard
+//! history and cloud clipboard of Windows. It can still be pasted there.
+//!
 //! Completed staging files are deleted through an `NSFileCoordinator` on a
 //! dedicated cleanup thread. The coordinator waits for in-flight Finder copies
 //! before removing their hidden source, so a completed Finder copy is not
@@ -88,6 +92,17 @@ const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const UTF16_PLAIN_TEXT: &str = "public.utf16-plain-text";
 /// UTF-16 pasteboard type with an external byte-order mark.
 const UTF16_EXTERNAL_PLAIN_TEXT: &str = "public.utf16-external-plain-text";
+/// Marks passwords and other content that clipboard managers must not show or keep, see [Identifying and Handling
+/// Transient or Special Data on the Clipboard].
+///
+/// [Identifying and Handling Transient or Special Data on the Clipboard]: https://nspasteboard.org
+const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
+/// Marks content that is on the pasteboard only for a moment, defined with [`CONCEALED_TYPE`].
+const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
+/// Identifies [`ClipboardFormatName::EXCLUDE_FROM_MONITORS`] in the format lists of this backend.
+///
+/// The remote maps it to an ID of its own by name, so it only has to differ from the other IDs sent.
+const EXCLUDE_FROM_MONITORS_ID: u32 = 0xC0FC;
 
 type LazyReadReply = Sender<Result<(), String>>;
 
@@ -127,6 +142,10 @@ trait Pasteboard {
     fn clear_contents(&mut self) -> isize;
     fn write_file_urls(&mut self, paths: &[PathBuf]) -> Result<isize, String>;
     fn read_file_urls(&self) -> Vec<PathBuf>;
+    fn read_text(&self) -> Option<String>;
+    fn has_image(&self) -> bool;
+    /// Whether the content must stay out of clipboard histories.
+    fn is_sensitive(&self) -> bool;
 }
 
 struct SystemPasteboard;
@@ -180,6 +199,26 @@ impl Pasteboard for SystemPasteboard {
     fn read_file_urls(&self) -> Vec<PathBuf> {
         read_local_files()
     }
+
+    fn read_text(&self) -> Option<String> {
+        read_local_text()
+    }
+
+    fn has_image(&self) -> bool {
+        local_image_available()
+    }
+
+    fn is_sensitive(&self) -> bool {
+        // SAFETY: Construction requires the main thread and `MacClipboard` is not Send.
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        // SAFETY: The retained pasteboard is accessed on the main thread.
+        let types = unsafe { pasteboard.types() };
+        types.is_some_and(|types| {
+            types
+                .iter()
+                .any(|name| [CONCEALED_TYPE, TRANSIENT_TYPE].contains(&name.to_string().as_str()))
+        })
+    }
 }
 
 /// macOS clipboard bridge for text, images, and files.
@@ -200,6 +239,8 @@ pub struct MacClipboard {
     last_change_count: Option<isize>,
     /// Set only while the pasteboard contains content this bridge published.
     owns_pasteboard: bool,
+    /// Whether the last format list told the remote to keep the content out of its clipboard history.
+    offered_as_sensitive: bool,
     download_root: PathBuf,
     temporary_directory: String,
     offer: Option<LazyOffer>,
@@ -290,6 +331,7 @@ impl MacClipboard {
             capabilities: ClipboardGeneralCapabilityFlags::empty(),
             last_change_count: None,
             owns_pasteboard: false,
+            offered_as_sensitive: false,
             download_root,
             temporary_directory,
             offer: None,
@@ -464,12 +506,19 @@ impl MacClipboard {
         }
 
         let mut formats = Vec::new();
-        if read_local_text().is_some() {
+        if self.pasteboard.read_text().is_some() {
             formats.push(ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT));
         }
-        if local_image_available() {
+        if self.pasteboard.has_image() {
             formats.push(ClipboardFormat::new(ClipboardFormatId::CF_DIB));
             formats.push(ClipboardFormat::new(ClipboardFormatId::CF_DIBV5));
+        }
+        self.offered_as_sensitive = !formats.is_empty() && self.pasteboard.is_sensitive();
+        if self.offered_as_sensitive {
+            formats.push(
+                ClipboardFormat::new(ClipboardFormatId::new(EXCLUDE_FROM_MONITORS_ID))
+                    .with_name(ClipboardFormatName::EXCLUDE_FROM_MONITORS),
+            );
         }
         self.proxy
             .send_clipboard_message(ClipboardMessage::SendInitiateCopy(formats));
@@ -556,10 +605,15 @@ impl MacClipboard {
     }
 
     fn respond_local_format(&self, request: FormatDataRequest) {
+        // The pasteboard can already hold a newer copy than the one offered.
+        let sensitive_since = !self.offered_as_sensitive && self.pasteboard.is_sensitive();
         let data = match request.format {
-            ClipboardFormatId::CF_UNICODETEXT => read_local_text().map(|text| encode_unicode_text(&text)),
+            _ if sensitive_since => None,
+            ClipboardFormatId::CF_UNICODETEXT => self.pasteboard.read_text().map(|text| encode_unicode_text(&text)),
             ClipboardFormatId::CF_DIB => read_local_png().and_then(|png| bitmap::png_to_cf_dib(&png).ok()),
             ClipboardFormatId::CF_DIBV5 => read_local_png().and_then(|png| bitmap::png_to_cf_dibv5(&png).ok()),
+            // Only the presence of this format counts, so any data will do.
+            format if format.value() == EXCLUDE_FROM_MONITORS_ID => Some(vec![0; 4]),
             _ => None,
         };
 
@@ -2256,9 +2310,10 @@ pub mod test_support {
     use std::rc::Rc;
 
     use super::{
-        Arc, BackendEvent, ClipboardFormat, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy, CliprdrBackend,
-        FileContentsRequest, FileDescriptor, HashMap, LazyFile, LazyFileState, LazyOffer, LockDataId, MacClipboard,
-        Pasteboard, Path, PathBuf, PhantomData, Receiver, VecDeque, event_channel, mpsc, remove_presenters,
+        Arc, BackendEvent, ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy,
+        CliprdrBackend, FileContentsRequest, FileDescriptor, FormatDataRequest, HashMap, LazyFile, LazyFileState,
+        LazyOffer, LockDataId, MacClipboard, Pasteboard, Path, PathBuf, PhantomData, Receiver, VecDeque, event_channel,
+        mpsc, remove_presenters,
     };
 
     #[derive(Default)]
@@ -2268,6 +2323,8 @@ pub mod test_support {
         local_files: Vec<PathBuf>,
         written_files: Vec<Vec<PathBuf>>,
         clear_count: usize,
+        text: Option<String>,
+        sensitive: bool,
     }
 
     struct FakePasteboard(Rc<RefCell<FakePasteboardState>>);
@@ -2299,6 +2356,18 @@ pub mod test_support {
         fn read_file_urls(&self) -> Vec<PathBuf> {
             self.0.borrow().local_files.clone()
         }
+
+        fn read_text(&self) -> Option<String> {
+            self.0.borrow().text.clone()
+        }
+
+        fn has_image(&self) -> bool {
+            false
+        }
+
+        fn is_sensitive(&self) -> bool {
+            self.0.borrow().sensitive
+        }
     }
 
     pub struct ClipboardHarness {
@@ -2327,6 +2396,7 @@ pub mod test_support {
                     capabilities: ClipboardGeneralCapabilityFlags::empty(),
                     last_change_count: None,
                     owns_pasteboard: false,
+                    offered_as_sensitive: false,
                     download_root: PathBuf::new(),
                     temporary_directory: String::new(),
                     offer: None,
@@ -2380,6 +2450,17 @@ pub mod test_support {
 
         pub fn set_pasteboard_files(&mut self, paths: Vec<PathBuf>) {
             self.pasteboard.borrow_mut().local_files = paths;
+        }
+
+        pub fn set_pasteboard_text(&mut self, text: &str, sensitive: bool) {
+            let mut state = self.pasteboard.borrow_mut();
+            state.change_count += 1;
+            state.text = Some(text.to_owned());
+            state.sensitive = sensitive;
+        }
+
+        pub fn request_local_format(&self, format: ClipboardFormatId) {
+            self.clipboard.respond_local_format(FormatDataRequest { format });
         }
 
         pub fn pasteboard_change_count(&self) -> isize {

@@ -1511,6 +1511,7 @@ pub struct RdpClient {
     close_receiver: watch::Receiver<bool>,
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
+    auto_reconnect_decision_timeout: Duration,
     desktop_update_enabled: bool,
     server_error_info_handler: Option<Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>>,
     #[cfg(feature = "clipboard")]
@@ -1538,6 +1539,7 @@ impl RdpClient {
             close_receiver,
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
+            auto_reconnect_decision_timeout: Duration::from_secs(30),
             desktop_update_enabled: false,
             server_error_info_handler: None,
             #[cfg(feature = "clipboard")]
@@ -1601,6 +1603,17 @@ impl RdpClient {
     #[must_use]
     pub fn with_auto_reconnect(mut self, maximum_attempts: u32) -> Self {
         self.auto_reconnect_maximum_attempts = Some(maximum_attempts);
+        self
+    }
+
+    /// Sets how long the answer to [`RdpOutputEvent::AutoReconnecting`] may take, 30 seconds by default.
+    ///
+    /// The session ends without another attempt after that.
+    /// An embedder that answers once the network is back needs longer, up to [`Duration::MAX`].
+    /// Closing the session or dropping the response ends the wait in any case.
+    #[must_use]
+    pub fn with_auto_reconnect_decision_timeout(mut self, timeout: Duration) -> Self {
+        self.auto_reconnect_decision_timeout = timeout;
         self
     }
 
@@ -2356,7 +2369,7 @@ impl RdpClient {
         }
 
         let decision = cancelable_operation(
-            tokio::time::timeout(Duration::from_secs(30), receiver),
+            tokio::time::timeout(self.auto_reconnect_decision_timeout, receiver),
             &mut self.close_receiver,
         )
         .await;
