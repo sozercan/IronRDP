@@ -7,7 +7,7 @@ use std::time::Instant;
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsFlags,
-    FileContentsRequest, FileDescriptor, LockDataId,
+    FileContentsRequest, FileContentsResponse, FileDescriptor, LockDataId,
 };
 use ironrdp_cliprdr_native::macos_test_support::ClipboardHarness;
 use ironrdp_viewer::app::test_clipboard_deadline;
@@ -181,6 +181,148 @@ fn stale_response_from_previous_offer_does_not_complete_new_download() {
     clipboard.receive_contents(new_request.stream_id, b"new");
     assert!(result.try_recv().expect("download result").is_ok());
     assert_eq!(fs::read(&new_path).expect("read placeholder"), b"new");
+}
+
+const CHUNK: usize = 1024 * 1024;
+
+fn file_request(messages: &Receiver<ClipboardMessage>) -> FileContentsRequest {
+    match messages.try_recv().expect("file request") {
+        ClipboardMessage::SendFileContentsRequest(request) => request,
+        message => panic!("expected a file request, got {message:?}"),
+    }
+}
+
+/// Bytes that differ between any two places a chunk could wrongly be written to.
+fn file_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|at| u8::try_from(at / 1000 % 251).unwrap()).collect()
+}
+
+fn requested<'a>(bytes: &'a [u8], request: &FileContentsRequest) -> &'a [u8] {
+    let start = usize::try_from(request.position).unwrap();
+    &bytes[start..start + usize::try_from(request.requested_size).unwrap()]
+}
+
+#[test]
+fn a_download_keeps_two_requests_with_the_server_and_takes_answers_in_any_order() {
+    // oracle: spec MS-RDPECLIP §2.2.5.3 and §2.2.5.4 (the streamId says which request an answer belongs to).
+    let root = TestDir::new("pipelined");
+    let path = root.0.join("file");
+    let bytes = file_bytes(3 * CHUNK + 5);
+    fs::write(&path, vec![0; bytes.len()]).expect("create placeholder");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.replace_offer(&path, u64::try_from(bytes.len()).unwrap());
+    let result = clipboard.request_read(&path);
+    let first = file_request(&messages);
+    let second = file_request(&messages);
+    assert_ne!(first.stream_id, second.stream_id);
+    assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Always answer the newer request, so that the first one is answered last.
+    let mut newer = second;
+    while newer.position != u64::try_from(3 * CHUNK).unwrap() {
+        clipboard.receive_contents(newer.stream_id, requested(&bytes, &newer));
+        newer = file_request(&messages);
+        assert_ne!(newer.stream_id, first.stream_id);
+    }
+    clipboard.receive_contents(newer.stream_id, requested(&bytes, &newer));
+    assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    clipboard.receive_contents(first.stream_id, requested(&bytes, &first));
+    assert!(result.try_recv().expect("download result").is_ok());
+    assert!(fs::read(&path).expect("read placeholder") == bytes);
+}
+
+#[test]
+fn the_rest_of_a_short_answer_is_requested_again() {
+    // oracle: spec MS-RDPECLIP §2.2.5.3 (cbRequested is the maximum number of bytes to return)
+    let root = TestDir::new("short-answer");
+    let path = root.0.join("file");
+    let bytes = file_bytes(2 * CHUNK);
+    fs::write(&path, vec![0; bytes.len()]).expect("create placeholder");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.replace_offer(&path, u64::try_from(bytes.len()).unwrap());
+    let result = clipboard.request_read(&path);
+    let first = file_request(&messages);
+    let second = file_request(&messages);
+
+    clipboard.receive_contents(first.stream_id, &requested(&bytes, &first)[..1000]);
+    let rest = file_request(&messages);
+    assert_eq!(rest.position, 1000);
+    assert_eq!(usize::try_from(rest.requested_size).unwrap(), CHUNK - 1000);
+
+    clipboard.receive_contents(second.stream_id, requested(&bytes, &second));
+    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    clipboard.receive_contents(rest.stream_id, requested(&bytes, &rest));
+    assert!(result.try_recv().expect("download result").is_ok());
+    assert!(fs::read(&path).expect("read placeholder") == bytes);
+}
+
+#[test]
+fn an_answer_longer_than_its_request_fails_the_download() {
+    // oracle: mutant writing past the requested range, over what another request covers.
+    let root = TestDir::new("long-answer");
+    let path = root.0.join("file");
+    fs::write(&path, vec![0; 2 * CHUNK]).expect("create placeholder");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.replace_offer(&path, u64::try_from(2 * CHUNK).unwrap());
+    let result = clipboard.request_read(&path);
+    let first = file_request(&messages);
+    clipboard.receive_contents(first.stream_id, &vec![1; CHUNK + 1]);
+    assert!(result.try_recv().expect("download result").is_err());
+}
+
+#[test]
+fn a_file_downloads_with_only_one_stream_id_left() {
+    // oracle: mutant failing a download that cannot send a second request.
+    let root = TestDir::new("last-stream");
+    let path = root.0.join("file");
+    let bytes = file_bytes(2 * CHUNK);
+    fs::write(&path, vec![0; bytes.len()]).expect("create placeholder");
+
+    let (mut clipboard, messages) = clipboard();
+    clipboard.set_next_stream_id(u32::MAX);
+    clipboard.replace_offer(&path, u64::try_from(bytes.len()).unwrap());
+    let result = clipboard.request_read(&path);
+    for _ in 0..2 {
+        let request = file_request(&messages);
+        assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        clipboard.receive_contents(request.stream_id, requested(&bytes, &request));
+    }
+    assert!(result.try_recv().expect("download result").is_ok());
+    assert!(fs::read(&path).expect("read placeholder") == bytes);
+}
+
+#[test]
+fn the_waker_announces_an_answer_that_the_next_poll_handles() {
+    // oracle: mutant queueing a channel callback without waking the embedder.
+    // UNTESTED: a file presenter also wakes the embedder. It sends through a process-wide slot that only a clipboard
+    // on the main thread fills. Check a paste in Finder when changing it.
+    let root = TestDir::new("waker");
+    let path = root.0.join("file");
+    fs::write(&path, [0; 3]).expect("create placeholder");
+
+    let (messages_tx, messages) = mpsc::channel();
+    let (wakes_tx, wakes) = mpsc::channel();
+    let mut clipboard = ClipboardHarness::with_waker(TestProxy(messages_tx), move || {
+        wakes_tx.send(()).expect("record wake");
+    });
+    let mut backend = clipboard.build_backend();
+    clipboard.replace_offer(&path, 3);
+    let result = clipboard.request_read(&path);
+    let request = file_request(&messages);
+    assert!(wakes.try_recv().is_err());
+
+    backend.on_file_contents_response(FileContentsResponse::new_data_response(
+        request.stream_id,
+        b"new".to_vec(),
+    ));
+    wakes.try_recv().expect("wake");
+    clipboard.poll();
+    assert!(result.try_recv().expect("download result").is_ok());
 }
 
 #[test]

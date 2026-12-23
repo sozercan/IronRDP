@@ -11,7 +11,8 @@
 //! therefore owns the pasteboard state and the embedder must call
 //! [`MacClipboard::poll`] from its main event loop and drop it on that same
 //! thread. `CLIPRDR` callbacks from the session thread are forwarded to that
-//! queue with a channel.
+//! queue with a channel. An embedder that polls slowly can pass a waker to
+//! [`MacClipboard::with_waker`] to learn when the queue has something in it.
 //!
 //! Completed staging files are deleted through an `NSFileCoordinator` on a
 //! dedicated cleanup thread. The coordinator waits for in-flight Finder copies
@@ -28,7 +29,8 @@ use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::FileExt as _;
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -64,6 +66,11 @@ const LAZY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_FORMAT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest `RANGE` request in the file-contents protocol.
 const MAX_FILE_CHUNK: u32 = 1024 * 1024;
+/// How many file-contents requests a download keeps unanswered.
+///
+/// The second one is already with the server when it answers the first, which hides the round trip. The server's
+/// answers share the connection with screen updates, so more would delay those.
+const MAX_PENDING_REQUESTS: usize = 2;
 /// Largest text or image accepted from the remote clipboard.
 const MAX_TRANSFER_BYTES: usize = 100 * 1024 * 1024;
 /// Maximum number of entries in one local file list.
@@ -88,7 +95,7 @@ type LazyReadReply = Sender<Result<(), String>>;
 /// `Sender` as an Objective-C argument. One clipboard bridge owns this
 /// process-wide endpoint; the id lets an old bridge drop without clearing a
 /// newer one during reconnect.
-static LAZY_EVENTS: Mutex<Option<(u64, Sender<BackendEvent>)>> = Mutex::new(None);
+static LAZY_EVENTS: Mutex<Option<(u64, EventSender)>> = Mutex::new(None);
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -187,7 +194,7 @@ pub struct MacClipboard {
     proxy: Box<dyn ClipboardMessageProxy>,
     pasteboard: Box<dyn Pasteboard>,
     events: Receiver<BackendEvent>,
-    events_tx: Sender<BackendEvent>,
+    events_tx: EventSender,
     ready: bool,
     capabilities: ClipboardGeneralCapabilityFlags,
     last_change_count: Option<isize>,
@@ -234,6 +241,28 @@ impl MacClipboard {
     ///
     /// Panics if called outside the main thread.
     pub fn new(message_proxy: impl ClipboardMessageProxy + 'static) -> Result<Self, MacCliprdrError> {
+        Self::open(Box::new(message_proxy), None)
+    }
+
+    /// Creates the main-thread clipboard bridge and calls `waker` whenever [`Self::poll`] has something new to do.
+    ///
+    /// A file transfer takes one [`Self::poll`] per answer from the server, so an embedder that only polls on a timer
+    /// transfers one chunk per tick. The waker runs on the session thread or on a file coordination thread, possibly
+    /// after this value is dropped. It must not block, and in particular must not wait for the main thread.
+    ///
+    /// The embedder must still poll periodically: nothing announces a local pasteboard change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the main thread.
+    pub fn with_waker(
+        message_proxy: impl ClipboardMessageProxy + 'static,
+        waker: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, MacCliprdrError> {
+        Self::open(Box::new(message_proxy), Some(Arc::new(waker)))
+    }
+
+    fn open(proxy: Box<dyn ClipboardMessageProxy>, waker: Option<Waker>) -> Result<Self, MacCliprdrError> {
         // UNTESTED: Pasteboard operations require the main thread; preserve this check and the non-Send marker.
         assert!(
             MainThreadMarker::new().is_some(),
@@ -244,7 +273,7 @@ impl MacClipboard {
         create_private_dir_all(&download_root).map_err(MacCliprdrError::TemporaryDirectory)?;
         cleanup_old_staging(&download_root, STAGING_MAX_AGE);
 
-        let (events_tx, events) = mpsc::channel();
+        let (events_tx, events) = event_channel(waker);
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         match LAZY_EVENTS.lock() {
             Ok(mut events_slot) => *events_slot = Some((session_id, events_tx.clone())),
@@ -253,7 +282,7 @@ impl MacClipboard {
         let temporary_directory = download_root.to_string_lossy().into_owned();
 
         Ok(Self {
-            proxy: Box::new(message_proxy),
+            proxy,
             pasteboard: Box::new(SystemPasteboard),
             events,
             events_tx,
@@ -921,6 +950,12 @@ impl MacClipboard {
         }
     }
 
+    fn allocate_stream_id(&mut self) -> Option<u32> {
+        let stream_id = self.next_stream_id?;
+        self.next_stream_id = stream_id.checked_add(1);
+        Some(stream_id)
+    }
+
     fn advance_lazy_download(&mut self) {
         if self.download.is_some() {
             return;
@@ -960,158 +995,93 @@ impl MacClipboard {
                 }
             };
 
-            let Some(stream_id) = self.next_stream_id else {
+            let mut download = LazyDownload {
+                file_index: index,
+                wire_index,
+                clip_data_id,
+                pending: Vec::with_capacity(MAX_PENDING_REQUESTS),
+                next_position: 0,
+                received: 0,
+                size,
+                file: handle,
+                last_activity: Instant::now(),
+                next_progress: progress_interval(size),
+            };
+            while download.pending.len() < MAX_PENDING_REQUESTS && download.next_position < size {
+                let Some(stream_id) = self.allocate_stream_id() else {
+                    break;
+                };
+                if let Some(request) = download.request_next(stream_id) {
+                    self.send_file_request(request);
+                }
+            }
+            // One stream ID is enough to complete the file, a request at a time.
+            if download.pending.is_empty() {
                 self.fail_lazy_file(index, "clipboard file stream IDs are exhausted");
                 continue;
-            };
-            self.next_stream_id = stream_id.checked_add(1);
+            }
 
             let Some(offer) = self.offer.as_mut() else {
                 return;
             };
             offer.files[index].state = LazyFileState::Downloading;
-
             info!(name = %name, size, "downloading lazy clipboard file");
-            self.download = Some(LazyDownload {
-                file_index: index,
-                stream_id,
-                position: 0,
-                size,
-                file: handle,
-                last_activity: Instant::now(),
-                next_progress: progress_interval(size),
-            });
-            self.send_file_request(wire_index, stream_id, 0, size, clip_data_id);
+            self.download = Some(download);
             return;
         }
     }
 
     fn receive_lazy_contents(&mut self, stream_id: u32, data: &[u8], is_error: bool) {
-        enum Action {
-            Fail(String),
-            Complete { file_index: usize, size: u64 },
-            Continue { file_index: usize },
+        let Some(active) = self.download.as_mut() else {
+            debug!(stream_id, "ignoring an unsolicited file-contents response");
+            return;
+        };
+        if active.pending.iter().all(|request| request.stream_id != stream_id) {
+            debug!(stream_id, "ignoring a stale file-contents response");
+            return;
+        }
+        if is_error {
+            self.fail_lazy_download("remote file request failed");
+            return;
         }
 
-        let action = {
-            let Some(active) = self.download.as_mut() else {
-                debug!(stream_id, "ignoring an unsolicited file-contents response");
+        let next = match active.receive(stream_id, data) {
+            Ok(next) => next,
+            Err(reason) => {
+                self.fail_lazy_download(&reason);
                 return;
-            };
-            if active.stream_id != stream_id {
-                debug!(
-                    stream_id,
-                    expected = active.stream_id,
-                    "ignoring a stale file-contents response"
-                );
-                return;
-            }
-
-            active.last_activity = Instant::now();
-
-            if is_error {
-                Action::Fail("remote file request failed".to_owned())
-            } else {
-                let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                if data.is_empty() || active.position.saturating_add(data_len) > active.size {
-                    Action::Fail("remote file response has an invalid length".to_owned())
-                } else if let Err(error) = active.file.write_all(data) {
-                    Action::Fail(format!("cannot write placeholder: {error}"))
-                } else {
-                    active.position += data_len;
-
-                    if active.position >= active.size {
-                        if let Err(error) = active.file.flush() {
-                            Action::Fail(format!("cannot flush placeholder: {error}"))
-                        } else {
-                            Action::Complete {
-                                file_index: active.file_index,
-                                size: active.size,
-                            }
-                        }
-                    } else {
-                        if active.position >= active.next_progress {
-                            let percent = active.position.saturating_mul(100) / active.size;
-                            info!(
-                                file = %self
-                                    .offer
-                                    .as_ref()
-                                    .and_then(|offer| offer.files.get(active.file_index))
-                                    .map(|file| file.descriptor.name.as_str())
-                                    .unwrap_or("<unknown>"),
-                                percent,
-                                position = active.position,
-                                size = active.size,
-                                "lazy clipboard progress"
-                            );
-                            active.next_progress = active
-                                .position
-                                .saturating_add(progress_interval(active.size))
-                                .min(active.size);
-                        }
-                        Action::Continue {
-                            file_index: active.file_index,
-                        }
-                    }
-                }
             }
         };
+        let (file_index, received, size) = (active.file_index, active.received, active.size);
+        let reached_progress = active.next_progress <= received;
+        if reached_progress {
+            active.next_progress = received.saturating_add(progress_interval(size)).min(size);
+        }
+        let name = self
+            .offer
+            .as_ref()
+            .and_then(|offer| offer.files.get(file_index))
+            .map_or("<unknown>", |file| file.descriptor.name.as_str());
 
-        match action {
-            Action::Fail(reason) => self.fail_lazy_download(&reason),
-            Action::Complete { file_index, size } => {
-                let name = self
-                    .offer
-                    .as_ref()
-                    .and_then(|offer| offer.files.get(file_index))
-                    .map(|file| file.descriptor.name.clone())
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                self.download = None;
-                self.complete_lazy_file(file_index);
-                info!(name = %name, size, "downloaded lazy clipboard file");
-                self.advance_lazy_download();
-            }
-            Action::Continue { file_index } => {
-                let Some(offer) = self.offer.as_ref() else {
-                    return;
-                };
-                let Some(file) = offer.files.get(file_index) else {
-                    return;
-                };
-                let Ok(wire_index) = i32::try_from(file.wire_index) else {
-                    self.fail_lazy_download("remote file index is too large");
-                    return;
-                };
-                let Some(active) = self.download.as_ref() else {
-                    return;
-                };
-                let position = active.position;
-                let remaining = active.size - position;
-                let stream_id = active.stream_id;
-                let clip_data_id = offer.clip_data_id;
-                self.send_file_request(wire_index, stream_id, position, remaining, clip_data_id);
-            }
+        if received == size {
+            info!(%name, size, "downloaded lazy clipboard file");
+            self.download = None;
+            self.complete_lazy_file(file_index);
+            self.advance_lazy_download();
+            return;
+        }
+        if reached_progress {
+            let percent = received.saturating_mul(100) / size;
+            info!(file = %name, percent, received, size, "lazy clipboard progress");
+        }
+        if let Some(request) = next {
+            self.send_file_request(request);
         }
     }
 
-    fn send_file_request(
-        &self,
-        wire_index: i32,
-        stream_id: u32,
-        position: u64,
-        remaining: u64,
-        clip_data_id: Option<u32>,
-    ) {
-        let requested_size = u32::try_from(remaining.min(u64::from(MAX_FILE_CHUNK))).unwrap_or(MAX_FILE_CHUNK);
+    fn send_file_request(&self, request: FileContentsRequest) {
         self.proxy
-            .send_clipboard_message(ClipboardMessage::SendFileContentsRequest(FileContentsRequest {
-                stream_id,
-                index: wire_index,
-                flags: FileContentsFlags::RANGE,
-                position,
-                requested_size,
-                data_id: clip_data_id,
-            }));
+            .send_clipboard_message(ClipboardMessage::SendFileContentsRequest(request));
     }
 
     fn complete_lazy_file(&mut self, file_index: usize) {
@@ -1251,7 +1221,7 @@ impl Drop for MacClipboard {
 /// Forwards `CLIPRDR` callbacks from the session thread to [`MacClipboard`].
 #[derive(Debug)]
 pub struct MacCliprdrBackend {
-    events: Sender<BackendEvent>,
+    events: EventSender,
     temporary_directory: String,
 }
 
@@ -1345,7 +1315,7 @@ impl CliprdrBackend for MacCliprdrBackend {
 
 #[derive(Debug)]
 struct MacCliprdrBackendFactory {
-    events: Sender<BackendEvent>,
+    events: EventSender,
     temporary_directory: String,
 }
 
@@ -1356,6 +1326,36 @@ impl CliprdrBackendFactory for MacCliprdrBackendFactory {
             temporary_directory: self.temporary_directory.clone(),
         })
     }
+}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Queues events for [`MacClipboard::poll`] and tells the embedder about each.
+#[derive(Clone)]
+struct EventSender {
+    events: Sender<BackendEvent>,
+    waker: Option<Waker>,
+}
+
+impl EventSender {
+    fn send(&self, event: BackendEvent) -> Result<(), mpsc::SendError<BackendEvent>> {
+        self.events.send(event)?;
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for EventSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSender").finish_non_exhaustive()
+    }
+}
+
+fn event_channel(waker: Option<Waker>) -> (EventSender, Receiver<BackendEvent>) {
+    let (events, receiver) = mpsc::channel();
+    (EventSender { events, waker }, receiver)
 }
 
 #[derive(Debug)]
@@ -1438,12 +1438,85 @@ enum LazyFileState {
 #[derive(Debug)]
 struct LazyDownload {
     file_index: usize,
-    stream_id: u32,
-    position: u64,
+    wire_index: i32,
+    clip_data_id: Option<u32>,
+    /// INVARIANT: The ranges here, the ranges written, and everything from `next_position` on are disjoint and cover
+    /// the file.
+    pending: Vec<PendingRequest>,
+    /// Where the part of the file that was never requested starts.
+    next_position: u64,
+    /// How many bytes were written.
+    received: u64,
     size: u64,
     file: File,
     last_activity: Instant,
     next_progress: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingRequest {
+    stream_id: u32,
+    position: u64,
+    size: u32,
+}
+
+impl LazyDownload {
+    /// Requests the next part of the file, or returns `None` when all of it was requested.
+    fn request_next(&mut self, stream_id: u32) -> Option<FileContentsRequest> {
+        let remaining = self.size.checked_sub(self.next_position).filter(|size| *size != 0)?;
+        let size = u32::try_from(remaining.min(u64::from(MAX_FILE_CHUNK))).unwrap_or(MAX_FILE_CHUNK);
+        let position = self.next_position;
+        self.next_position += u64::from(size);
+        Some(self.request(PendingRequest {
+            stream_id,
+            position,
+            size,
+        }))
+    }
+
+    fn request(&mut self, request: PendingRequest) -> FileContentsRequest {
+        self.pending.push(request);
+        FileContentsRequest {
+            stream_id: request.stream_id,
+            index: self.wire_index,
+            flags: FileContentsFlags::RANGE,
+            position: request.position,
+            requested_size: request.size,
+            data_id: self.clip_data_id,
+        }
+    }
+
+    /// Writes the answer to a pending request and returns the request that follows it on the same stream ID.
+    fn receive(&mut self, stream_id: u32, data: &[u8]) -> Result<Option<FileContentsRequest>, String> {
+        let index = self
+            .pending
+            .iter()
+            .position(|request| request.stream_id == stream_id)
+            .ok_or_else(|| "remote file response has an unknown stream ID".to_owned())?;
+        let request = self.pending.swap_remove(index);
+        self.last_activity = Instant::now();
+
+        let missing = u32::try_from(data.len())
+            .ok()
+            .filter(|len| *len != 0)
+            .and_then(|len| request.size.checked_sub(len))
+            .ok_or_else(|| "remote file response has an invalid length".to_owned())?;
+        self.file
+            .write_all_at(data, request.position)
+            .map_err(|error| format!("cannot write placeholder: {error}"))?;
+        let written = u64::from(request.size - missing);
+        self.received += written;
+
+        // The server may return less than was asked for.
+        if missing != 0 {
+            return Ok(Some(self.request(PendingRequest {
+                stream_id,
+                position: request.position + written,
+                size: missing,
+            })));
+        }
+        Ok(self.request_next(stream_id))
+    }
 }
 
 struct LazyPresenterIvars {
@@ -2183,9 +2256,9 @@ pub mod test_support {
     use std::rc::Rc;
 
     use super::{
-        BackendEvent, ClipboardFormat, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy, FileContentsRequest,
-        FileDescriptor, HashMap, LazyFile, LazyFileState, LazyOffer, LockDataId, MacClipboard, Pasteboard, Path,
-        PathBuf, PhantomData, Receiver, VecDeque, mpsc, remove_presenters,
+        Arc, BackendEvent, ClipboardFormat, ClipboardGeneralCapabilityFlags, ClipboardMessageProxy, CliprdrBackend,
+        FileContentsRequest, FileDescriptor, HashMap, LazyFile, LazyFileState, LazyOffer, LockDataId, MacClipboard,
+        Pasteboard, Path, PathBuf, PhantomData, Receiver, VecDeque, event_channel, mpsc, remove_presenters,
     };
 
     #[derive(Default)]
@@ -2235,7 +2308,14 @@ pub mod test_support {
 
     impl ClipboardHarness {
         pub fn new(proxy: impl ClipboardMessageProxy + 'static) -> Self {
-            let (events_tx, events) = mpsc::channel();
+            Self::with_waker(proxy, || ())
+        }
+
+        pub fn with_waker(
+            proxy: impl ClipboardMessageProxy + 'static,
+            waker: impl Fn() + Send + Sync + 'static,
+        ) -> Self {
+            let (events_tx, events) = event_channel(Some(Arc::new(waker)));
             let pasteboard = Rc::new(RefCell::new(FakePasteboardState::default()));
             Self {
                 clipboard: MacClipboard {
@@ -2264,6 +2344,14 @@ pub mod test_support {
                 },
                 pasteboard,
             }
+        }
+
+        pub fn build_backend(&self) -> Box<dyn CliprdrBackend> {
+            self.clipboard.backend_factory().build_cliprdr_backend()
+        }
+
+        pub fn poll(&mut self) {
+            self.clipboard.poll();
         }
 
         pub fn set_download_root(&mut self, root: &Path) {
