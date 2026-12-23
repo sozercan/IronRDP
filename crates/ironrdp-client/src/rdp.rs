@@ -4078,8 +4078,21 @@ async fn bootstrap_udp_transport(
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 
-/// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
+/// Opens a TCP connection for a session, abandoning each resolved address after `attempt_timeout`.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let stream = connect_tcp_address(dest, attempt_timeout).await?;
+    // Input is many small writes. Nagle's algorithm holds each one until the server acknowledges the one before, which
+    // adds up to a round trip to every pointer move.
+    // UNTESTED: a test over loopback cannot tell, because acknowledgements arrive at once. Check the delay of pointer
+    // moves sent a few milliseconds apart over a link with a long round trip.
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "Unable to disable Nagle's algorithm");
+    }
+    Ok(stream)
+}
+
+/// Connects to `dest`, abandoning each resolved address after `attempt_timeout`.
+async fn connect_tcp_address(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
         return TcpStream::connect(dest).await;
     };
