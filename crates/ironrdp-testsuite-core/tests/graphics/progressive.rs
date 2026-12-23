@@ -510,6 +510,59 @@ fn a_reduce_extrapolate_tile_keeps_the_halves_of_the_inverse_dwt() {
 }
 
 #[test]
+fn a_reduce_extrapolate_tile_with_little_detail_matches_exact_arithmetic() {
+    // oracle: reference real_reduce_extrapolate_idwt (MS-RDPRFX §3.1.8.2.4 Figure 14 in exact arithmetic on the bands
+    // of MS-RDPEGFX §3.3.8.2.2) and the conversion of MS-RDPRFX §3.1.8.2.5 (Figure 15).
+    //
+    // A uniform tile holds nothing but one LL3 value, so each case moves one coefficient away from that, in the
+    // first and the last place of the detail bands and of LL3, in one component at a time.
+    let ll3 = band_layout()[9].offset;
+    let levels = [40i16, -25, 60];
+    let mut cases = vec![None];
+    for component in 0..3 {
+        for index in [0, ll3 - 1, ll3, 4095] {
+            cases.push(Some((component, index)));
+        }
+    }
+
+    for case in cases {
+        let mut tile = TileState::new();
+        tile.use_reduce_extrapolate = true;
+        for (coefficients, level) in tile.coefficients.iter_mut().zip(levels) {
+            coefficients[ll3..].fill(level);
+        }
+        if let Some((component, index)) = case {
+            tile.coefficients[component][index] += 16;
+        }
+        // Leftovers in the buffer show a pixel that isn't written.
+        let mut pixels = [0x55u8; TILE_RGBA_LEN];
+        tile.reconstruct_to_rgba(&mut pixels);
+
+        let [y, cb, cr] = [0, 1, 2].map(|component: usize| {
+            let coefficients: Vec<f64> = tile.coefficients[component].iter().copied().map(f64::from).collect();
+            real_reduce_extrapolate_idwt(&coefficients)
+        });
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let luma = y[index] + 128.0;
+            let expected = [
+                luma + 1.402525 * cr[index],
+                luma - 0.343730 * cb[index] - 0.714401 * cr[index],
+                luma + 1.769905 * cb[index],
+            ];
+            for (channel, expected) in pixel.iter().zip(expected) {
+                // Rounding to a whole level costs half a level, and the lifting steps round to a sixteenth.
+                let error = (f64::from(*channel) - expected.clamp(0.0, 255.0)).abs();
+                assert!(
+                    error < 1.0,
+                    "{case:?}, pixel {index}: got {channel}, expected {expected}"
+                );
+            }
+            assert_eq!(pixel[3], 0xFF, "{case:?}, pixel {index}: alpha");
+        }
+    }
+}
+
+#[test]
 fn a_full_contrast_tile_corner_survives_the_reduce_extrapolate_round_trip() {
     // oracle: spec MS-RDPRFX §3.1.8.1.5 (a quantization factor of 6 scales by 1)
     //

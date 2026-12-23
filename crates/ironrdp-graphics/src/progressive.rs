@@ -799,6 +799,19 @@ fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
 
+/// Returns the one sample value the reduce-extrapolate inverse DWT gives a component, when its coefficients show that
+/// it gives only one.
+///
+/// With no detail in any band each lifting step copies or averages its neighbours, so a uniform LL3 passes through.
+fn flat_level(coefficients: &[i16; COEFFICIENTS_PER_COMPONENT]) -> Option<i16> {
+    let (detail, ll3) = coefficients.split_at(ll3_offset(true));
+    let level = ll3[0];
+    // Folding over every coefficient, without an early exit, lets the checks vectorize.
+    let has_detail = detail.iter().fold(0, |any, coefficient| any | coefficient) != 0;
+    let varies = ll3.iter().fold(0, |any, coefficient| any | (coefficient ^ level)) != 0;
+    (!has_detail && !varies).then_some(level)
+}
+
 /// Clamp i32 to i16 range.
 #[expect(
     clippy::as_conversions,
@@ -1142,9 +1155,24 @@ impl TileState {
 
         // Inverse DWT.
         if self.use_reduce_extrapolate {
-            crate::dwt_extrapolate::decode(&mut y_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
-            crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
+            // Window backgrounds are flat in every component, and text on them usually is in Cb and Cr.
+            let levels = [&y_buf, &cb_buf, &cr_buf].map(flat_level);
+            if let [Some(y), Some(cb), Some(cr)] = levels {
+                let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
+                for pixel in pixels
+                    .chunks_exact_mut(TILE_BYTES_PER_PIXEL)
+                    .take(COEFFICIENTS_PER_COMPONENT)
+                {
+                    pixel.copy_from_slice(&[r, g, b, 0xFF]);
+                }
+                return;
+            }
+            for (buffer, level) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(levels) {
+                match level {
+                    Some(level) => buffer.fill(level),
+                    None => crate::dwt_extrapolate::decode(buffer, &mut temp),
+                }
+            }
         } else {
             // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
             // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
