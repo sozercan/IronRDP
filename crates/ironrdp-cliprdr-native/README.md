@@ -14,6 +14,9 @@ directions.
 - Local text (`CF_UNICODETEXT`) and images (`CF_DIB`/`CF_DIBV5`, converted
   to/from PNG by `ironrdp-cliprdr-format`) are advertised with delayed
   rendering. The pasteboard is read only when the remote asks for the data.
+- Text and images that a Mac application marks as concealed or transient, such as a password, are offered with
+  `ExcludeClipboardContentFromMonitorProcessing`. Windows can paste them but keeps them out of its clipboard history
+  and cloud clipboard.
 - Local files are offered with `FileGroupDescriptorW`. Directories are walked
   into relative paths, and remote `FileContents` requests are answered from the
   current list or from the snapshot taken when the remote locked the list.

@@ -161,6 +161,14 @@ impl ClipboardFormatName {
     /// progress dialog) instead of doing a plain synchronous IStream read.
     pub const PREFERRED_DROP_EFFECT: Self = Self::new_static("Preferred DropEffect");
 
+    /// Keeps all formats offered with it out of the Windows clipboard history and the cloud clipboard, whatever its
+    /// data is, see [Cloud Clipboard and Clipboard History Formats].
+    ///
+    /// Its name is longer than a short format name can be, so it only works with long format names.
+    ///
+    /// [Cloud Clipboard and Clipboard History Formats]: https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats#cloud-clipboard-and-clipboard-history-formats
+    pub const EXCLUDE_FROM_MONITORS: Self = Self::new_static("ExcludeClipboardContentFromMonitorProcessing");
+
     pub fn new(name: impl Into<Cow<'static, str>>) -> Self {
         Self(name.into())
     }
