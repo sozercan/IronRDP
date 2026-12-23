@@ -4168,6 +4168,13 @@ async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Resul
         // The connection still works; only a silent failure takes longer to notice.
         warn!(%error, "Unable to enable TCP keepalive");
     }
+    // Input is many small writes. Nagle's algorithm holds each one until the server acknowledges the one before, which
+    // adds up to a round trip to every pointer move.
+    // UNTESTED: a test over loopback cannot tell, because acknowledgements arrive at once. Check the delay of pointer
+    // moves sent a few milliseconds apart over a link with a long round trip.
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "Unable to disable Nagle's algorithm");
+    }
     Ok(stream)
 }
 
