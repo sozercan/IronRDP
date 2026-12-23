@@ -206,6 +206,28 @@ fn new_notification_icon_with_balloon_tooltip() {
     assert_round_trip(&bytes, &expected);
 }
 
+// oracle: Windows 11 sends flags outside MS-RDPERP §2.2.1.3.2.2.2, as `Shell_NotifyIcon` got them
+#[test]
+fn notification_icon_keeps_the_info_flags_of_the_application() {
+    let order = WindowingOrder::NotifyIcon(NotifyIconOrder {
+        window_id: 0x42,
+        notify_icon_id: 7,
+        is_new: false,
+        state: Some(Box::new(NotifyIconState {
+            info_tip: Some(NotifyIconInfoTip {
+                timeout: 10_000,
+                info_flags: 0x84, // NIIF_RESPECT_QUIET_TIME | NIIF_USER
+                text: "T".to_owned(),
+                title: "U".to_owned(),
+            }),
+            ..NotifyIconState::default()
+        })),
+    });
+
+    let bytes = encode_vec(&order).unwrap();
+    assert_eq!(decode::<WindowingOrder>(&bytes).unwrap(), order);
+}
+
 // oracle: spec MS-RDPERP §2.2.1.3.3.2.1
 #[test]
 fn actively_monitored_desktop_with_active_window_and_z_order() {
@@ -356,15 +378,6 @@ fn window_state_order_with_the_remaining_optional_fields() {
 })]
 #[case::state_2(NotifyIconState {
     state: Some(2),
-    ..NotifyIconState::default()
-})]
-#[case::info_flags_0x04(NotifyIconState {
-    info_tip: Some(NotifyIconInfoTip {
-        timeout: 0,
-        info_flags: 0x04,
-        text: String::new(),
-        title: String::new(),
-    }),
     ..NotifyIconState::default()
 })]
 fn notification_icon_values_the_decoder_rejects_are_not_encoded(#[case] state: NotifyIconState) {
