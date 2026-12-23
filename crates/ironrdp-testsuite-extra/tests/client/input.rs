@@ -281,6 +281,61 @@ fn connection_with_devices(
     (connection, channel_name)
 }
 
+#[derive(Debug)]
+struct DeferringBackend(std::sync::mpsc::Receiver<Vec<u8>>);
+
+ironrdp_core::impl_as_any!(DeferringBackend);
+
+impl ironrdp_rdpdr::RdpdrBackend for DeferringBackend {
+    fn poll_deferred_messages(&mut self) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        Ok(self.0.try_iter().map(ironrdp_svc::SvcMessage::from).collect())
+    }
+
+    fn handle_server_device_announce_response(
+        &mut self,
+        _: ironrdp_rdpdr::pdu::efs::ServerDeviceAnnounceResponse,
+    ) -> ironrdp_pdu::PduResult<()> {
+        unreachable!("the server sends nothing")
+    }
+
+    fn handle_scard_call(
+        &mut self,
+        _: ironrdp_rdpdr::pdu::efs::DeviceControlRequest<ironrdp_rdpdr::pdu::esc::ScardIoCtlCode>,
+        _: ironrdp_rdpdr::pdu::esc::ScardCall,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        unreachable!("the server sends nothing")
+    }
+
+    fn handle_drive_io_request(
+        &mut self,
+        _: ironrdp_rdpdr::pdu::efs::ServerDriveIoRequest,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        unreachable!("the server sends nothing")
+    }
+}
+
+// oracle: mutant leaving an announced completion until the timer that polls the backend.
+#[tokio::test(start_paused = true)]
+async fn an_announced_device_completion_leaves_at_once() {
+    let (completions, receiver) = std::sync::mpsc::channel();
+    let (connection, _) = connection_with_devices(Box::new(DeferringBackend(receiver)));
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture_with(connection, 4096, 1, channel, close);
+    let mut cx = Context::from_waker(Waker::noop());
+    // The timer ticks at once the first time, which must not hide a missing wake.
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+
+    completions.send(b"done".to_vec()).unwrap();
+    live.sender.notify_rdpdr_completion();
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    let mut sent = Vec::new();
+    assert!(core::pin::pin!(live.peer.read_buf(&mut sent)).poll(&mut cx).is_ready());
+    let pdus = split_pdus(&sent);
+    assert_eq!(pdus.len(), 1);
+    assert!(pdus[0].as_ref().unwrap().ends_with(b"done"));
+}
+
 // oracle: mutant gating both reads while a sender holds the last permit.
 #[tokio::test(start_paused = true)]
 async fn an_input_reservation_cannot_block_idle_transports() {

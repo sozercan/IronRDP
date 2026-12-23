@@ -916,6 +916,8 @@ pub const RDP_INPUT_EVENT_QUEUE_CAPACITY: usize = 128;
 #[derive(Debug, Default)]
 struct SessionStatus {
     auto_reconnect_cookie_available: AtomicBool,
+    #[cfg(feature = "rdpdr")]
+    rdpdr_completion: tokio::sync::Notify,
     last_user_input_sent: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -1088,6 +1090,16 @@ impl RdpInputSender {
     #[cfg(feature = "clipboard")]
     pub fn send_clipboard(&self, message: ClipboardMessage) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Clipboard(message))
+    }
+
+    /// Tells the session that a device redirection backend has deferred completions to send.
+    ///
+    /// The session then calls [`poll_deferred_messages`] at once, instead of when its timer next fires.
+    ///
+    /// [`poll_deferred_messages`]: ironrdp_rdpdr::backend::RdpdrBackend::poll_deferred_messages
+    #[cfg(feature = "rdpdr")]
+    pub fn notify_rdpdr_completion(&self) {
+        self.session_status.rdpdr_completion.notify_one();
     }
 
     /// Enqueues a USB redirection event independently of ordinary bounded input.
@@ -6195,7 +6207,10 @@ async fn active_session(
         };
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
-            rdpdr_deferred_interval.tick().await;
+            tokio::select! {
+                _ = rdpdr_deferred_interval.tick() => {}
+                () = session_status.rdpdr_completion.notified() => {}
+            }
             #[cfg(not(feature = "rdpdr"))]
             core::future::pending::<()>().await;
         };
