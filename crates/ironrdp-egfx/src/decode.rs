@@ -265,14 +265,22 @@ impl Yuv420Frame {
     ///
     /// The region is clipped to the picture, and an empty one converts to nothing.
     pub fn region_to_rgba(&self, region: &ExclusiveRectangle) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.region_to_rgba_into(region, &mut rgba);
+        rgba
+    }
+
+    /// Converts like [`Yuv420Frame::region_to_rgba`], into `rgba` so that its allocation can serve the next picture.
+    pub fn region_to_rgba_into(&self, region: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
         let right = usize::from(region.right.min(self.width));
         let bottom = usize::from(region.bottom.min(self.height));
         let (left, top) = (usize::from(region.left), usize::from(region.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            rgba.clear();
+            return;
         }
         let width = right - left;
-        let mut rgba = vec![0; width * (bottom - top) * 4];
+        rgba.resize(width * (bottom - top) * 4, 0);
         // Expand chroma once for each pair of rows, then convert three contiguous planes.
         // An odd left edge starts on the second pixel sharing the first sample.
         let offset = left % 2;
@@ -290,7 +298,6 @@ impl Yuv420Frame {
             let line = row * self.luma_stride;
             crate::avc444::convert_row(&self.y[line + left..line + right], &cb[offset..], &cr[offset..], out);
         }
-        rgba
     }
 
     /// The bytes the planes hold.

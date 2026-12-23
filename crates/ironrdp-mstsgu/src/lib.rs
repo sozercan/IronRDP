@@ -2,6 +2,8 @@
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
 #[cfg(test)]
+use md5 as _;
+#[cfg(test)]
 use tokio_native_tls as _;
 // Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
 #[cfg(feature = "smartcard")]
@@ -11,6 +13,8 @@ use time as _;
 
 #[macro_use]
 mod macros;
+
+mod channel_binding;
 
 #[doc(hidden)]
 pub mod http_auth;
@@ -57,6 +61,13 @@ pub use self::udp::{
     AaSynData, AaSynDataResp, ConnectPkt, ConnectPktResp, DataPkt, DiscPkt, GwUdpOffer, MAX_CONNECT_REQ_FRAGMENT_SIZE,
     UdpCorrelationInfo, UdpPacketHeader, UdpPktType, encode_connect_request, fragment_connect_pkt,
 };
+
+/// Size of the largest packet the tunnel task sends after setup.
+const MAX_SENT_PACKET_SIZE: usize = 8192;
+
+/// Data that fits one HTTP_DATA_PACKET.
+const MAX_SENT_DATA_SIZE: usize =
+    MAX_SENT_PACKET_SIZE - (2 /* packetType */ + 2 /* reserved */ + 4 /* packetLength */ + 2/* cbDataLen */);
 
 /// Smart-card credentials used for HTTP Negotiate Kerberos PKINIT authentication.
 ///
@@ -112,6 +123,14 @@ pub struct GwConnectTarget {
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
     /// The implementation of the NTLM and Negotiate security packages that authenticate to the gateway.
     pub sspi_backend: GwSspiBackend,
+    /// Whether HTTP NTLM and Negotiate authentication carries the channel binding of the gateway's TLS certificate.
+    ///
+    /// Set it to `true` unless a proxy terminates TLS with its own certificate in front of the gateway.
+    /// The binding then names the proxy's certificate, and a gateway that checks bindings refuses the sign-in.
+    /// Without a binding, a gateway that requires one refuses the sign-in, and one that does not can no longer detect a
+    /// relayed sign-in.
+    /// RPC over HTTP never sends a binding.
+    pub send_channel_binding: bool,
 
     pub server: String,
 }
@@ -525,7 +544,7 @@ impl GwClient {
             let mut reauthentication: Option<ReauthenticationFuture> = None;
 
             loop {
-                let mut wsbuf = [0u8; 8192];
+                let mut wsbuf = [0u8; MAX_SENT_PACKET_SIZE];
 
                 tokio::select!(
                     result = async {
@@ -1032,10 +1051,12 @@ impl AsyncWrite for GwClient {
 
         match self.tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
-                if self.tx.send_item(Bytes::from(buf.to_vec())).is_err() {
+                // The caller writes the rest with its next calls.
+                let chunk = &buf[..buf.len().min(MAX_SENT_DATA_SIZE)];
+                if self.tx.send_item(Bytes::copy_from_slice(chunk)).is_err() {
                     return Poll::Ready(Err(io::Error::other("Sender closed")));
                 }
-                return Poll::Ready(Ok(buf.len()));
+                return Poll::Ready(Ok(chunk.len()));
             }
             Poll::Ready(Err(err)) => {
                 return Poll::Ready(Err(io::Error::other(err)));

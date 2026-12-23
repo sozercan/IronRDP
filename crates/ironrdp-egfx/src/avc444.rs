@@ -191,14 +191,22 @@ impl Yuv444Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self, rect: &ExclusiveRectangle) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.to_rgba_into(rect, &mut rgba);
+        rgba
+    }
+
+    /// Converts like [`Self::to_rgba`], into `rgba` so that its allocation can serve the next picture.
+    pub fn to_rgba_into(&self, rect: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
         let right = usize::from(rect.right.min(self.width));
         let bottom = usize::from(rect.bottom.min(self.height));
         let (left, top) = (usize::from(rect.left), usize::from(rect.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            rgba.clear();
+            return;
         }
         let width = right - left;
-        let mut rgba = vec![0; width * (bottom - top) * 4];
+        rgba.resize(width * (bottom - top) * 4, 0);
         // Filter whole chroma pairs, even when the rectangle cuts through one.
         // INVARIANT: the planes are padded to even dimensions, so both columns
         // and the row below every even row are present.
@@ -223,7 +231,6 @@ impl Yuv444Frame {
                 );
             }
         }
-        rgba
     }
 
     /// Splits the picture into its main and auxiliary views.
