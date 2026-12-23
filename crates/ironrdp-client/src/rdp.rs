@@ -91,6 +91,7 @@ use ironrdp_rdpewa::{RdpewaClient, RdpewaClientListener};
 #[cfg(all(windows, feature = "webauthn"))]
 use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 
+use crate::bulk_frames::BulkFrames;
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
@@ -908,6 +909,8 @@ pub const RDP_INPUT_EVENT_QUEUE_CAPACITY: usize = 128;
 #[derive(Debug, Default)]
 struct SessionStatus {
     auto_reconnect_cookie_available: AtomicBool,
+    #[cfg(feature = "rdpdr")]
+    rdpdr_completion: tokio::sync::Notify,
     last_user_input_sent: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -1102,6 +1105,17 @@ impl RdpInputSender {
     #[cfg(feature = "clipboard")]
     pub fn send_clipboard(&self, message: ClipboardMessage) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Clipboard(message))
+    }
+
+    /// Tells the session that a device redirection backend has deferred completions to send.
+    ///
+    /// The session then calls [`poll_deferred_messages`] at once, instead of on the timer it otherwise uses while the
+    /// backend reports that it may defer messages.
+    ///
+    /// [`poll_deferred_messages`]: ironrdp_rdpdr::backend::RdpdrBackend::poll_deferred_messages
+    #[cfg(feature = "rdpdr")]
+    pub fn notify_rdpdr_completion(&self) {
+        self.session_status.rdpdr_completion.notify_one();
     }
 
     /// Enqueues a USB redirection event independently of ordinary bounded input.
@@ -5821,6 +5835,27 @@ fn synchronize_rail_desktop(
     route.encode(active_stage, messages.into())
 }
 
+/// Returns the static channels whose large frames other traffic may overtake.
+fn bulk_channels(connection: &ConnectionResult) -> Vec<u16> {
+    // Standard RDP security encrypts with a key stream, so its frames have to leave in the order they were encrypted.
+    if connection.selected_protocol.is_standard_rdp_security() {
+        return Vec::new();
+    }
+    #[cfg(feature = "clipboard")]
+    let clipboard = connection
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_cliprdr::CliprdrClient>();
+    #[cfg(not(feature = "clipboard"))]
+    let clipboard = None;
+    #[cfg(feature = "rdpdr")]
+    let devices = connection
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_rdpdr::Rdpdr>();
+    #[cfg(not(feature = "rdpdr"))]
+    let devices = None;
+    [clipboard, devices].into_iter().flatten().collect()
+}
+
 /// Whether an idle session has to wake up for messages that the device redirection backend completes later.
 #[cfg(feature = "rdpdr")]
 fn rdpdr_may_defer_messages(active_stage: &mut ActiveStage) -> bool {
@@ -6207,6 +6242,8 @@ async fn active_session(
     #[cfg(feature = "rdsext")]
     let mut pending_layout = crate::rdsext::PendingLayout::default();
 
+    let mut bulk_frames = BulkFrames::new(bulk_channels(&connection_result));
+
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
 
@@ -6356,7 +6393,10 @@ async fn active_session(
         let rdpdr_deferred = async {
             #[cfg(feature = "rdpdr")]
             if polls_rdpdr {
-                rdpdr_deferred_interval.tick().await;
+                tokio::select! {
+                    _ = rdpdr_deferred_interval.tick() => {}
+                    () = session_status.rdpdr_completion.notified() => {}
+                }
                 return;
             }
             core::future::pending::<()>().await;
@@ -6458,6 +6498,9 @@ async fn active_session(
             // Hold a full input queue across the deadline and check for the timed output.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
+            // Nothing is written after ShutdownRequest, so waiting for room would never end.
+            let bulk_has_room = graceful_shutdown_sent || !bulk_frames.is_full();
+            let write_bulk = !bulk_frames.is_empty() && !graceful_shutdown_sent && input_event_receiver.is_empty();
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -6497,7 +6540,7 @@ async fn active_session(
                         ActiveSessionIteration::with_outputs(batch, outputs)
                     }
                 }
-                frame = reader.read_pdu(), if can_read && !defer_read => {
+                frame = reader.read_pdu(), if can_read && !defer_read && bulk_has_room => {
                     received_from_server = true;
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
@@ -7117,6 +7160,10 @@ async fn active_session(
                     // Due video pictures are composited below.
                     ActiveSessionIteration::outputs(Vec::new())
                 }
+                () = core::future::ready(()), if write_bulk => {
+                    // The next piece of a deferred frame is written below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
                 _ = sleep_until_deadline(media_deadline) => {
                     // Due media pictures and notifications are handled below.
                     ActiveSessionIteration::outputs(Vec::new())
@@ -7414,6 +7461,9 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
+                    let Some(frame) = bulk_frames.defer(frame) else {
+                        continue;
+                    };
                     let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
@@ -8022,6 +8072,27 @@ async fn active_session(
             }
         }
 
+        // Queued input goes ahead of the next piece, and nothing may follow ShutdownRequest.
+        if graceful_shutdown_sent {
+            bulk_frames.keep_first();
+        } else if input_event_receiver.is_empty()
+            && let Some(piece) = bulk_frames.next_piece()
+        {
+            let length = piece.len();
+            let Some(result) = cancelable_operation(writer.write_all(piece), close_receiver).await else {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            };
+            if let Err(error) = result {
+                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                    "write response",
+                    error
+                )));
+            }
+            bulk_frames.advance(length);
+        }
+
         let current_rdpei_input_state = active_stage.rdpei_input_state();
         if rdpei_input_state != Some(current_rdpei_input_state) {
             rdpei_input_state = Some(current_rdpei_input_state);
@@ -8172,7 +8243,8 @@ fn process_clipboard_message(
 /// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
 #[cfg(all(feature = "__test", feature = "udp"))]
 #[doc(hidden)]
-pub async fn __test_active_session(
+pub fn __test_active_session(
+    sender: &RdpInputSender,
     connection: ConnectionResult,
     tcp: tokio::io::DuplexStream,
     udp: ironrdp_rdpeudp_tokio::UdpTransport,
@@ -8180,38 +8252,41 @@ pub async fn __test_active_session(
     mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     mut close: watch::Receiver<bool>,
     output: crate::output_channel::OutputEventSender,
-) -> SessionResult<bool> {
-    let (_graceful, mut graceful) = watch::channel(false);
-    let tunnel = UdpTunnel {
-        transport: Some(udp),
-        ..Default::default()
-    };
-    Box::pin(active_session(
-        UpgradedFramed::new(Box::new(tcp)),
-        connection,
-        tunnel,
-        None,
-        &output,
-        true,
-        &mut input,
-        &mut channel,
-        &mut close,
-        &mut graceful,
-        Some(Duration::from_millis(5)),
-        None,
-        &mut None,
-        &mut 0,
-        &SessionStatus::default(),
-        #[cfg(feature = "telemetry")]
-        Instant::now(),
-    ))
-    .await
-    .map(|exit| {
-        matches!(
-            exit,
-            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
-        )
-    })
+) -> impl Future<Output = SessionResult<bool>> + use<> {
+    let session_status = Arc::clone(&sender.session_status);
+    async move {
+        let (_graceful, mut graceful) = watch::channel(false);
+        let tunnel = UdpTunnel {
+            transport: Some(udp),
+            ..Default::default()
+        };
+        Box::pin(active_session(
+            UpgradedFramed::new(Box::new(tcp)),
+            connection,
+            tunnel,
+            None,
+            &output,
+            true,
+            &mut input,
+            &mut channel,
+            &mut close,
+            &mut graceful,
+            Some(Duration::from_millis(5)),
+            None,
+            &mut None,
+            &mut 0,
+            &session_status,
+            #[cfg(feature = "telemetry")]
+            Instant::now(),
+        ))
+        .await
+        .map(|exit| {
+            matches!(
+                exit,
+                RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+            )
+        })
+    }
 }
 
 #[cfg(feature = "__test")]

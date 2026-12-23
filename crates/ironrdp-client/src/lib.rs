@@ -39,6 +39,7 @@ pub mod avd_nano_side;
     )
 )]
 mod background_graphics;
+mod bulk_frames;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(feature = "cloud")]
