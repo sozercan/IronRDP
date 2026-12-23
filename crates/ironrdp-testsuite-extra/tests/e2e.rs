@@ -11280,6 +11280,57 @@ async fn client_requested_shutdown_does_not_auto_reconnect() {
     );
 }
 
+// oracle: mutant giving up on the embedder's answer after a fixed time instead of the configured one.
+#[tokio::test]
+async fn auto_reconnect_waits_for_a_decision_as_long_as_configured() {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    with_auto_reconnect_server(false, async |address, _, _display_tx| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let config = shutdown_test_client_config(listener.local_addr().unwrap(), USERNAME, PASSWORD, false);
+        let proxy = tokio::task::spawn_local(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(address).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx)
+            .with_auto_reconnect(1)
+            .with_auto_reconnect_decision_timeout(Duration::from_millis(500));
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+
+        // The default is 30 seconds.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut unanswered = None;
+            loop {
+                match output_rx.recv().await.expect("the client is running") {
+                    RdpOutputEvent::Connected => {
+                        while !input.auto_reconnect_cookie_available() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        proxy.abort();
+                    }
+                    RdpOutputEvent::AutoReconnecting { response, .. } => {
+                        unanswered = Some(response);
+                    }
+                    RdpOutputEvent::Terminated(result) => {
+                        assert!(result.is_err(), "a lost connection was reported as graceful");
+                        assert!(unanswered.is_some(), "the client ended without asking");
+                        break;
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => panic!("the client failed to connect: {error:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the client stops waiting for the decision");
+        client_task.await.unwrap();
+    })
+    .await;
+}
+
 // oracle: A caller-supplied tunnel is the only route to the configured destination, even if the tunnel fails.
 #[tokio::test]
 async fn direct_stream_factory_failure_never_dials_the_destination() {
