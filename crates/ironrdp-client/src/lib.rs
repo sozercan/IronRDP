@@ -31,6 +31,7 @@ pub mod avd_nano;
 mod avd_nano;
 #[cfg(feature = "nano-side")]
 pub mod avd_nano_side;
+mod bulk_frames;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(feature = "cloud")]

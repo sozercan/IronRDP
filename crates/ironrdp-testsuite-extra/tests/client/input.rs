@@ -1,6 +1,7 @@
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
+use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_rdpeudp_tokio::{TunnelMessage, UdpTransport};
@@ -26,6 +27,7 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
 struct Fixture {
     sender: RdpInputSender,
     peer: DuplexStream,
+    _events: OutputEventReceiver,
     datagram: mpsc::Sender<TunnelMessage>,
     session: Pin<Box<dyn Future<Output = ironrdp_session::SessionResult<bool>>>>,
     _out: mpsc::Receiver<TunnelMessage>,
@@ -37,25 +39,246 @@ fn fixture(
     channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     close: watch::Receiver<bool>,
 ) -> Fixture {
+    fixture_with(connection(), stream_capacity, input_capacity, channel, close)
+}
+
+fn fixture_with(
+    connection: ironrdp_connector::ConnectionResult,
+    stream_capacity: usize,
+    input_capacity: usize,
+    channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    close: watch::Receiver<bool>,
+) -> Fixture {
     let (sender, input) = RdpInputSender::channel(input_capacity);
     let (tcp, peer) = tokio::io::duplex(stream_capacity);
     let (datagram, rx) = mpsc::channel(1);
     let (tx, out) = mpsc::channel(1);
+    let (output, events) = output_channel(8);
     let session = ironrdp_client::rdp::__test_active_session(
-        connection(),
+        &sender,
+        connection,
         tcp,
         UdpTransport::from_channels(rx, tx),
         input,
         channel,
         close,
+        output,
     );
     Fixture {
         sender,
         peer,
+        _events: events,
         datagram,
         session: Box::pin(session),
         _out: out,
     }
+}
+
+/// Splits what the client sent into fast-path input and the static channel data of each PDU.
+fn split_pdus(mut sent: &[u8]) -> Vec<Result<Vec<u8>, Vec<u8>>> {
+    use ironrdp_core::decode;
+    use ironrdp_pdu::mcs::McsMessage;
+    use ironrdp_pdu::x224::X224;
+
+    let mut pdus = Vec::new();
+    while let Some(info) = ironrdp_pdu::find_size(sent).unwrap() {
+        let (pdu, rest) = sent.split_at(info.length);
+        sent = rest;
+        pdus.push(match info.action {
+            ironrdp_pdu::Action::FastPath => Err(pdu.to_vec()),
+            ironrdp_pdu::Action::X224 => {
+                let X224(McsMessage::SendDataRequest(request)) = decode::<X224<McsMessage<'_>>>(pdu).unwrap() else {
+                    panic!("expected channel data");
+                };
+                assert_eq!(request.channel_id, RDPDR_CHANNEL);
+                Ok(request.user_data.to_vec())
+            }
+        });
+    }
+    assert!(sent.is_empty(), "a PDU was cut short");
+    pdus
+}
+
+const RDPDR_CHANNEL: u16 = 1004;
+
+// oracle: spec MS-RDPBCGR §3.1.5.2.1 (the chunks of a message follow each other on their channel, which says nothing of
+// other traffic) and §5.3.6.1 (standard security updates its keys by the count of packets sent, so those keep their
+// order).
+#[rstest::rstest]
+#[case::tls(ironrdp_pdu::nego::SecurityProtocol::SSL, true)]
+#[case::standard_security(ironrdp_pdu::nego::SecurityProtocol::empty(), false)]
+#[tokio::test(start_paused = true)]
+async fn a_key_overtakes_a_large_drive_reply(
+    #[case] selected_protocol: ironrdp_pdu::nego::SecurityProtocol,
+    #[case] overtakes: bool,
+) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
+
+    let (mut connection, channel_name) = connection_with_devices(Box::new(ironrdp_rdpdr::NoopRdpdrBackend));
+    connection.selected_protocol = selected_protocol;
+
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture_with(connection, 4096, 4, channel, close);
+    let mut cx = Context::from_waker(Waker::noop());
+    let send = |data: &[u8]| {
+        let channel_name = channel_name.clone();
+        let data = data.to_vec();
+        live.sender
+            .try_send(RdpInputEvent::SendStaticChannelData { channel_name, data })
+            .unwrap();
+    };
+    let large: Vec<u8> = (0..200_000u32).map(|at| u8::try_from(at % 251).unwrap()).collect();
+    let small = b"after";
+    send(&large);
+    send(small);
+    // The first write blocks on the stream, with the key behind it.
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    let key = FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e);
+    live.sender
+        .try_send(RdpInputEvent::FastPath([key].into_iter().collect()))
+        .unwrap();
+
+    let mut sent = Vec::new();
+    loop {
+        // Tokio only lets a task do so much between two yields.
+        tokio::task::yield_now().await;
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+        match core::pin::pin!(live.peer.read_buf(&mut sent)).poll(&mut cx) {
+            Poll::Ready(read) => assert_ne!(read.unwrap(), 0),
+            Poll::Pending => break,
+        }
+    }
+
+    let pdus = split_pdus(&sent);
+    let expected_key = ironrdp_core::encode_vec(&FastPathInput::new(vec![key]).unwrap()).unwrap();
+    let key_index = pdus
+        .iter()
+        .position(|pdu| pdu.as_ref() == Err(&expected_key))
+        .expect("key");
+    let before: usize = pdus[..key_index].iter().flatten().map(Vec::len).sum();
+    if overtakes {
+        assert!(before < 20_000, "{before} bytes went ahead of the key");
+    } else {
+        assert!(large.len() < before, "the key went ahead after {before} bytes");
+    }
+
+    // Each chunk starts with the length of its whole message and flags for its first and last chunk.
+    let mut messages = Vec::new();
+    let mut message = Vec::new();
+    for chunk in pdus.iter().flatten() {
+        let (header, data) = chunk.split_at(8);
+        let length = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(header[4..].try_into().unwrap());
+        assert_eq!(flags & 1 != 0, message.is_empty());
+        message.extend_from_slice(data);
+        if flags & 2 != 0 {
+            assert_eq!(usize::try_from(length).unwrap(), message.len());
+            messages.push(core::mem::take(&mut message));
+        }
+    }
+    assert!(messages == [large, small.to_vec()]);
+}
+
+// oracle: spec MS-RDPBCGR §3.1.5.2.1 (only the chunks of one channel follow each other). A request that waits for the
+// replies of another channel can time out on a slow link.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test(start_paused = true)]
+async fn a_small_clipboard_request_overtakes_a_large_drive_reply() {
+    use ironrdp_cliprdr::CliprdrClient;
+    use ironrdp_cliprdr_native::StubClipboard;
+    use ironrdp_svc::SvcProcessor as _;
+
+    let (mut connection, devices) = connection_with_devices(Box::new(ironrdp_rdpdr::NoopRdpdrBackend));
+    let backend = StubClipboard::new().backend_factory().build_cliprdr_backend();
+    let cliprdr = CliprdrClient::new(backend);
+    let clipboard = cliprdr.channel_name();
+    connection.static_channels.insert(cliprdr);
+    connection
+        .static_channels
+        .attach_channel_id(core::any::TypeId::of::<CliprdrClient>(), RDPDR_CHANNEL + 1);
+
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture_with(connection, 1024 * 1024, 4, channel, close);
+    let request = b"clipboard request";
+    for (channel_name, data) in [(devices, vec![0; 200_000]), (clipboard, request.to_vec())] {
+        live.sender
+            .try_send(RdpInputEvent::SendStaticChannelData { channel_name, data })
+            .unwrap();
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut sent = Vec::new();
+    while sent.len() < 200_000 {
+        tokio::task::yield_now().await;
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+        assert!(core::pin::pin!(live.peer.read_buf(&mut sent)).poll(&mut cx).is_ready());
+    }
+    let before = sent
+        .windows(request.len())
+        .position(|window| window == request)
+        .expect("the request was sent");
+    assert!(before < 20_000, "{before} bytes went ahead of the request");
+}
+
+// oracle: mutant reading on while replies pile up, which lets a server with many outstanding reads exhaust memory.
+#[tokio::test(start_paused = true)]
+async fn the_server_waits_while_large_replies_pile_up() {
+    const STREAM: usize = 10_000 * POINTER.len();
+    const REPLY: usize = 3 * 1024 * 1024;
+    /// Below what the session lets pile up, and above what one reply leaves to write.
+    const ROOM: usize = 5 * 1024 * 1024;
+
+    let (connection, channel_name) = connection_with_devices(Box::new(ironrdp_rdpdr::NoopRdpdrBackend));
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture_with(connection, STREAM, 4, channel, close);
+    for _ in 0..3 {
+        live.sender
+            .try_send(RdpInputEvent::SendStaticChannelData {
+                channel_name: channel_name.clone(),
+                data: vec![0; REPLY],
+            })
+            .unwrap();
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(live.session.as_mut().poll(&mut cx).is_pending());
+    // Once the stream is full, it takes more only after the session read some of it.
+    let pointers = POINTER.repeat(STREAM / POINTER.len());
+    live.peer.write_all(&pointers).await.unwrap();
+
+    let mut received = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        tokio::task::yield_now().await;
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+        if Pin::new(&mut live.peer).poll_write(&mut cx, &POINTER).is_ready() {
+            break;
+        }
+        match core::pin::pin!(live.peer.read(&mut buffer)).poll(&mut cx) {
+            Poll::Ready(read) => received += read.unwrap(),
+            Poll::Pending => panic!("the session stopped after {received} bytes"),
+        }
+    }
+    assert!(3 * REPLY - ROOM < received, "read on after {received} bytes");
+    assert!(received < 3 * REPLY, "waited for every reply");
+}
+
+/// Connects `backend` to the static channel of redirected devices.
+fn connection_with_devices(
+    backend: Box<dyn ironrdp_rdpdr::RdpdrBackend>,
+) -> (ironrdp_connector::ConnectionResult, ironrdp_pdu::gcc::ChannelName) {
+    use ironrdp_rdpdr::Rdpdr;
+    use ironrdp_svc::SvcProcessor as _;
+
+    let mut connection = connection();
+    let rdpdr = Rdpdr::new(backend, String::new());
+    let channel_name = rdpdr.channel_name();
+    connection.static_channels.insert(rdpdr);
+    connection
+        .static_channels
+        .attach_channel_id(core::any::TypeId::of::<Rdpdr>(), RDPDR_CHANNEL);
+    (connection, channel_name)
 }
 
 // oracle: mutant gating both reads while a sender holds the last permit.

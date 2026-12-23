@@ -91,6 +91,7 @@ use ironrdp_rdpewa::{RdpewaClient, RdpewaClientListener};
 #[cfg(all(windows, feature = "webauthn"))]
 use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 
+use crate::bulk_frames::BulkFrames;
 use crate::config::{Config, RDCleanPathConfig, Transport};
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
@@ -5677,6 +5678,27 @@ fn synchronize_rail_desktop(
     route.encode(active_stage, messages.into())
 }
 
+/// Returns the static channels whose large frames other traffic may overtake.
+fn bulk_channels(connection: &ConnectionResult) -> Vec<u16> {
+    // Standard RDP security encrypts with a key stream, so its frames have to leave in the order they were encrypted.
+    if connection.selected_protocol.is_standard_rdp_security() {
+        return Vec::new();
+    }
+    #[cfg(feature = "clipboard")]
+    let clipboard = connection
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_cliprdr::CliprdrClient>();
+    #[cfg(not(feature = "clipboard"))]
+    let clipboard = None;
+    #[cfg(feature = "rdpdr")]
+    let devices = connection
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_rdpdr::Rdpdr>();
+    #[cfg(not(feature = "rdpdr"))]
+    let devices = None;
+    [clipboard, devices].into_iter().flatten().collect()
+}
+
 #[cfg(feature = "rdpdr")]
 fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
     let Some((messages, route)) =
@@ -6033,6 +6055,8 @@ async fn active_session(
     #[cfg(feature = "rdsext")]
     let mut pending_layout = crate::rdsext::PendingLayout::default();
 
+    let mut bulk_frames = BulkFrames::new(bulk_channels(&connection_result));
+
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
 
@@ -6258,6 +6282,9 @@ async fn active_session(
             // Hold a full input queue across the deadline and check for the timed output.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
+            // Nothing is written after ShutdownRequest, so waiting for room would never end.
+            let bulk_has_room = graceful_shutdown_sent || !bulk_frames.is_full();
+            let write_bulk = !bulk_frames.is_empty() && !graceful_shutdown_sent && input_event_receiver.is_empty();
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -6272,7 +6299,7 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu(), if !defer_read => {
+                frame = reader.read_pdu(), if !defer_read && bulk_has_room => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         Err(error)
@@ -6916,6 +6943,10 @@ async fn active_session(
                     // Due video pictures are composited below.
                     ActiveSessionIteration::outputs(Vec::new())
                 }
+                () = core::future::ready(()), if write_bulk => {
+                    // The next piece of a deferred frame is written below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
                 _ = sleep_until_deadline(media_deadline) => {
                     // Due media pictures and notifications are handled below.
                     ActiveSessionIteration::outputs(Vec::new())
@@ -7189,6 +7220,9 @@ async fn active_session(
                     return Ok(RdpControlFlow::ServerRedirection(redirection));
                 }
                 ActiveStageOutput::ResponseFrame(frame) => {
+                    let Some(frame) = bulk_frames.defer(frame) else {
+                        continue;
+                    };
                     let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
@@ -7787,6 +7821,27 @@ async fn active_session(
             }
         }
 
+        // Queued input goes ahead of the next piece, and nothing may follow ShutdownRequest.
+        if graceful_shutdown_sent {
+            bulk_frames.keep_first();
+        } else if input_event_receiver.is_empty()
+            && let Some(piece) = bulk_frames.next_piece()
+        {
+            let length = piece.len();
+            let Some(result) = cancelable_operation(writer.write_all(piece), close_receiver).await else {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            };
+            if let Err(error) = result {
+                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
+                    "write response",
+                    error
+                )));
+            }
+            bulk_frames.advance(length);
+        }
+
         let current_rdpei_input_state = active_stage.rdpei_input_state();
         if rdpei_input_state != Some(current_rdpei_input_state) {
             rdpei_input_state = Some(current_rdpei_input_state);
@@ -7937,46 +7992,50 @@ fn process_clipboard_message(
 /// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
 #[cfg(all(feature = "__test", feature = "udp"))]
 #[doc(hidden)]
-pub async fn __test_active_session(
+pub fn __test_active_session(
+    sender: &RdpInputSender,
     connection: ConnectionResult,
     tcp: tokio::io::DuplexStream,
     udp: ironrdp_rdpeudp_tokio::UdpTransport,
     mut input: mpsc::Receiver<RdpInputEvent>,
     mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     mut close: watch::Receiver<bool>,
-) -> SessionResult<bool> {
-    let (output, _events) = crate::output_channel::output_channel(8);
-    let (_graceful, mut graceful) = watch::channel(false);
-    let tunnel = UdpTunnel {
-        transport: Some(udp),
-        ..Default::default()
-    };
-    Box::pin(active_session(
-        UpgradedFramed::new(Box::new(tcp)),
-        connection,
-        tunnel,
-        None,
-        &output,
-        false,
-        &mut input,
-        &mut channel,
-        &mut close,
-        &mut graceful,
-        Some(Duration::from_millis(5)),
-        None,
-        &mut None,
-        &mut 0,
-        &SessionStatus::default(),
-        #[cfg(feature = "telemetry")]
-        Instant::now(),
-    ))
-    .await
-    .map(|exit| {
-        matches!(
-            exit,
-            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
-        )
-    })
+    output: crate::output_channel::OutputEventSender,
+) -> impl Future<Output = SessionResult<bool>> + use<> {
+    let session_status = Arc::clone(&sender.session_status);
+    async move {
+        let (_graceful, mut graceful) = watch::channel(false);
+        let tunnel = UdpTunnel {
+            transport: Some(udp),
+            ..Default::default()
+        };
+        Box::pin(active_session(
+            UpgradedFramed::new(Box::new(tcp)),
+            connection,
+            tunnel,
+            None,
+            &output,
+            false,
+            &mut input,
+            &mut channel,
+            &mut close,
+            &mut graceful,
+            Some(Duration::from_millis(5)),
+            None,
+            &mut None,
+            &mut 0,
+            &session_status,
+            #[cfg(feature = "telemetry")]
+            Instant::now(),
+        ))
+        .await
+        .map(|exit| {
+            matches!(
+                exit,
+                RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+            )
+        })
+    }
 }
 
 #[cfg(feature = "__test")]
