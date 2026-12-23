@@ -136,6 +136,7 @@ mod audio {
         let format = pcm_format(1, SAMPLE_RATE, 16);
         let mut capture = RdpeaiCaptureBackend::with_config(CaptureConfig {
             device: selector(device_id),
+            ..CaptureConfig::default()
         });
         let packet_size = FRAMES_PER_PACKET * 2 /* bytes per 16-bit mono frame */;
         let hr = capture.open(&format, &format, packet_size, packet_sink);

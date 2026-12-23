@@ -2445,6 +2445,16 @@ impl ConfigBuilder {
         self
     }
 
+    /// Remove echo and background noise from the default microphone, on macOS.
+    ///
+    /// This is not part of the `.rdp` properties.
+    #[cfg(feature = "sound")]
+    #[must_use]
+    pub fn with_voice_processing(mut self, enabled: bool) -> Self {
+        self.channels.audio.voice_processing = enabled;
+        self
+    }
+
     /// Set the audio kept buffered ahead of the output device (100 ms by default).
     ///
     /// Higher values ride out more network jitter at the cost of audio delay.

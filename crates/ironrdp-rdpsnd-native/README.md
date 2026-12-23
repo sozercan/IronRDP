@@ -17,6 +17,9 @@ Native audio backends used by IronRDP clients, built on [CPAL].
   rate and channel count before encoding PCM, G.711 or ADPCM. A format switch keeps the
   device open. Conversion supports 1–8 interleaved channels and 4–192 kHz. Multichannel
   audio keeps its lane order. Mono output uses the average of the input channels.
+  On macOS, `CaptureConfig::voice_processing` records the default microphone through the system's
+  voice processing, which removes the sound of the default output device. macOS turns other
+  applications down while it runs.
 - **`endpoints`**: the local endpoints of audio endpoint redirection ([`ironrdp-rdpaudio`](../ironrdp-rdpaudio)):
   the playback and capture device lists the server sees, and backends that switch to the device the server selects.
 
