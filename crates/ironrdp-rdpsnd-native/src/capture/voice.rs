@@ -1,4 +1,4 @@
-//! Microphone capture through the macOS voice processing unit.
+//! Microphone capture through the voice processing unit of macOS and iOS.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,10 +12,14 @@ use tracing::debug;
 
 use super::{CaptureStopSignal, SinkState, push_samples};
 
+/// `kAudioOutputUnitProperty_EnableIO`.
+#[cfg(target_os = "ios")]
+const ENABLE_IO: u32 = 2003;
+
 /// `kAudioUnitProperty_SampleRate`.
 const SAMPLE_RATE: u32 = 2;
 
-/// `kAUVoiceIOProperty_OtherAudioDuckingConfiguration`, available from macOS 14.
+/// `kAUVoiceIOProperty_OtherAudioDuckingConfiguration`, available from macOS 14 and iOS 17.
 const OTHER_AUDIO_DUCKING_CONFIGURATION: u32 = 2108;
 
 /// `AUVoiceIOOtherAudioDuckingConfiguration`.
@@ -80,6 +84,9 @@ fn open_unit(
     heard: &Arc<AtomicBool>,
 ) -> Result<(AudioUnit, u32), coreaudio::Error> {
     let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO)?;
+    // iOS leaves the microphone off unless asked. The application configures its audio session for recording.
+    #[cfg(target_os = "ios")]
+    unit.set_property(ENABLE_IO, Scope::Input, Element::Input, Some(&1u32))?;
     // The unit runs at the rate of the microphone, for both directions, and always records one channel.
     let sample_rate: f64 = unit.get_property(SAMPLE_RATE, Scope::Output, Element::Input)?;
     let format = StreamFormat {
