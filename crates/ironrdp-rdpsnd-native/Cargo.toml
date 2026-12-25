@@ -45,6 +45,7 @@ tracing = { version = "0.1", features = ["log"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_toolbox", "core_audio"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "block2", "dispatch2"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -1,9 +1,13 @@
 mod convert;
+#[cfg(target_os = "macos")]
+mod voice;
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait as _, StreamTrait};
 use cpal::{Stream, StreamConfig};
@@ -27,6 +31,9 @@ const STREAM_START_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const STREAM_START_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Setting up voice processing takes longer than plain capture: more than 4 s on a slow Mac.
+const VOICE_START_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `KSDATAFORMAT_SUBTYPE_PCM` (`{00000001-0000-0010-8000-00aa00389b71}`).
 ///
 /// Layout is the on-wire GUID bytes used in `WAVEFORMATEXTENSIBLE.SubFormat`.
@@ -42,6 +49,11 @@ const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
 pub struct CaptureConfig {
     /// Input device.
     pub device: DeviceSelector,
+    /// Removes the sound of the default output device from the default microphone, along with background noise.
+    ///
+    /// macOS only.
+    /// Other systems, and a specific input device, record as usual, and so does macOS when it cannot process the voice.
+    pub voice_processing: bool,
 }
 
 /// CPAL-backed MS-RDPEAI capture handler.
@@ -203,6 +215,7 @@ impl RdpeaiCaptureBackend {
         }
 
         let selector = self.config.device.clone();
+        let voice_processing = self.uses_voice_processing();
         let config = stream_config(format);
 
         let stream_ended = Arc::new(AtomicBool::new(false));
@@ -215,6 +228,7 @@ impl RdpeaiCaptureBackend {
         let handle = thread::spawn(move || {
             run_capture(
                 &selector,
+                voice_processing,
                 &config,
                 &sink_state,
                 &stream_ended,
@@ -230,8 +244,18 @@ impl RdpeaiCaptureBackend {
         self.wait_for_stream_start(ready_rx)
     }
 
+    /// Voice processing exists on macOS only, and always takes the default microphone.
+    fn uses_voice_processing(&self) -> bool {
+        cfg!(target_os = "macos") && self.config.voice_processing && self.config.device.is_default()
+    }
+
     fn wait_for_stream_start(&mut self, ready_rx: mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
-        match ready_rx.recv_timeout(STREAM_START_TIMEOUT) {
+        let timeout = if self.uses_voice_processing() {
+            VOICE_START_TIMEOUT
+        } else {
+            STREAM_START_TIMEOUT
+        };
+        match ready_rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 self.stop_worker();
@@ -492,6 +516,7 @@ pub fn take_capture_packets(buffer: &mut Vec<u8>, packet_size: usize) -> Vec<Vec
 /// The first open reports its outcome through `ready`; later reopen failures are logged.
 fn run_capture(
     selector: &DeviceSelector,
+    voice_processing: bool,
     config: &StreamConfig,
     sink_state: &Arc<Mutex<Option<SinkState>>>,
     ended: &Arc<AtomicBool>,
@@ -501,6 +526,13 @@ fn run_capture(
     let device_lost = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "macos")]
     let _changes = crate::macos::DefaultDeviceListener::new(Direction::Input, selector, None);
+    // Voice processing is bound to the output device too.
+    #[cfg(target_os = "macos")]
+    let _output_changes = voice_processing
+        .then(|| crate::macos::DefaultDeviceListener::new(Direction::Output, selector, None))
+        .flatten();
+    // The microphone that voice processing does not work with. Another one may be fine.
+    let unsuitable = RefCell::new(None);
     crate::retry::run(
         Some(ready),
         || ended.load(Ordering::Acquire) || stop_requested.is_requested(),
@@ -512,14 +544,18 @@ fn run_capture(
             device::open_device(selector, Direction::Input)
                 .ok_or_else(|| format!("audio input device {selector} not found"))
                 .and_then(|device| {
-                    let stream = start_input_stream(ended, stop_requested, || {
+                    let output = device::default_device_id(Direction::Output);
+                    let device_id = device::device_id(&device);
+                    let voice_processing = voice_processing && *unsuitable.borrow() != Some(device_id.clone());
+                    let (stream, heard) = open_microphone(voice_processing, ended, sink_state, stop_requested, || {
                         build_input_stream(&device, config, sink_state, &device_lost, stop_requested)
                     })?;
-                    Ok((device::device_id(&device), stream))
+                    Ok((device_id, heard.map(|heard| (output, heard)), stream))
                 })
         },
-        |(device_id, stream)| {
+        |(device_id, processed, stream)| {
             info!(device = ?device_id, "AUDIO_INPUT capture stream running");
+            let mut processed = processed.map(|(output, heard)| (output, Delivery::new(heard, Instant::now())));
 
             device::watch_device(
                 selector,
@@ -530,6 +566,21 @@ fn run_capture(
                 || {
                     if stop_requested.is_requested() {
                         ended.store(true, Ordering::Release);
+                    }
+                    let Some((output, delivery)) = processed.as_mut() else {
+                        return;
+                    };
+                    if *output != device::default_device_id(Direction::Output) {
+                        device_lost.store(true, Ordering::Relaxed);
+                    } else if delivery.stopped(Instant::now()) {
+                        // A headset that changes its profile keeps its ID, but may need another sample rate.
+                        // One that stops again and again is of no use.
+                        let retry = delivery.was_steady();
+                        warn!(retry, "Voice processing delivers no sound");
+                        if !retry {
+                            unsuitable.replace(Some(device_id.clone()));
+                        }
+                        device_lost.store(true, Ordering::Relaxed);
                     }
                 },
             );
@@ -544,6 +595,66 @@ fn run_capture(
         .and_then(|state| state.as_ref().map(|state| (state.packets, state.peak)))
         .unwrap_or_default();
     debug!(packets, peak, "AUDIO_INPUT capture stream stopped");
+}
+
+/// A running stream, and a flag that is set whenever samples arrive if voice processing runs.
+type Microphone = (Box<dyn StreamTrait>, Option<Arc<AtomicBool>>);
+
+/// Opens the microphone with voice processing when wanted and possible, and as it is otherwise.
+fn open_microphone(
+    voice_processing: bool,
+    ended: &AtomicBool,
+    sink_state: &Arc<Mutex<Option<SinkState>>>,
+    stop_requested: &CaptureStopSignal,
+    plain: impl FnOnce() -> Result<Stream, String>,
+) -> Result<Microphone, String> {
+    #[cfg(target_os = "macos")]
+    if voice_processing {
+        let heard = Arc::new(AtomicBool::new(false));
+        match start_input_stream(ended, stop_requested, || {
+            voice::open(sink_state, stop_requested, &heard)
+        }) {
+            Ok(stream) => return Ok((Box::new(stream), Some(heard))),
+            Err(error) => warn!(%error, "Recording without voice processing"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (voice_processing, sink_state);
+    Ok((Box::new(start_input_stream(ended, stop_requested, plain)?), None))
+}
+
+/// How long voice processing may deliver nothing. A Bluetooth headset takes a moment to turn its microphone on.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long voice processing has to deliver samples to be worth another try once it stops.
+const STEADY_DELIVERY: Duration = Duration::from_secs(30);
+
+/// Notices when a stream that reports no errors stops delivering samples.
+struct Delivery {
+    heard: Arc<AtomicBool>,
+    opened: Instant,
+    last: Instant,
+}
+
+impl Delivery {
+    fn new(heard: Arc<AtomicBool>, now: Instant) -> Self {
+        Self {
+            heard,
+            opened: now,
+            last: now,
+        }
+    }
+
+    fn stopped(&mut self, now: Instant) -> bool {
+        if self.heard.swap(false, Ordering::Relaxed) {
+            self.last = now;
+        }
+        now.duration_since(self.last) >= DELIVERY_TIMEOUT
+    }
+
+    fn was_steady(&self) -> bool {
+        self.last.duration_since(self.opened) >= STEADY_DELIVERY
+    }
 }
 
 fn start_input_stream<S: StreamTrait>(
@@ -705,6 +816,25 @@ fn push_samples(
 mod tests {
     use super::*;
 
+    // oracle: spec DELIVERY_TIMEOUT a stream without samples for the whole timeout has stopped
+    #[test]
+    fn delivery_stops_only_after_a_whole_timeout_without_samples() {
+        let start = Instant::now();
+        let heard = Arc::new(AtomicBool::new(false));
+        let mut delivery = Delivery::new(Arc::clone(&heard), start);
+        let almost = DELIVERY_TIMEOUT - Duration::from_millis(1);
+
+        assert!(!delivery.stopped(start + almost));
+        heard.store(true, Ordering::Relaxed);
+        assert!(!delivery.stopped(start + DELIVERY_TIMEOUT));
+        assert!(!delivery.stopped(start + DELIVERY_TIMEOUT + almost));
+        assert!(delivery.stopped(start + DELIVERY_TIMEOUT * 2));
+        assert!(!delivery.was_steady());
+        heard.store(true, Ordering::Relaxed);
+        assert!(!delivery.stopped(start + STEADY_DELIVERY));
+        assert!(delivery.was_steady());
+    }
+
     // oracle: regression #2469
     // Cold CoreAudio startup reached 348 ms before the stream became ready.
     #[cfg(not(target_os = "linux"))]
@@ -714,6 +844,23 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         backend.stream_handle = Some(thread::spawn(move || {
             thread::sleep(Duration::from_millis(400));
+            let _ = ready_tx.send(Ok(()));
+        }));
+
+        assert!(backend.wait_for_stream_start(ready_rx).is_ok());
+    }
+
+    // oracle: regression voice processing took more than 2 s to start on a slow Mac, which refused the microphone
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn slow_voice_processing_start_is_not_rejected() {
+        let mut backend = RdpeaiCaptureBackend::with_config(CaptureConfig {
+            voice_processing: true,
+            ..Default::default()
+        });
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        backend.stream_handle = Some(thread::spawn(move || {
+            thread::sleep(STREAM_START_TIMEOUT + Duration::from_millis(200));
             let _ = ready_tx.send(Ok(()));
         }));
 

@@ -927,6 +927,9 @@ pub struct NotifyIconInfoTip {
     /// Display time in milliseconds.
     pub timeout: u32,
     /// `NIIF_*` flags; the low nibble selects the balloon icon.
+    ///
+    /// Windows passes on what the application asked for.
+    /// That includes flags which [MS-RDPERP] does not list, such as `NIIF_USER` and `NIIF_RESPECT_QUIET_TIME`.
     pub info_flags: u32,
     pub text: String,
     pub title: String,
@@ -1005,7 +1008,6 @@ impl NotifyIconOrder {
             write_unicode_string(dst, tooltip, usize::from(u16::MAX))?;
         }
         if let Some(tip) = &state.info_tip {
-            validate_notify_icon_info_flags(tip.info_flags)?;
             dst.write_u32(tip.timeout);
             dst.write_u32(tip.info_flags);
             write_unicode_string(dst, &tip.text, MAX_INFO_TIP_TEXT_SIZE)?;
@@ -1084,7 +1086,6 @@ impl NotifyIconOrder {
             ensure_size!(in: src, size: 8 /* Timeout, InfoFlags */);
             let timeout = src.read_u32();
             let info_flags = src.read_u32();
-            validate_notify_icon_info_flags(info_flags)?;
             Some(NotifyIconInfoTip {
                 timeout,
                 info_flags,
@@ -1289,19 +1290,6 @@ fn validate_notify_icon_version<E: InvalidFieldErr>(version: u32) -> Result<(), 
         Ok(())
     } else {
         Err(invalid_field_err!("Version", "unsupported notification icon version"))
-    }
-}
-
-fn validate_notify_icon_info_flags<E: InvalidFieldErr>(info_flags: u32) -> Result<(), E> {
-    const KNOWN: u32 = 0x0000_0003 /* icon */ | 0x0000_0010 /* NIIF_NOSOUND */ | 0x0000_0020 /* NIIF_LARGE_ICON */;
-
-    if info_flags & !KNOWN == 0 {
-        Ok(())
-    } else {
-        Err(invalid_field_err!(
-            "InfoFlags",
-            "invalid notification icon info tip flags"
-        ))
     }
 }
 

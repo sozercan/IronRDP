@@ -44,6 +44,8 @@ pub struct AudioConfig {
     pub output_device: Option<String>,
     /// Input device: a device ID or (part of) a device name. `None` follows the system default.
     pub input_device: Option<String>,
+    /// Removes echo and background noise from the default microphone, on macOS.
+    pub voice_processing: bool,
     /// Audio kept buffered ahead of the output device. `None` uses the backend default (100 ms).
     pub latency: Option<Duration>,
 }
@@ -66,6 +68,7 @@ impl AudioConfig {
                 .input_device
                 .as_deref()
                 .map_or(DeviceSelector::Default, DeviceSelector::parse),
+            voice_processing: self.voice_processing,
         }
     }
 }
