@@ -4444,6 +4444,7 @@ version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-native-tls",
  "tokio-rustls",

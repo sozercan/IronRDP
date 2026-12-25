@@ -100,12 +100,7 @@ fn server_cert_verifier(
     }
 
     let verifier: Arc<dyn ServerCertVerifier> = match certificate_validation {
-        CertificateValidation::Strict => rustls::client::WebPkiServerVerifier::builder_with_provider(
-            platform_root_certificates()?,
-            Arc::clone(provider),
-        )
-        .build()
-        .map_err(io::Error::other)?,
+        CertificateValidation::Strict => strict_verifier(provider)?,
         CertificateValidation::DangerouslyAcceptInvalidCertificate => Arc::new(NoCertificateVerification),
     };
 
@@ -117,6 +112,22 @@ fn server_cert_verifier(
         }),
         None => verifier,
     })
+}
+
+#[cfg(not(target_os = "ios"))]
+fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(platform_root_certificates()?, Arc::clone(provider))
+            .build()
+            .map_err(io::Error::other)?;
+    Ok(verifier)
+}
+
+/// iOS does not let an application list the roots it trusts, so the system evaluates the certificate itself.
+#[cfg(target_os = "ios")]
+fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
+    let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(provider)).map_err(io::Error::other)?;
+    Ok(Arc::new(verifier))
 }
 
 /// How long loaded platform roots are reused.
@@ -142,6 +153,7 @@ static PLATFORM_ROOTS: Mutex<Option<PlatformRoots>> = Mutex::new(None);
 /// # Errors
 ///
 /// Returns an error if the platform certificate store has no usable root. The next call tries again.
+/// That is always so on iOS, where strict TLS configurations do not need the roots.
 pub fn platform_root_certificates() -> io::Result<Arc<rustls::RootCertStore>> {
     let mut roots = PLATFORM_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
     // UNTESTED: roots older than the limit must be loaded again, or a root the user stopped trusting stays accepted
