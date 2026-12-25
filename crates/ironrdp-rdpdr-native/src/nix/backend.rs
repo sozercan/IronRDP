@@ -1260,8 +1260,8 @@ fn rename(
             let same_directory =
                 FileIdentity::of(&fstat(from_parent.as_fd()).map_err(status_from_errno)?) == to_parent_identity;
             if source.st_nlink >= 2 && (!same_directory || from_name != to_name) {
-                // Only macOS tells a stored name other than `to` itself, which is all a link in another directory needs it for.
-                let to_stored = if same_directory || cfg!(target_os = "macos") {
+                // Only macOS and iOS tell a stored name other than `to` itself, which is all a link in another directory needs it for.
+                let to_stored = if same_directory || cfg!(any(target_os = "macos", target_os = "ios")) {
                     stored_name(to_parent.as_fd(), to_name).map_err(status_from_errno)?
                 } else {
                     None

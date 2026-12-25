@@ -1696,32 +1696,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_redraws_do_not_resume_paused_updates() {
-        let mut stage = ActiveStageBuilder {
-            static_channels: StaticChannelSet::new(),
-            user_channel_id: 1001,
-            io_channel_id: 1003,
-            message_channel_id: None,
-            share_id: 1,
-            compression_type: None,
-            enable_server_pointer: true,
-            pointer_software_rendering: false,
-        }
-        .build();
-
-        let pause = stage.set_display_updates(None).unwrap();
-        assert_eq!(pause, stage.encode_suppress_output(None).unwrap());
-        // As after the logon or a malformed bitmap.
-        assert!(stage.request_full_redraw(1024, 768, true, true).unwrap().is_empty());
-        assert!(stage.request_full_redraw(1024, 768, true, false).unwrap().is_empty());
-
-        // Resuming asks for the whole desktop, which includes what was skipped.
-        let resume = stage.set_display_updates(Some((1024, 768))).unwrap();
-        assert_eq!(resume, stage.encode_suppress_output(Some((1024, 768))).unwrap());
-        assert_eq!(stage.request_full_redraw(1024, 768, true, true).unwrap().len(), 2);
-    }
-
-    #[test]
     fn suppress_output_stops_updates_or_resumes_the_whole_desktop() {
         let stage = ActiveStageBuilder {
             static_channels: StaticChannelSet::new(),

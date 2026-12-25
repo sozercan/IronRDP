@@ -89,6 +89,36 @@ fn server_error_info_is_consumed_separately_from_legacy_termination() {
     assert_eq!(next_stage.take_server_error_info(), None);
 }
 
+// oracle: spec MS-RDPBCGR 2.2.11.3.1
+#[test]
+fn automatic_redraws_do_not_resume_paused_updates() {
+    use ironrdp_session::ActiveStageBuilder;
+    use ironrdp_svc::StaticChannelSet;
+
+    let mut stage = ActiveStageBuilder {
+        static_channels: StaticChannelSet::new(),
+        user_channel_id: 1001,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: true,
+        pointer_software_rendering: false,
+    }
+    .build();
+
+    let pause = stage.set_display_updates(None).unwrap();
+    assert_eq!(pause, stage.encode_suppress_output(None).unwrap());
+    // As after the logon or a malformed bitmap.
+    assert!(stage.request_full_redraw(1024, 768, true, true).unwrap().is_empty());
+    assert!(stage.request_full_redraw(1024, 768, true, false).unwrap().is_empty());
+
+    // Resuming asks for the whole desktop, which includes what was skipped.
+    let resume = stage.set_display_updates(Some((1024, 768))).unwrap();
+    assert_eq!(resume, stage.encode_suppress_output(Some((1024, 768))).unwrap());
+    assert_eq!(stage.request_full_redraw(1024, 768, true, true).unwrap().len(), 2);
+}
+
 fn update(left: u16, top: u16, right: u16, bottom: u16) -> (ExclusiveRectangle, Vec<u8>) {
     let w = usize::from(right - left);
     let h = usize::from(bottom - top);
