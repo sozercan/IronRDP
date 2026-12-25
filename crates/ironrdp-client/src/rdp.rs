@@ -6813,7 +6813,7 @@ async fn active_session(
                         let mut outputs = Vec::new();
                         if suppress_output_support {
                             let resume = enabled.then(|| (image.width(), image.height()));
-                            outputs.push(ActiveStageOutput::ResponseFrame(active_stage.encode_suppress_output(resume)?));
+                            outputs.push(ActiveStageOutput::ResponseFrame(active_stage.set_display_updates(resume)?));
                         } else {
                             debug!(enabled, "The server cannot pause display updates");
                         }

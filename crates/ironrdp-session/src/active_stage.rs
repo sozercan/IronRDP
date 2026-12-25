@@ -59,6 +59,8 @@ pub struct ActiveStage {
     graphics_output_reset: Option<(u16, u16)>,
     server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
+    /// Whether the client paused display updates. Automatic redraws must not resume them.
+    display_updates_paused: bool,
     /// Standard RDP Security cryptor shared with the connector; `None` when
     /// the session was negotiated over TLS/CredSSP (or plaintext).
     rdp_security: Option<SharedSecurity>,
@@ -125,6 +127,7 @@ impl ActiveStageBuilder {
             graphics_output_reset: None,
             server_error_info: None,
             damage_regions: Vec::new(),
+            display_updates_paused: false,
             rdp_security,
         }
     }
@@ -652,6 +655,9 @@ impl ActiveStage {
     /// A Suppress Output toggle is preferred when supported because it is the documented Refresh
     /// Rect workaround for affected Microsoft RDP servers.
     ///
+    /// Returns nothing while [`Self::set_display_updates`] keeps updates paused: the toggle would resume them, and
+    /// resuming repaints the whole desktop anyway.
+    ///
     /// [MS-RDPBCGR 2.2.11.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0be71491-0b01-402c-947d-080706ccf91b
     pub fn request_full_redraw(
         &self,
@@ -661,6 +667,10 @@ impl ActiveStage {
         suppress_output_support: bool,
     ) -> SessionResult<Vec<Vec<u8>>> {
         debug_assert!(width != 0 && height != 0);
+        if self.display_updates_paused {
+            return Ok(Vec::new());
+        }
+
         if suppress_output_support {
             return Ok(vec![
                 self.encode_suppress_output(None)?,
@@ -673,6 +683,15 @@ impl ActiveStage {
         }
 
         Ok(Vec::new())
+    }
+
+    /// Pauses the server's display updates until they are resumed, and encodes the request for it.
+    ///
+    /// Takes the same argument as [`Self::encode_suppress_output`], and has the same requirement.
+    pub fn set_display_updates(&mut self, resume: Option<(u16, u16)>) -> SessionResult<Vec<u8>> {
+        let frame = self.encode_suppress_output(resume)?;
+        self.display_updates_paused = resume.is_none();
+        Ok(frame)
     }
 
     /// Encodes a [2.2.11.3.1] Suppress Output PDU Data (TS_SUPPRESS_OUTPUT_PDU).
@@ -1674,6 +1693,32 @@ mod tests {
 
         assert_eq!(stage.request_full_redraw(1024, 768, true, false).unwrap().len(), 1);
         assert!(stage.request_full_redraw(1024, 768, false, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn automatic_redraws_do_not_resume_paused_updates() {
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: true,
+            pointer_software_rendering: false,
+        }
+        .build();
+
+        let pause = stage.set_display_updates(None).unwrap();
+        assert_eq!(pause, stage.encode_suppress_output(None).unwrap());
+        // As after the logon or a malformed bitmap.
+        assert!(stage.request_full_redraw(1024, 768, true, true).unwrap().is_empty());
+        assert!(stage.request_full_redraw(1024, 768, true, false).unwrap().is_empty());
+
+        // Resuming asks for the whole desktop, which includes what was skipped.
+        let resume = stage.set_display_updates(Some((1024, 768))).unwrap();
+        assert_eq!(resume, stage.encode_suppress_output(Some((1024, 768))).unwrap());
+        assert_eq!(stage.request_full_redraw(1024, 768, true, true).unwrap().len(), 2);
     }
 
     #[test]
