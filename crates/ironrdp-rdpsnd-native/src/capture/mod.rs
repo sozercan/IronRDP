@@ -51,8 +51,8 @@ pub struct CaptureConfig {
     pub device: DeviceSelector,
     /// Removes the sound of the default output device from the default microphone, along with background noise.
     ///
-    /// macOS only.
-    /// Other systems, and a specific input device, record as usual, and so does macOS when it cannot process the voice.
+    /// macOS and iOS only.
+    /// Other systems, and a specific input device, record as usual, and so do these when they cannot process the voice.
     pub voice_processing: bool,
 }
 

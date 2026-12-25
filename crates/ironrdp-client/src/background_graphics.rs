@@ -77,6 +77,11 @@ pub struct GraphicsWorker {
 }
 
 impl GraphicsWorker {
+    /// Starts the thread that decodes graphics.
+    ///
+    /// # Panics
+    ///
+    /// The thread panics if another one panicked while it opened a channel.
     pub fn new(mut graphics: GraphicsPipelineClient) -> std::io::Result<Self> {
         let (wake, rx) = sync::sync_channel(1);
         let open = Arc::new(Mutex::new(None::<Open>));
@@ -106,8 +111,14 @@ impl GraphicsWorker {
             .is_some_and(|channel| channel.pending >= MESSAGE_LIMIT || channel.bytes >= BYTE_LIMIT)
     }
 
-    // Keep the wait inside the session's select. While the UI is behind, input and
-    // media can still run. Cancelling either wait leaves the completion in wire order.
+    /// Waits for the next decoded message, and for room to display what it painted.
+    ///
+    /// Keep the wait inside the session's select. While the UI is behind, input and
+    /// media can still run. Cancelling either wait leaves the completion in wire order.
+    ///
+    /// # Panics
+    ///
+    /// Never: a completion stays in place until this returns it.
     pub async fn next(&mut self, output: &OutputEventSender) -> SessionResult<Completed> {
         let channel = self
             .channel

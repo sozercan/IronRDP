@@ -405,6 +405,7 @@ mod native {
             }
             let config = CaptureConfig {
                 device: shared.input_device.clone(),
+                voice_processing: false,
             };
             let backend = RdpeaiCaptureBackend::with_config(config);
             let stop_signal = backend.stop_signal();

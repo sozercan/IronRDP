@@ -8273,6 +8273,10 @@ fn process_clipboard_message(
 /// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
 #[cfg(all(feature = "__test", feature = "udp"))]
 #[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test supplies each transport and channel of the active loop"
+)]
 pub fn __test_active_session(
     sender: &RdpInputSender,
     connection: ConnectionResult,
