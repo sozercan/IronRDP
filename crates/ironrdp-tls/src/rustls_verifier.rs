@@ -129,7 +129,82 @@ fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerC
 #[cfg(target_os = "ios")]
 fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(provider)).map_err(io::Error::other)?;
-    Ok(Arc::new(verifier))
+    Ok(Arc::new(BoundedVerifier {
+        verifier: Arc::new(verifier),
+        limit: EVALUATION_LIMIT,
+    }))
+}
+
+/// How long iOS may take to evaluate a certificate.
+///
+/// It usually takes less than a second.
+#[cfg(target_os = "ios")]
+const EVALUATION_LIMIT: Duration = Duration::from_secs(10);
+
+/// Fails the validation if it takes longer than `limit`.
+///
+/// iOS evaluates certificates in another process, which was seen to answer after more than a minute.
+/// Until then, the handshake would block its thread, and servers drop a client that takes this long.
+#[cfg(target_os = "ios")]
+#[derive(Debug)]
+struct BoundedVerifier {
+    verifier: Arc<dyn ServerCertVerifier>,
+    limit: Duration,
+}
+
+#[cfg(target_os = "ios")]
+impl ServerCertVerifier for BoundedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verifier = Arc::clone(&self.verifier);
+        let end_entity = end_entity.clone().into_owned();
+        let intermediates: Vec<_> = intermediates.iter().map(|cert| cert.clone().into_owned()).collect();
+        let server_name = server_name.to_owned();
+        let ocsp_response = ocsp_response.to_vec();
+        let (sender, result) = std::sync::mpsc::sync_channel(1);
+        // Nothing can cancel an evaluation, so a late one ends on its own, and nobody gets its result.
+        std::thread::Builder::new()
+            .name("certificate".to_owned())
+            .spawn(move || {
+                let result =
+                    verifier.verify_server_cert(&end_entity, &intermediates, &server_name, &ocsp_response, now);
+                let _ = sender.send(result);
+            })
+            .map_err(|error| rustls::Error::General(format!("unable to validate the certificate: {error}")))?;
+        result.recv_timeout(self.limit).unwrap_or_else(|_| {
+            Err(rustls::Error::General(
+                "iOS did not validate the certificate in time".to_owned(),
+            ))
+        })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.verifier.supported_verify_schemes()
+    }
 }
 
 /// How long loaded platform roots are reused.
