@@ -141,6 +141,38 @@ fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerC
 #[cfg(target_os = "ios")]
 const EVALUATION_LIMIT: Duration = Duration::from_secs(10);
 
+/// The most evaluations at once in this process, with those that nobody waits for any more.
+#[cfg(target_os = "ios")]
+const MAX_EVALUATIONS: usize = 4;
+
+#[cfg(target_os = "ios")]
+static EVALUATIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// One of the evaluations at once, until it ends.
+#[cfg(target_os = "ios")]
+struct Evaluation;
+
+#[cfg(target_os = "ios")]
+impl Evaluation {
+    fn start() -> Option<Self> {
+        use core::sync::atomic::Ordering;
+
+        EVALUATIONS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_EVALUATIONS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Drop for Evaluation {
+    fn drop(&mut self) {
+        EVALUATIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Fails the validation if it takes longer than `limit`.
 ///
 /// iOS evaluates certificates in another process, which was seen to answer after more than a minute.
@@ -162,6 +194,15 @@ impl ServerCertVerifier for BoundedVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        // UNTESTED: a late or missing answer must fail the validation, or a handshake hangs or accepts a certificate
+        // that nobody evaluated. Only iOS compiles this, and tests do not run there.
+        // When changing this, check it on another platform with a verifier that sleeps for longer than `limit`,
+        // one that answers in time with either result, and more than `MAX_EVALUATIONS` that sleep at once.
+        let Some(evaluation) = Evaluation::start() else {
+            return Err(rustls::Error::General(
+                "iOS has not finished validating other certificates".to_owned(),
+            ));
+        };
         let verifier = Arc::clone(&self.verifier);
         let end_entity = end_entity.clone().into_owned();
         let intermediates: Vec<_> = intermediates.iter().map(|cert| cert.clone().into_owned()).collect();
@@ -172,6 +213,7 @@ impl ServerCertVerifier for BoundedVerifier {
         std::thread::Builder::new()
             .name("certificate".to_owned())
             .spawn(move || {
+                let _evaluation = evaluation;
                 let result =
                     verifier.verify_server_cert(&end_entity, &intermediates, &server_name, &ocsp_response, now);
                 let _ = sender.send(result);
