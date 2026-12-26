@@ -1,5 +1,5 @@
 mod convert;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod voice;
 
 use core::cell::RefCell;
@@ -51,8 +51,8 @@ pub struct CaptureConfig {
     pub device: DeviceSelector,
     /// Removes the sound of the default output device from the default microphone, along with background noise.
     ///
-    /// macOS only.
-    /// Other systems, and a specific input device, record as usual, and so does macOS when it cannot process the voice.
+    /// macOS and iOS only.
+    /// Other systems, and a specific input device, record as usual, and so do these when they cannot process the voice.
     pub voice_processing: bool,
 }
 
@@ -246,7 +246,9 @@ impl RdpeaiCaptureBackend {
 
     /// Voice processing exists on macOS only, and always takes the default microphone.
     fn uses_voice_processing(&self) -> bool {
-        cfg!(target_os = "macos") && self.config.voice_processing && self.config.device.is_default()
+        cfg!(any(target_os = "macos", target_os = "ios"))
+            && self.config.voice_processing
+            && self.config.device.is_default()
     }
 
     fn wait_for_stream_start(&mut self, ready_rx: mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
@@ -608,7 +610,7 @@ fn open_microphone(
     stop_requested: &CaptureStopSignal,
     plain: impl FnOnce() -> Result<Stream, String>,
 ) -> Result<Microphone, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if voice_processing {
         let heard = Arc::new(AtomicBool::new(false));
         match start_input_stream(ended, stop_requested, || {
@@ -618,7 +620,7 @@ fn open_microphone(
             Err(error) => warn!(%error, "Recording without voice processing"),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = (voice_processing, sink_state);
     Ok((Box::new(start_input_stream(ended, stop_requested, plain)?), None))
 }

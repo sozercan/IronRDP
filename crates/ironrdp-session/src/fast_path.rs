@@ -407,7 +407,7 @@ impl Processor {
         // deliveries a single bitmap PDU can trigger on a dirty-region client.
         let split = self.split_bitmap_updates && (2..=32).contains(&bitmap_update.rectangles.len());
         let mut regions = Vec::new();
-        let mut pixels = 0_u64;
+        let mut pixels = 0u64;
         let area = |r: &InclusiveRectangle| u64::from(r.width()) * u64::from(r.height());
 
         for update in bitmap_update.rectangles {

@@ -294,7 +294,7 @@ fn rename_exclusive(parent: BorrowedFd<'_>, from: &str, to: &str) -> nix::Result
     nix::fcntl::renameat2(parent, from, parent, to, nix::fcntl::RenameFlags::RENAME_NOREPLACE)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn rename_exclusive(parent: BorrowedFd<'_>, from: &str, to: &str) -> nix::Result<()> {
     use std::os::fd::AsRawFd as _;
 

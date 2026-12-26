@@ -15,7 +15,7 @@ categories.workspace = true
 [lib]
 doctest = false
 
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))'.dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3.1" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.12.0" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.11.0" } # public
@@ -23,7 +23,7 @@ ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.10.0" } # public
 nix = { version = "0.31", features = ["fs", "dir", "feature", "resource"] }
 tracing = { version = "0.1", features = ["log"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))'.dev-dependencies]
 rstest.workspace = true
 
 [target.'cfg(windows)'.dependencies]

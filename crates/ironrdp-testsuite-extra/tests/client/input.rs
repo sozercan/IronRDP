@@ -27,8 +27,8 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
 // oracle: a queued sample must not be sent after a channel ID is reassigned.
 #[test]
 fn queued_samples_check_the_channel_at_delivery() {
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let (sender, mut receiver) = RdpInputSender::channel(2);
     let active = Arc::new(AtomicBool::new(true));
@@ -108,7 +108,7 @@ impl Fixture {
             match core::pin::pin!(self.events.recv()).poll(&mut cx) {
                 Poll::Ready(Some(RdpOutputEvent::DesktopUpdate(update))) => return update,
                 Poll::Ready(Some(_)) => continue,
-                _ => panic!("missing desktop update"),
+                _ => unreachable!("missing desktop update"),
             }
         }
     }
@@ -128,7 +128,7 @@ fn split_pdus(mut sent: &[u8]) -> Vec<Result<Vec<u8>, Vec<u8>>> {
             ironrdp_pdu::Action::FastPath => Err(pdu.to_vec()),
             ironrdp_pdu::Action::X224 => {
                 let X224(McsMessage::SendDataRequest(request)) = decode::<X224<McsMessage<'_>>>(pdu).unwrap() else {
-                    panic!("expected channel data");
+                    unreachable!("expected channel data");
                 };
                 assert_eq!(request.channel_id, RDPDR_CHANNEL);
                 Ok(request.user_data.to_vec())

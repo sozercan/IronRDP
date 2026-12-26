@@ -790,6 +790,13 @@ pub enum RdpInputEvent {
     DismissHoveringTouchContact {
         contact_id: u8,
     },
+    /// Stops the server's display updates while nobody can see them, or resumes them with a repaint of the whole
+    /// desktop. Sound and the other channels go on.
+    ///
+    /// Ignored when the server does not support it. A new connection starts with updates.
+    DisplayUpdates {
+        enabled: bool,
+    },
     Close,
     #[cfg(feature = "clipboard")]
     Clipboard(ClipboardMessage),
@@ -6802,6 +6809,16 @@ async fn active_session(
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
                     }
+                    RdpInputEvent::DisplayUpdates { enabled } => {
+                        let mut outputs = Vec::new();
+                        if suppress_output_support {
+                            let resume = enabled.then(|| (image.width(), image.height()));
+                            outputs.push(ActiveStageOutput::ResponseFrame(active_stage.set_display_updates(resume)?));
+                        } else {
+                            debug!(enabled, "The server cannot pause display updates");
+                        }
+                        ActiveSessionIteration::outputs(outputs)
+                    }
                     RdpInputEvent::Close => {
                         let outputs = if !graceful_shutdown_sent {
                             graceful_shutdown_sent = true;
@@ -8256,6 +8273,10 @@ fn process_clipboard_message(
 /// A five-millisecond input interval lets the paused clock distinguish batched moves from forced writes.
 #[cfg(all(feature = "__test", feature = "udp"))]
 #[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test supplies each transport and channel of the active loop"
+)]
 pub fn __test_active_session(
     sender: &RdpInputSender,
     connection: ConnectionResult,

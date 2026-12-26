@@ -44,6 +44,10 @@ pub enum PrintTarget {
     /// Ask Windows to render PDF for the CUPS default queue using Microsoft Print to PDF.
     /// The nonblocking callback reports failed submissions and may outlive the session.
     DefaultPdfPrinter(Arc<dyn Fn() + Send + Sync>),
+    /// Ask Windows to render PDF the same way, for an application that prints it itself, as on iOS.
+    /// The callback gets each document on the submission thread, may outlive the session, and must
+    /// copy or open the file before it returns, which removes it.
+    PdfHandler(Arc<dyn Fn(&Path) + Send + Sync>),
     /// The CUPS default destination (`lp` with no `-d`).
     DefaultPrinter,
     /// A named CUPS destination.
@@ -52,10 +56,18 @@ pub enum PrintTarget {
     Folder(PathBuf),
 }
 
+impl PrintTarget {
+    /// Whether Windows has to render the jobs as PDF.
+    pub(crate) fn is_pdf(&self) -> bool {
+        matches!(self, Self::DefaultPdfPrinter(_) | Self::PdfHandler(_))
+    }
+}
+
 impl core::fmt::Debug for PrintTarget {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::DefaultPdfPrinter(_) => f.write_str("DefaultPdfPrinter"),
+            Self::PdfHandler(_) => f.write_str("PdfHandler"),
             Self::DefaultPrinter => f.write_str("DefaultPrinter"),
             Self::Printer(name) => f.debug_tuple("Printer").field(name).finish(),
             Self::Folder(dir) => f.debug_tuple("Folder").field(dir).finish(),
@@ -263,11 +275,7 @@ impl PrinterSpooler {
             .spool_dir
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing spool directory"))?;
-        let extension = if matches!(self.target, PrintTarget::DefaultPdfPrinter(_)) {
-            "pdf"
-        } else {
-            "ps"
-        };
+        let extension = if self.target.is_pdf() { "pdf" } else { "ps" };
         let spool = dir.join(format!("{file_id}.{extension}"));
         let file = OpenOptions::new()
             .write(true)
@@ -310,14 +318,16 @@ fn submit_jobs(
 ) {
     for job in queue {
         match target {
+            PrintTarget::PdfHandler(handle) => {
+                if holds_pdf(&job.spool) {
+                    handle(&job.spool);
+                } else {
+                    warn!("Expected a PDF print job from the server");
+                }
+            }
             PrintTarget::DefaultPdfPrinter(failed) => {
                 // Do not submit an unexpected spool format as raw printer data.
-                let mut header = [0; 5];
-                if File::open(&job.spool)
-                    .and_then(|mut file| file.read_exact(&mut header))
-                    .is_err()
-                    || &header != b"%PDF-"
-                {
+                if !holds_pdf(&job.spool) {
                     warn!("Expected a PDF print job from the server");
                     failed();
                 } else if !print(
@@ -338,6 +348,12 @@ fn submit_jobs(
         let _ = std::fs::remove_file(&job.spool);
     }
     let _ = std::fs::remove_dir_all(spool_dir);
+}
+
+fn holds_pdf(spool: &Path) -> bool {
+    let mut header = [0; 5];
+    let read = File::open(spool).and_then(|mut file| file.read_exact(&mut header));
+    read.is_ok() && &header == b"%PDF-"
 }
 
 /// Hands the job to `lp`, killing it if it has not accepted the job within [`LP_TIMEOUT`].
@@ -528,6 +544,26 @@ mod tests {
     }
 
     // oracle: regression, Windows had already closed the job when CUPS refused the submission.
+    #[test]
+    fn an_application_gets_each_pdf_document_once() {
+        let spool = nix::unistd::mkdtemp(&std::env::temp_dir().join("ironrdp-handler-XXXXXX")).unwrap();
+        let (jobs, queue) = sync_channel(2);
+        for (name, data) in [("1.pdf", &b"%PDF-1.7"[..]), ("2.pdf", b"%!PS")] {
+            std::fs::write(spool.join(name), data).unwrap();
+            jobs.send(FinishedJob {
+                spool: spool.join(name),
+                bytes: 1,
+            })
+            .unwrap();
+        }
+        drop(jobs);
+        let (sender, documents) = std::sync::mpsc::channel();
+        let target = PrintTarget::PdfHandler(Arc::new(move |path| sender.send(std::fs::read(path).unwrap()).unwrap()));
+        submit_jobs(&target, &spool, queue, |_, _| panic!("lp is not used"));
+        assert_eq!(documents.try_iter().collect::<Vec<_>>(), [b"%PDF-1.7"]);
+        assert!(!spool.exists());
+    }
+
     #[test]
     fn pdf_submission_reports_refusal_and_discards_unexpected_formats() {
         let (fail, failures) = std::sync::mpsc::channel();

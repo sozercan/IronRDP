@@ -778,6 +778,10 @@ impl PeerAccount {
 }
 
 #[cfg(all(feature = "__test", feature = "entra-peer"))]
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "one condition covers everything that only tests use"
+)]
 impl EntraAuthorization {
     #[doc(hidden)]
     pub fn __test_exchange(

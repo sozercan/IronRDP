@@ -520,7 +520,7 @@ impl RdpdrBackendFactory for NixRdpdrBackendFactory {
                     .ok_or(NixRdpdrBackendFactoryError::NoPrinterDeviceId)?;
             }
             backend = backend.with_printer(device_id, target.clone());
-            let pdf = matches!(target, PrintTarget::DefaultPdfPrinter(_));
+            let pdf = target.is_pdf();
             let driver = if pdf {
                 MICROSOFT_PRINT_TO_PDF_DRIVER_NAME
             } else {
@@ -1260,8 +1260,8 @@ fn rename(
             let same_directory =
                 FileIdentity::of(&fstat(from_parent.as_fd()).map_err(status_from_errno)?) == to_parent_identity;
             if source.st_nlink >= 2 && (!same_directory || from_name != to_name) {
-                // Only macOS tells a stored name other than `to` itself, which is all a link in another directory needs it for.
-                let to_stored = if same_directory || cfg!(target_os = "macos") {
+                // Only macOS and iOS tell a stored name other than `to` itself, which is all a link in another directory needs it for.
+                let to_stored = if same_directory || cfg!(any(target_os = "macos", target_os = "ios")) {
                     stored_name(to_parent.as_fd(), to_name).map_err(status_from_errno)?
                 } else {
                     None
@@ -1310,7 +1310,7 @@ fn stored_name(directory: BorrowedFd<'_>, name: &str) -> nix::Result<Option<Vec<
     // UNTESTED: a reported name counts only when it is `name` up to case and the directory lists it, and `rename` removes no link for a name that is unknown.
     // A report that names another link of the file, or repeats the spelling asked for, would otherwise make two spellings of one entry look like two links, and the rename would remove that entry.
     // On the volumes the tests run on, every report names the entry looked up, so after changing either, check that such a report yields `None` and that `rename` then keeps both links.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Some(reported) = looked_up_name(directory, name)?
         && core::str::from_utf8(&reported).is_ok_and(|reported| reported.to_lowercase() == name.to_lowercase())
         && contains_entry(directory, &reported)?
@@ -1321,7 +1321,7 @@ fn stored_name(directory: BorrowedFd<'_>, name: &str) -> nix::Result<Option<Vec<
 }
 
 /// The name of the entry that `name` resolves to in `directory`, as the filesystem reports it, or `None` where it reports none.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn looked_up_name(directory: BorrowedFd<'_>, name: &str) -> nix::Result<Option<Vec<u8>>> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd as _;

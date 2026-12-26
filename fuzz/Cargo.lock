@@ -652,6 +652,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "memchr",
  "tracing",
 ]
 

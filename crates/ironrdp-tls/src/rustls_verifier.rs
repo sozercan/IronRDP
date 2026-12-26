@@ -116,10 +116,12 @@ fn server_cert_verifier(
 
 #[cfg(not(target_os = "ios"))]
 fn strict_verifier(provider: &Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
-    let verifier =
-        rustls::client::WebPkiServerVerifier::builder_with_provider(platform_root_certificates()?, Arc::clone(provider))
-            .build()
-            .map_err(io::Error::other)?;
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        platform_root_certificates()?,
+        Arc::clone(provider),
+    )
+    .build()
+    .map_err(io::Error::other)?;
     Ok(verifier)
 }
 
