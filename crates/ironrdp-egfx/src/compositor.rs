@@ -56,9 +56,6 @@ const MAX_OUTPUT_DIM: u16 = 32766;
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_COMPOSITOR_BYTES: usize = 512 * 1024 * 1024;
 
-/// The height of a strip of a window that is painted late.
-const RECOVERED_ROWS: u16 = 128;
-
 /// A rectangular region of the graphics output whose pixels changed within a frame.
 ///
 /// `region` is in output space (after a surface-to-output mapping), using the
@@ -447,6 +444,8 @@ pub(crate) struct Compositor {
     snapshot_bytes: usize,
     /// Window deltas from completed frames, awaiting drain.
     ready_windows: Vec<WindowUpdate>,
+    /// The surface that each window was mapped to last. Only this one may paint it late.
+    owners: BTreeMap<u64, u16>,
     /// The mapping holds one strong reference. Only a consumer retaining a
     /// full paint holds another. Undelivered updates have weak references.
     scrolls: BTreeMap<u64, (u16, Arc<()>)>,
@@ -685,6 +684,7 @@ impl Compositor {
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
+            self.owners.retain(|_, owner| *owner != id);
         }
     }
 
@@ -765,13 +765,9 @@ impl Compositor {
         self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
-        // The window is painted as a whole, and no longer from the surface that it had before.
+        // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
-        for (other, surface) in &mut self.surfaces {
-            if *other != id && surface.window.is_some_and(|window| window.window_id == window_id) {
-                surface.missed = None;
-            }
-        }
+        self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
     }
@@ -1397,7 +1393,7 @@ impl Compositor {
     /// Take all committed window updates, leaving the pending set empty.
     ///
     /// What the budget refused before follows once there is room. All of that shares one allowance,
-    /// and goes in strips, so that a window larger than the free space arrives over several calls.
+    /// and as many rows go as fit, so a window larger than the free space arrives over several calls.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn drain_window_updates(&mut self) -> Vec<WindowUpdate> {
         let mut drained = self.take_window_updates();
@@ -1408,21 +1404,57 @@ impl Compositor {
         let missed: Vec<_> = self
             .surfaces
             .iter_mut()
-            .filter_map(|(id, surface)| Some((*id, surface.window?, surface.missed.take()?)))
+            .filter_map(|(id, surface)| {
+                let (missed, window) = (surface.missed.take()?, surface.window?);
+                (self.owners.get(&window.window_id) == Some(id)).then_some((*id, window, missed))
+            })
             .collect();
         for (surface_id, window, missed) in missed {
-            for top in (missed.top..missed.bottom).step_by(usize::from(RECOVERED_ROWS)) {
-                let rect = ExclusiveRectangle {
-                    top,
-                    bottom: missed.bottom.min(top.saturating_add(RECOVERED_ROWS)),
-                    ..missed
-                };
-                // One that is refused again stays for the next call.
-                self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
-            }
+            self.paint_late(surface_id, window, missed);
         }
         drained.append(&mut self.take_window_updates());
         drained
+    }
+
+    /// Whether another call of [`Self::drain_window_updates`] can have more to paint, even if the
+    /// server sends nothing. If one returns nothing, there is no room for it yet.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn has_late_paints(&self) -> bool {
+        !self.drawing
+            && self.surfaces.iter().any(|(id, surface)| {
+                surface.missed.is_some()
+                    && surface
+                        .window
+                        .is_some_and(|window| self.owners.get(&window.window_id) == Some(id))
+            })
+    }
+
+    /// Queue as many rows of `missed` as fit, and keep the rest.
+    fn paint_late(&mut self, surface_id: u16, window: WindowMapping, mut missed: ExclusiveRectangle) {
+        let mut rows = missed.bottom - missed.top;
+        while missed.top < missed.bottom {
+            rows = rows.min(missed.bottom - missed.top);
+            let rect = ExclusiveRectangle {
+                bottom: missed.top + rows,
+                ..missed
+            };
+            let target = window.target_rect(&rect);
+            let len = usize::from(target.right.saturating_sub(target.left))
+                * usize::from(target.bottom.saturating_sub(target.top))
+                * BYTES_PER_PIXEL;
+            if len > MAX_COMPOSITOR_BYTES - self.allocated_bytes {
+                if rows == 1 {
+                    if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                        extend(&mut surface.missed, &missed);
+                    }
+                    return;
+                }
+                rows = rows.div_ceil(2);
+                continue;
+            }
+            self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
+            missed.top += rows;
+        }
     }
 
     fn take_window_updates(&mut self) -> Vec<WindowUpdate> {
@@ -2967,29 +2999,42 @@ mod tests {
     // oracle: mutant retrying only the whole window, which never fits
     #[test]
     fn a_missed_paint_arrives_in_parts_if_the_window_does_not_fit() {
-        let (mut c, filler) = window_with_a_missed_paint(64, 4 * RECOVERED_ROWS);
-        let strip = 64 * usize::from(RECOVERED_ROWS) * BYTES_PER_PIXEL;
-        c.release_reservation(strip + 1);
-        let mut shown = vec![0; 4 * strip];
-        for _ in 0..4 {
+        const ROW: usize = 64 * BYTES_PER_PIXEL;
+        let (mut c, filler) = window_with_a_missed_paint(64, 512);
+        assert!(c.has_late_paints());
+        // The descriptor of the refused paint is free again, but that is less than a row.
+        c.release_reservation(5 * ROW);
+        let mut shown = vec![0; 512 * ROW];
+        let mut calls = 0;
+        while c.has_late_paints() {
             let updates = c.drain_window_updates();
-            assert_eq!(updates.len(), 1, "no more than fits");
+            let bytes: usize = updates.iter().map(|update| update.data.len()).sum();
+            assert!(
+                (ROW..=5 * ROW + size_of::<DirtyRegion>()).contains(&bytes),
+                "{bytes} bytes"
+            );
             paint_window(&mut shown, 64, &updates);
+            calls += 1;
         }
+        assert!((103..512).contains(&calls), "{calls} calls");
         assert!(shown.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
         assert!(c.drain_window_updates().is_empty());
-        c.release_reservation(filler - strip - 1);
-        assert_eq!(c.allocated_bytes, 4 * strip);
+        c.release_reservation(filler - 5 * ROW);
+        assert_eq!(c.allocated_bytes, 512 * ROW);
     }
 
     // oracle: mutant painting the surface that a window had before over its new one
     #[test]
     fn a_missed_paint_is_not_for_a_window_with_a_new_surface() {
         let (mut c, filler) = window_with_a_missed_paint(8, 8);
+        // Another one that is not complete yet, and could not be recorded either.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        c.solid_fill(1, &GRAY, &[rect(0, 0, 8, 8)]);
         c.release_reservation(filler);
         c.create_surface(2, 8, 8, PixelFormat::XRgb);
         c.map_surface_to_window(2, 7, (8, 8), (8, 8));
         c.end_frame();
+        assert!(!c.has_late_paints());
         let mut shown = vec![1; 8 * 8 * BYTES_PER_PIXEL];
         paint_window(&mut shown, 8, &c.drain_window_updates());
         assert!(shown.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0xFF]));

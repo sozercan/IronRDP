@@ -796,6 +796,14 @@ impl GraphicsPipelineClient {
         self.compositor.drain_window_updates()
     }
 
+    /// Whether [`Self::drain_window_updates`] can have more without anything new from the server:
+    /// the parts of a window that did not fit in memory at once. Present what a call returned, then
+    /// call it again, until this is false or a call returns nothing.
+    #[must_use]
+    pub fn has_late_window_updates(&self) -> bool {
+        self.compositor.has_late_paints()
+    }
+
     /// Take the most recent graphics-output extent announced by `ResetGraphics`.
     ///
     /// The returned dimensions satisfy the protocol's output limit and the

@@ -423,6 +423,10 @@ fn desktop_first() -> Compositor {
     })
 }
 
+fn window_bytes(c: &mut Compositor) -> usize {
+    c.drain_window_updates().iter().map(|update| update.data.len()).sum()
+}
+
 fn window_first() -> Compositor {
     mixed_snapshot(|c| {
         c.map_surface_to_window(2, 7, (2, 2), (2, 2));
@@ -434,16 +438,14 @@ fn window_first() -> Compositor {
 #[test]
 fn desktop_view_reserves_space_before_a_later_window() {
     let mut c = desktop_first();
-    assert!(c.drain_window_updates().is_empty());
+    // One of its two rows fits beside the desktop.
+    assert_eq!(window_bytes(&mut c), 8);
     assert_eq!(
         c.drain_output_views().map(|view| view.data.len()).collect::<Vec<_>>(),
         [16]
     );
-    assert_eq!(
-        c.drain_window_updates().len(),
-        1,
-        "the window follows once there is room"
-    );
+    assert_eq!(window_bytes(&mut c), 8, "the other row follows once there is room");
+    assert!(!c.has_late_paints());
     assert_eq!(c.allocated_bytes(), MIXED_RESIDENT);
 }
 
@@ -451,15 +453,13 @@ fn desktop_view_reserves_space_before_a_later_window() {
 #[test]
 fn owned_desktop_reserves_space_before_a_later_window() {
     let mut c = desktop_first();
-    assert!(c.drain_window_updates().is_empty());
+    // One of its two rows fits beside the desktop.
+    assert_eq!(window_bytes(&mut c), 8);
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].data.len(), 16);
-    assert_eq!(
-        c.drain_window_updates().len(),
-        1,
-        "the window follows once there is room"
-    );
+    assert_eq!(window_bytes(&mut c), 8, "the other row follows once there is room");
+    assert!(!c.has_late_paints());
     assert_eq!(c.allocated_bytes(), MIXED_RESIDENT);
 }
 

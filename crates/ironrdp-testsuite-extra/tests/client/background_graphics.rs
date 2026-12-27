@@ -7,7 +7,9 @@ use ironrdp_client::output_channel::output_channel;
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::pdu::{CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToWindowPdu, PixelFormat};
+use ironrdp_egfx::pdu::{
+    CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat,
+};
 use ironrdp_graphics::zgfx::wrap_uncompressed;
 
 struct Recorder(mpsc::Sender<(u32, thread::ThreadId)>);
@@ -45,6 +47,54 @@ async fn frames_complete_in_order_off_the_session_thread() {
         assert_eq!(completed, id);
         assert_ne!(worker, thread::current().id());
     }
+}
+
+// oracle: mutant waiting for another command while a window still misses a part
+#[tokio::test]
+async fn a_window_larger_than_the_free_memory_arrives_while_the_server_is_quiet() {
+    let (tx, _rx) = mpsc::channel();
+    let mut graphics = GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Recorder(tx)), None)).unwrap();
+    let (output, _events) = output_channel(1);
+    graphics.start(7).unwrap();
+    // All but 64 of 512 MiB. The operating system provides no memory for what is never written.
+    let mut commands: Vec<_> = (1..8)
+        .map(|surface_id| (surface_id, 4096))
+        .chain([(8, 64)])
+        .map(|(surface_id, edge)| {
+            GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id,
+                width: edge,
+                height: edge,
+                pixel_format: PixelFormat::XRgb,
+            })
+        })
+        .collect();
+    // 96 MiB.
+    commands.push(GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+        surface_id: 8,
+        window_id: 42,
+        mapped_width: 64,
+        mapped_height: 64,
+        target_width: 6144,
+        target_height: 4096,
+    }));
+    commands.push(GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }));
+    for command in &commands {
+        graphics
+            .process(7, &wrap_uncompressed(&encode_vec(command).unwrap()))
+            .unwrap();
+    }
+    let mut painted = 0;
+    for _ in 0..commands.len() + 2 {
+        let (_, part) = tokio::time::timeout(Duration::from_secs(10), graphics.next(&output))
+            .await
+            .expect("another part, without another command")
+            .unwrap();
+        painted += usize::from(!part.is_empty());
+    }
+    assert_eq!(painted, 2);
+    let more = tokio::time::timeout(Duration::from_millis(200), graphics.next(&output)).await;
+    assert!(more.is_err(), "nothing is missing");
 }
 
 struct Paused {
