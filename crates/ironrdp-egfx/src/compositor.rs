@@ -56,6 +56,9 @@ const MAX_OUTPUT_DIM: u16 = 32766;
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_COMPOSITOR_BYTES: usize = 512 * 1024 * 1024;
 
+/// The height of a strip of a window that is painted late.
+const RECOVERED_ROWS: u16 = 128;
+
 /// A rectangular region of the graphics output whose pixels changed within a frame.
 ///
 /// `region` is in output space (after a surface-to-output mapping), using the
@@ -195,8 +198,11 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
-    /// Whether the budget refused a paint of that window, which the server does not send again.
-    missed_paint: bool,
+    /// What the budget refused to paint of that window, from completed frames. The server does
+    /// not send it again.
+    missed: Option<ExclusiveRectangle>,
+    /// What it refused to note while the server draws a frame, which `EndFrame` adds to `missed`.
+    unrecorded: Option<ExclusiveRectangle>,
     /// SolidFill uses the original pixel format even after a separate alpha update.
     pixel_format: PixelFormat,
     /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
@@ -421,6 +427,8 @@ pub(crate) struct Compositor {
     reserved_bytes: usize,
     output_width: u16,
     output_height: u16,
+    /// Whether the server drew something since the last `EndFrame`, even if that was not recorded.
+    drawing: bool,
     /// Regions dirtied since the last `EndFrame`, invisible until commit.
     frame: Vec<DirtyRegion>,
     /// At most one paint can copy previous window rows. Keep its index and source row
@@ -645,7 +653,8 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
-                missed_paint: false,
+                missed: None,
+                unrecorded: None,
                 pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
             },
@@ -713,6 +722,7 @@ impl Compositor {
         };
         surface.mapping = Some(mapping);
         surface.window = None;
+        surface.missed = None;
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
@@ -755,6 +765,13 @@ impl Compositor {
         self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
+        // The window is painted as a whole, and no longer from the surface that it had before.
+        surface.missed = None;
+        for (other, surface) in &mut self.surfaces {
+            if *other != id && surface.window.is_some_and(|window| window.window_id == window_id) {
+                surface.missed = None;
+            }
+        }
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
     }
@@ -1151,6 +1168,14 @@ impl Compositor {
     /// Preserve it until the consumer drains it, or snapshot it before a later command can change it.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn end_frame(&mut self) {
+        self.drawing = false;
+        for surface in self.surfaces.values_mut() {
+            if let Some(rect) = surface.unrecorded.take()
+                && surface.window.is_some()
+            {
+                extend(&mut surface.missed, &rect);
+            }
+        }
         if self.frame.is_empty() {
             return;
         }
@@ -1369,34 +1394,34 @@ impl Compositor {
         }))
     }
 
-    /// Take all committed window updates, leaving the pending set empty. A window that missed a
-    /// paint, as the budget could not hold it, is painted as a whole once there is room.
+    /// Take all committed window updates, leaving the pending set empty.
+    ///
+    /// What the budget refused before follows once there is room. All of that shares one allowance,
+    /// and goes in strips, so that a window larger than the free space arrives over several calls.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn drain_window_updates(&mut self) -> Vec<WindowUpdate> {
         let mut drained = self.take_window_updates();
         // Not while the server draws the next frame there.
-        if !self.frame.is_empty() {
+        if self.drawing {
             return drained;
         }
-        let missed: Vec<u16> = self
+        let missed: Vec<_> = self
             .surfaces
             .iter_mut()
-            .filter_map(|(id, surface)| core::mem::take(&mut surface.missed_paint).then_some(*id))
+            .filter_map(|(id, surface)| Some((*id, surface.window?, surface.missed.take()?)))
             .collect();
-        for surface_id in missed {
-            let Some(window) = self.surfaces.get(&surface_id).and_then(|surface| surface.window) else {
-                continue;
-            };
-            let rect = ExclusiveRectangle {
-                left: 0,
-                top: 0,
-                right: window.mapped_width,
-                bottom: window.mapped_height,
-            };
-            self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
-            // One at a time, as each can need all the room there is.
-            drained.append(&mut self.take_window_updates());
+        for (surface_id, window, missed) in missed {
+            for top in (missed.top..missed.bottom).step_by(usize::from(RECOVERED_ROWS)) {
+                let rect = ExclusiveRectangle {
+                    top,
+                    bottom: missed.bottom.min(top.saturating_add(RECOVERED_ROWS)),
+                    ..missed
+                };
+                // One that is refused again stays for the next call.
+                self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
+            }
         }
+        drained.append(&mut self.take_window_updates());
         drained
     }
 
@@ -1486,7 +1511,7 @@ impl Compositor {
         if !self.charge(len) {
             self.scrolls.remove(&window.window_id);
             if let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) {
-                surface.missed_paint = true;
+                extend(&mut surface.missed, &dirty.rect);
             }
             return;
         }
@@ -1562,6 +1587,7 @@ impl Compositor {
         if right <= left || bottom <= top {
             return;
         }
+        self.drawing = true;
         let rect = ExclusiveRectangle {
             left,
             top,
@@ -1600,6 +1626,9 @@ impl Compositor {
         // `RDPGFX_POINT16` that can create it.
         if !self.charge(size_of::<DirtyRegion>()) {
             self.forget_scrolls(surface_id);
+            if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                extend(&mut surface.unrecorded, &rect);
+            }
             return;
         }
         if first_dirty.is_none() {
@@ -1659,6 +1688,19 @@ fn merge_window_tiles(mut tiles: &mut [DirtyRegion]) -> &[DirtyRegion] {
         tiles = &mut tiles[..=last];
     }
     tiles
+}
+
+/// Grow `area` to include `rect`.
+fn extend(area: &mut Option<ExclusiveRectangle>, rect: &ExclusiveRectangle) {
+    *area = Some(match area.take() {
+        Some(area) => ExclusiveRectangle {
+            left: area.left.min(rect.left),
+            top: area.top.min(rect.top),
+            right: area.right.max(rect.right),
+            bottom: area.bottom.max(rect.bottom),
+        },
+        None => rect.clone(),
+    });
 }
 
 /// Whether `outer` fully contains `inner`, both in the exclusive convention.
@@ -2906,6 +2948,74 @@ mod tests {
         assert_eq!(c.allocated_bytes, 64 * 64 * BYTES_PER_PIXEL);
     }
 
+    /// A window that missed a paint while the budget was full, and the reservation that filled it.
+    fn window_with_a_missed_paint(width: u16, height: u16) -> (Compositor, usize) {
+        let mut c = Compositor::default();
+        c.create_surface(1, width, height, PixelFormat::XRgb);
+        let size = (u32::from(width), u32::from(height));
+        c.map_surface_to_window(1, 7, size, size);
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let filler = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, filler));
+        c.solid_fill(1, &GRAY, &[rect(0, 0, width, height)]);
+        c.end_frame();
+        assert!(c.drain_window_updates().is_empty());
+        (c, filler)
+    }
+
+    // oracle: mutant retrying only the whole window, which never fits
+    #[test]
+    fn a_missed_paint_arrives_in_parts_if_the_window_does_not_fit() {
+        let (mut c, filler) = window_with_a_missed_paint(64, 4 * RECOVERED_ROWS);
+        let strip = 64 * usize::from(RECOVERED_ROWS) * BYTES_PER_PIXEL;
+        c.release_reservation(strip + 1);
+        let mut shown = vec![0; 4 * strip];
+        for _ in 0..4 {
+            let updates = c.drain_window_updates();
+            assert_eq!(updates.len(), 1, "no more than fits");
+            paint_window(&mut shown, 64, &updates);
+        }
+        assert!(shown.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+        assert!(c.drain_window_updates().is_empty());
+        c.release_reservation(filler - strip - 1);
+        assert_eq!(c.allocated_bytes, 4 * strip);
+    }
+
+    // oracle: mutant painting the surface that a window had before over its new one
+    #[test]
+    fn a_missed_paint_is_not_for_a_window_with_a_new_surface() {
+        let (mut c, filler) = window_with_a_missed_paint(8, 8);
+        c.release_reservation(filler);
+        c.create_surface(2, 8, 8, PixelFormat::XRgb);
+        c.map_surface_to_window(2, 7, (8, 8), (8, 8));
+        c.end_frame();
+        let mut shown = vec![1; 8 * 8 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 8, &c.drain_window_updates());
+        assert!(shown.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0xFF]));
+    }
+
+    // oracle: mutant forgetting a write whose region could not be recorded, or showing it before EndFrame
+    #[test]
+    fn an_unrecorded_write_arrives_after_its_frame() {
+        let (mut c, filler) = window_with_a_missed_paint(8, 8);
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        let white = Color {
+            b: 0xFF,
+            g: 0xFF,
+            r: 0xFF,
+            xa: 0,
+        };
+        c.solid_fill(1, &white, &[rect(0, 0, 8, 8)]);
+        assert!(c.frame.is_empty(), "there was no room to record it");
+        c.release_reservation(filler);
+        assert!(c.drain_window_updates().is_empty(), "the frame is not complete");
+        c.end_frame();
+        let mut shown = vec![0; 8 * 8 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 8, &c.drain_window_updates());
+        assert!(shown.iter().all(|&byte| byte == 0xFF));
+    }
+
     /// The cache twin of the surface double-charge: repeatedly caching into one slot
     /// replaces the tile, so it must not accumulate charge.
     #[test]
@@ -3108,10 +3218,12 @@ mod tests {
         c.end_frame();
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
         let updates = c.drain_window_updates();
-        assert_eq!(updates.len(), 1);
+        assert_eq!(updates.len(), 2, "the correction follows once the scroll is out");
         assert!(updates[0].scroll_rows.is_empty());
         assert_eq!(updates[0].data.len(), bytes);
         assert_eq!(&updates[0].data[796..800], &[1, 2, 3, 255]);
+        assert_eq!(updates[1].region, rect(199, 0, 201, 1));
+        assert_eq!(updates[1].data, [1, 2, 3, 255, 4, 5, 6, 255]);
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - bytes);
     }
 
