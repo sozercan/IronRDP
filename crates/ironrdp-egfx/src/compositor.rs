@@ -723,6 +723,7 @@ impl Compositor {
         surface.mapping = Some(mapping);
         surface.window = None;
         surface.missed = None;
+        self.owners.retain(|_, owner| *owner != id);
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
@@ -767,6 +768,8 @@ impl Compositor {
         surface.window = Some(window);
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
+        // No more entries than surfaces, however often the server maps them.
+        self.owners.retain(|_, owner| *owner != id);
         self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
@@ -3038,6 +3041,19 @@ mod tests {
         let mut shown = vec![1; 8 * 8 * BYTES_PER_PIXEL];
         paint_window(&mut shown, 8, &c.drain_window_updates());
         assert!(shown.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0xFF]));
+    }
+
+    // oracle: mutant keeping an owner for each window that a surface ever had
+    #[test]
+    fn a_surface_owns_one_window_at_a_time() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        for window_id in 0..100 {
+            c.map_surface_to_window(1, window_id, (1, 1), (1, 1));
+        }
+        assert_eq!(c.owners.len(), 1);
+        c.map_surface(1, 0, 0);
+        assert!(c.owners.is_empty());
     }
 
     // oracle: mutant forgetting a write whose region could not be recorded, or showing it before EndFrame
