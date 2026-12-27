@@ -458,6 +458,25 @@ impl ActiveStage {
         (composited.region, composited.window_updates)
     }
 
+    /// Paints all of a RemoteApp window again, with a graphics pipeline that runs in this stage.
+    ///
+    /// Use this when updates came before the application knew the window: the server sends what it drew once.
+    /// What does not fit in memory at once, or comes in the middle of a frame, follows with the next graphics
+    /// message, like other paints that are late.
+    pub fn repaint_window(&mut self, image: &DecodedImage, window_id: u64) -> Vec<ActiveStageOutput> {
+        let windows = if let Some(mut gfx) = self.get_dvc_mut::<GraphicsPipelineClient>()
+            && gfx.processor_mut().repaint_window(window_id)
+        {
+            gfx.processor_mut().drain_window_updates()
+        } else {
+            Vec::new()
+        };
+        let mut outputs = Vec::new();
+        self.damage_regions.clear();
+        self.push_graphics_updates(image, &mut outputs, None, windows);
+        outputs
+    }
+
     /// Applies one ordered batch from a graphics pipeline running outside the active stage.
     /// Only the session touches the desktop image, including the software pointer and resize state.
     pub fn present_graphics_output(

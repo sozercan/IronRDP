@@ -97,6 +97,55 @@ async fn a_window_larger_than_the_free_memory_arrives_while_the_server_is_quiet(
     assert!(more.is_err(), "nothing is missing");
 }
 
+// oracle: mutant dropping a request once the queue is full, or taking the place of a message
+#[tokio::test]
+async fn a_window_is_painted_again_on_request() {
+    let (tx, _rx) = mpsc::channel();
+    let mut graphics = GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Recorder(tx)), None)).unwrap();
+    let (output, _events) = output_channel(1);
+    graphics.start(7).unwrap();
+    let commands = [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+            surface_id: 1,
+            window_id: 42,
+            mapped_width: 2,
+            mapped_height: 2,
+        }),
+        GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+    ];
+    for command in &commands {
+        graphics
+            .process(7, &wrap_uncompressed(&encode_vec(command).unwrap()))
+            .unwrap();
+    }
+    // More than the queue holds, and nothing takes the results yet.
+    for window_id in 0..1000 {
+        graphics.repaint_window(window_id);
+    }
+    // The server can still send as much as before.
+    for id in 2..30 {
+        graphics.process(7, &frame(id)).unwrap();
+    }
+    let mut painted = 0;
+    while let Ok(part) = tokio::time::timeout(Duration::from_millis(500), graphics.next(&output)).await {
+        painted += usize::from(!part.unwrap().1.is_empty());
+    }
+    assert_eq!(painted, 2, "once by its frame, and once on request");
+
+    graphics.repaint_window(42);
+    let (_, part) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!part.is_empty());
+}
+
 struct Paused {
     entered: mpsc::Sender<()>,
     resume: mpsc::Receiver<()>,
