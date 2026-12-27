@@ -29,10 +29,9 @@ fn a_full_repaint_borrows_pixels_even_when_only_the_descriptor_fits() {
     c.apply_bitmap(1, &rect(0, 0, 64, 32), &[0x42; 64 * 32 * 4]);
     c.end_frame();
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES);
-    // A 64-byte cache store still cannot fit after giving up the descriptor.
-    // Refusing the store must leave the borrowed repaint intact.
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
-    assert!(c.cache_entries().is_empty());
+    // A 64-byte reservation still cannot fit after giving up the descriptor.
+    // Refusing it must leave the borrowed repaint intact.
+    assert!(!c.reserve_for_surface(1, 64));
     {
         let mut views = c.drain_output_views();
         let update = views.next().unwrap();
@@ -134,40 +133,40 @@ fn one_pixel_output_with_a_hidden_surface() -> Compositor {
     c
 }
 
-fn check_cached_paint(mut c: Compositor) {
+fn check_later_reservation(mut c: Compositor) {
     c.end_frame();
     drop(c.drain_output_views());
     let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes() - DESCRIPTOR_BYTES;
     assert!(c.reserve_for_surface(1, reserve));
     c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
     c.end_frame();
-    c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
-    c.release_reservation(reserve);
-    c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
+    assert!(c.reserve_for_surface(1, 4));
+    c.release_reservation(reserve + 4);
+    c.surface_to_surface(1, 2, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]);
     c.end_frame();
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].data, [1, 2, 3, 255]);
-    assert_eq!(c.allocated_bytes(), 12);
+    assert_eq!(c.allocated_bytes(), 8);
 }
 
 // oracle: mutant retaining unmapped regions until the next drain.
 #[test]
-fn unmapped_regions_do_not_displace_a_later_cached_paint() {
-    check_cached_paint(one_pixel_output_with_a_hidden_surface());
+fn unmapped_regions_do_not_displace_a_later_reservation() {
+    check_later_reservation(one_pixel_output_with_a_hidden_surface());
 }
 
 // oracle: mutant charging a mapped but entirely clipped region after EndFrame.
 #[test]
-fn offscreen_regions_do_not_displace_a_later_cached_paint() {
+fn offscreen_regions_do_not_displace_a_later_reservation() {
     let mut c = one_pixel_output_with_a_hidden_surface();
     c.map_surface(1, 1, 0);
-    check_cached_paint(c);
+    check_later_reservation(c);
 }
 
 // oracle: mutant keeping two ten-byte descriptors when the previous drain needed only eight pixel bytes.
 #[test]
-fn tiny_visible_changes_leave_room_for_a_later_cached_paint() {
+fn tiny_visible_changes_leave_room_for_a_later_reservation() {
     let mut c = Compositor::default();
     c.reset(2, 1);
     c.create_surface(1, 2, 1, PixelFormat::XRgb);
@@ -180,9 +179,9 @@ fn tiny_visible_changes_leave_room_for_a_later_cached_paint() {
     c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
     c.apply_bitmap(1, &rect(1, 0, 2, 1), &[4, 5, 6, 255]);
     c.end_frame();
-    c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
-    c.release_reservation(reserve);
-    c.cache_to_surface(7, 1, &[Point { x: 1, y: 0 }]);
+    assert!(c.reserve_for_surface(1, 4));
+    c.release_reservation(reserve + 4);
+    c.surface_to_surface(1, 1, &rect(0, 0, 1, 1), &[Point { x: 1, y: 0 }]);
     c.end_frame();
 
     let updates = c.drain_output();
@@ -191,7 +190,7 @@ fn tiny_visible_changes_leave_room_for_a_later_cached_paint() {
     assert_eq!(updates[1].data, [4, 5, 6, 255]);
     assert_eq!(updates[2].region, rect(1, 0, 2, 1));
     assert_eq!(updates[2].data, [1, 2, 3, 255]);
-    assert_eq!(c.allocated_bytes(), 12);
+    assert_eq!(c.allocated_bytes(), 8);
 }
 
 // oracle: mutant scaling after clipping changes the sampling coordinates.
@@ -381,26 +380,25 @@ fn a_window_snapshot_can_leave_too_little_space_for_a_desktop_view() {
     assert_eq!(c.allocated_bytes(), resident);
 }
 
-// oracle: mutant allowing a post-commit cache allocation to displace an owned repaint.
+// oracle: mutant allowing a post-commit reservation to displace an owned repaint.
 #[test]
-fn later_cache_writes_cannot_displace_a_committed_frame() {
+fn later_reservations_cannot_displace_a_committed_frame() {
     let mut c = Compositor::default();
     c.reset(8, 8);
     c.create_surface(1, 8, 8, PixelFormat::XRgb);
-    // Enough room for the snapshot and a later one-pixel change, but not a 4x4 tile.
+    // Enough room for the snapshot and a later one-pixel change, but not the size of a 4x4 tile.
     let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes() - 8 * 8 * 4 - DESCRIPTOR_BYTES;
     assert!(c.reserve_for_surface(1, reserve));
     c.map_surface(1, 0, 0);
     c.apply_bitmap(1, &rect(0, 0, 8, 8), &[1; 8 * 8 * 4]);
     c.end_frame();
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+    assert!(!c.reserve_for_surface(1, 64));
     c.apply_bitmap(1, &rect(0, 0, 1, 1), &[2; 4]);
     c.end_frame();
     let updates = c.drain_output();
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0].data, [1; 8 * 8 * 4]);
     assert_eq!(updates[1].data, [2; 4]);
-    assert!(c.cache_entries().is_empty());
     assert_eq!(c.allocated_bytes(), reserve + 8 * 8 * 4);
 }
 
@@ -436,11 +434,16 @@ fn window_first() -> Compositor {
 #[test]
 fn desktop_view_reserves_space_before_a_later_window() {
     let mut c = desktop_first();
+    assert!(c.drain_window_updates().is_empty());
     assert_eq!(
         c.drain_output_views().map(|view| view.data.len()).collect::<Vec<_>>(),
         [16]
     );
-    assert!(c.drain_window_updates().is_empty());
+    assert_eq!(
+        c.drain_window_updates().len(),
+        1,
+        "the window follows once there is room"
+    );
     assert_eq!(c.allocated_bytes(), MIXED_RESIDENT);
 }
 
@@ -448,10 +451,15 @@ fn desktop_view_reserves_space_before_a_later_window() {
 #[test]
 fn owned_desktop_reserves_space_before_a_later_window() {
     let mut c = desktop_first();
+    assert!(c.drain_window_updates().is_empty());
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].data.len(), 16);
-    assert!(c.drain_window_updates().is_empty());
+    assert_eq!(
+        c.drain_window_updates().len(),
+        1,
+        "the window follows once there is room"
+    );
     assert_eq!(c.allocated_bytes(), MIXED_RESIDENT);
 }
 
@@ -475,7 +483,7 @@ fn earlier_window_leaves_no_room_for_an_owned_desktop_update() {
 
 // oracle: mutant reserving only the descriptors when the full repaint does not fit.
 #[test]
-fn partial_snapshot_admission_survives_a_cache_store_and_a_write() {
+fn partial_snapshot_admission_survives_a_reservation_and_a_write() {
     let mut c = Compositor::default();
     c.reset(16, 1);
     c.create_surface(1, 16, 1, PixelFormat::XRgb);
@@ -483,13 +491,13 @@ fn partial_snapshot_admission_survives_a_cache_store_and_a_write() {
     c.end_frame();
     drop(c.drain_output_views());
     // Admit 32 bytes, skip 20.
-    // A 16-byte tile would fit alongside two descriptors but must not displace the first 32-byte strip.
+    // 16 bytes would fit alongside two descriptors but must not displace the first 32-byte strip.
     let resident = MAX_COMPOSITOR_BYTES - 44;
     assert!(c.reserve_for_surface(1, resident - c.allocated_bytes()));
     c.apply_bitmap(1, &rect(0, 0, 8, 1), &[1; 32]);
     c.apply_bitmap(1, &rect(10, 0, 15, 1), &[2; 20]);
     c.end_frame();
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
+    assert!(!c.reserve_for_surface(1, 16));
     c.apply_bitmap(1, &rect(0, 0, 1, 1), &[3; 4]);
     c.end_frame();
 
@@ -498,33 +506,32 @@ fn partial_snapshot_admission_survives_a_cache_store_and_a_write() {
     assert_eq!(updates[0].region, rect(0, 0, 8, 1));
     assert_eq!(updates[0].data, [1; 32]);
     assert_eq!(updates[1].data, [3; 4]);
-    assert!(c.cache_entries().is_empty());
     assert_eq!(c.allocated_bytes(), resident);
 }
 
 // With 44 bytes available at EndFrame, only the second strip fits as a copy.
-// Evicting the cache tile returns four bytes per pixel before the next command.
-fn after_tile_eviction(width: u16) -> Compositor {
+// Releasing a reservation returns four bytes per pixel before the next command.
+fn after_release(width: u16) -> Compositor {
     let mut c = Compositor::default();
     c.reset(24, 1);
     c.create_surface(1, 24, 1, PixelFormat::XRgb);
     c.map_surface(1, 0, 0);
     c.end_frame();
     drop(c.drain_output_views());
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, width, 1));
+    assert!(c.reserve_for_surface(1, usize::from(width) * 4));
     assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - 44 - c.allocated_bytes()));
     c.apply_bitmap(1, &rect(0, 0, 12, 1), &[1; 48]);
     c.apply_bitmap(1, &rect(14, 0, 22, 1), &[2; 32]);
     c.end_frame();
-    c.evict_cache_entry(7);
+    c.release_reservation(usize::from(width) * 4);
     c
 }
 
 // oracle: mutant an earlier skipped strip takes the space reserved for a later one.
 #[test]
-fn partial_snapshot_admission_cannot_change_after_cache_eviction() {
+fn partial_snapshot_admission_cannot_change_after_a_release() {
     // 60 bytes can hold either strip, but cannot hold both.
-    let mut c = after_tile_eviction(4);
+    let mut c = after_release(4);
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].region, rect(14, 0, 22, 1));
@@ -532,11 +539,11 @@ fn partial_snapshot_admission_cannot_change_after_cache_eviction() {
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - 60);
 }
 
-// oracle: mutant a cache eviction frees enough bytes for both strips, but the earlier one never gets copied.
+// oracle: mutant a release frees enough bytes for both strips, but the earlier one never gets copied.
 #[test]
-fn freed_cache_space_preserves_a_borrowed_strip_before_the_next_write() {
+fn freed_space_preserves_a_borrowed_strip_before_the_next_write() {
     // 92 bytes can hold both copies and the pending descriptor.
-    let mut c = after_tile_eviction(12);
+    let mut c = after_release(12);
     let first = rect(0, 0, 12, 1);
     c.apply_bitmap(1, &first, &[3; 48]);
     let updates = c.drain_output();
@@ -552,7 +559,7 @@ fn freed_cache_space_preserves_a_borrowed_strip_before_the_next_write() {
 #[test]
 fn recovering_a_strip_cannot_displace_the_next_frame() {
     // 80 bytes can hold both strips, but no further descriptor.
-    let mut c = after_tile_eviction(9);
+    let mut c = after_release(9);
     let first = rect(0, 0, 12, 1);
     c.apply_bitmap(1, &first, &[3; 48]);
     c.end_frame();
@@ -568,7 +575,7 @@ fn recovering_a_strip_cannot_displace_the_next_frame() {
 // oracle: mutant releasing space after reclamation lets a second optional snapshot trigger another queue scan.
 #[test]
 fn optional_snapshots_can_be_reclaimed_only_once_between_drains() {
-    let mut c = after_tile_eviction(12);
+    let mut c = after_release(12);
     let strip = rect(0, 0, 12, 1);
     c.apply_bitmap(1, &strip, &[3; 48]);
 
@@ -594,7 +601,7 @@ fn optional_snapshots_can_be_reclaimed_only_once_between_drains() {
 // oracle: mutant reclaiming an optional copy after reset already returned its bytes.
 #[test]
 fn a_reset_cannot_reclaim_a_discarded_snapshot_twice() {
-    let mut c = after_tile_eviction(12);
+    let mut c = after_release(12);
     c.apply_bitmap(1, &rect(0, 0, 12, 1), &[3; 48]);
     c.reset(24, 1);
     assert_snapshots_returned_once(&mut c);
@@ -602,20 +609,19 @@ fn a_reset_cannot_reclaim_a_discarded_snapshot_twice() {
 
 // oracle: mutant a drain or reset releases optional pixels but a later reservation can reclaim them again.
 fn assert_snapshots_returned_once(c: &mut Compositor) {
-    // Eviction left 92 bytes and the unfinished frame still needs its descriptor.
+    // The release left 92 bytes and the unfinished frame still needs its descriptor.
     let available = 92 - DESCRIPTOR_BYTES;
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - available);
     assert!(!c.reserve_for_surface(1, available + 1));
     assert!(c.reserve_for_surface(1, available));
 }
 
-// oracle: mutant releasing a recovered copy for a cache allocation that cannot fit even after reclamation.
+// oracle: mutant releasing a recovered copy for a reservation that cannot fit even after reclamation.
 #[test]
-fn refusing_an_oversized_tile_preserves_recovered_pixels() {
-    let mut c = after_tile_eviction(12);
+fn refusing_an_oversized_reservation_preserves_recovered_pixels() {
+    let mut c = after_release(12);
     c.apply_bitmap(1, &rect(0, 0, 12, 1), &[3; 48]);
-    c.surface_to_cache(1, 8, 123, &rect(0, 0, 24, 1));
-    assert!(c.cache_entries().is_empty());
+    assert!(!c.reserve_for_surface(1, 96));
     let mut views = c.drain_output_views();
     assert_eq!(views.next().unwrap().data.as_ref(), [1; 48]);
     assert_eq!(views.next().unwrap().data.as_ref(), [2; 32]);
@@ -634,11 +640,11 @@ fn extra_row_views_leave_work_for_a_later_admitted_repaint() {
     c.map_surface(1, 0, 0);
     c.end_frame();
     drop(c.drain_output_views());
-    let resident = MAX_COMPOSITOR_BYTES - 4096;
+    let resident = MAX_COMPOSITOR_BYTES - 8192;
     assert!(c.reserve_for_surface(1, resident - c.allocated_bytes()));
     // A complete set of overlapping 1 MiB views would use the entire work allowance.
     // Only the final pixel fits as a snapshot.
-    for _ in 0..128 {
+    for _ in 0..MAX_COMPOSITOR_BYTES / (2 << 20) {
         c.apply_bitmap(1, &rect(0, 0, 512, 512), &pixels);
         c.apply_bitmap(1, &rect(1, 0, 513, 512), &pixels);
     }
@@ -646,7 +652,7 @@ fn extra_row_views_leave_work_for_a_later_admitted_repaint() {
     c.end_frame();
     {
         let mut views = c.drain_output_views();
-        for _ in 0..255 {
+        for _ in 0..MAX_COMPOSITOR_BYTES / (1 << 20) - 1 {
             assert_eq!(views.next().unwrap().region.bottom, 512);
         }
         assert_eq!(views.next().unwrap().region, rect(0, 0, 1, 1));
@@ -657,14 +663,14 @@ fn extra_row_views_leave_work_for_a_later_admitted_repaint() {
 
 // oracle: mutant snapshotting when len == free discards both completed repaints.
 #[test]
-fn a_cache_tile_that_exactly_fits_keeps_completed_rows() {
+fn a_reservation_that_exactly_fits_keeps_completed_rows() {
     let mut c = Compositor::default();
     c.reset(16, 1);
     c.create_surface(1, 16, 1, PixelFormat::XRgb);
     c.map_surface(1, 0, 0);
     c.end_frame();
     drop(c.drain_output_views());
-    // Leave room for two descriptors and a one-pixel tile, but neither 28-byte copy.
+    // Leave room for two descriptors and one pixel, but neither 28-byte copy.
     let resident = MAX_COMPOSITOR_BYTES - 2 * DESCRIPTOR_BYTES - 4;
     assert!(c.reserve_for_surface(1, resident - c.allocated_bytes()));
     let left = rect(0, 0, 7, 1);
@@ -672,9 +678,8 @@ fn a_cache_tile_that_exactly_fits_keeps_completed_rows() {
     c.apply_bitmap(1, &left, &[5; 28]);
     c.apply_bitmap(1, &right, &[6; 28]);
     c.end_frame();
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 1, 1));
+    assert!(c.reserve_for_surface(1, 4));
 
-    assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255]);
     let updates: Vec<_> = c.drain_output_views().collect();
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0].region, left);
@@ -700,26 +705,24 @@ fn frame_with_only_the_last_pixel_admitted_for_copy() -> Compositor {
     c
 }
 
-// oracle: mutant refusing a cache store to keep an optional unscaled descriptor.
+// oracle: mutant refusing a reservation to keep an optional unscaled descriptor.
 #[test]
-fn extra_row_views_yield_to_a_cache_store_that_previously_fit() {
+fn extra_row_views_yield_to_a_reservation_that_previously_fit() {
     let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
-    // The 16-byte tile fits beside the admitted four-byte snapshot, but cannot coexist with two ten-byte descriptors.
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
+    // 16 bytes fit beside the admitted four-byte snapshot, but not together with two ten-byte descriptors.
+    assert!(c.reserve_for_surface(1, 16));
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].data, [6; 4]);
-    assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255].repeat(4));
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - 28 + 16);
 }
 
 // oracle: mutant reclaiming descriptors only if the copy leaves spare bytes.
 #[test]
-fn a_cache_tile_can_use_the_last_byte_recovered_by_copying() {
+fn a_reservation_can_use_the_last_byte_recovered_by_copying() {
     let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
-    // The four-byte copy and this 24-byte tile fit exactly.
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 6, 1));
-    assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255].repeat(6));
+    // The four-byte copy and these 24 bytes fit exactly.
+    assert!(c.reserve_for_surface(1, 24));
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES);
     let updates = c.drain_output();
     assert_eq!(updates.len(), 1);
@@ -728,12 +731,11 @@ fn a_cache_tile_can_use_the_last_byte_recovered_by_copying() {
     assert_eq!(c.allocated_bytes(), MAX_COMPOSITOR_BYTES - 4);
 }
 
-// oracle: mutant discarding a view even when doing so cannot save the cache store.
+// oracle: mutant discarding a view even when doing so cannot save the reservation.
 #[test]
-fn an_unaffordable_cache_tile_keeps_both_completed_repaints() {
+fn an_unaffordable_reservation_keeps_both_completed_repaints() {
     let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
-    c.surface_to_cache(1, 7, 123, &rect(0, 0, 7, 1));
-    assert!(c.cache_entries().is_empty());
+    assert!(!c.reserve_for_surface(1, 28));
     let updates: Vec<_> = c.drain_output_views().collect();
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0].data.as_ref(), [5; 48]);
@@ -911,7 +913,7 @@ fn reset_discards_the_desktop_snapshot_but_keeps_the_window() {
 
 // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
 #[test]
-fn draining_after_a_reset_preserves_the_retained_cache_charge() {
+fn draining_after_a_reset_preserves_the_charge_of_the_surface() {
     let mut c = Compositor::default();
     c.reset(4, 4);
     c.create_surface(1, 4, 4, PixelFormat::XRgb);
@@ -922,7 +924,7 @@ fn draining_after_a_reset_preserves_the_retained_cache_charge() {
     c.reset(2, 2);
     assert_eq!(c.drain_output_views().count(), 0);
     assert_eq!(c.cache_entries()[0].data.len(), 64);
-    assert_eq!(c.allocated_bytes(), 128);
+    assert_eq!(c.allocated_bytes(), 64);
     c.evict_cache_entry(7);
     assert_eq!(c.allocated_bytes(), 64);
     c.delete_surface(1);
@@ -1056,14 +1058,14 @@ fn overlapping_views_and_snapshots_share_one_output_work_limit() {
     drop(c.drain_output_views());
     c.apply_bitmap(1, &rect(0, 0, 512, 512), &pixels);
     c.end_frame();
-    for _ in 0..130 {
+    for _ in 0..MAX_COMPOSITOR_BYTES / (2 << 20) + 2 {
         c.apply_bitmap(1, &rect(0, 0, 512, 512), &pixels);
         c.apply_bitmap(1, &rect(1, 0, 513, 512), &pixels);
     }
     c.end_frame();
     let mut views = c.drain_output_views();
     assert!(matches!(views.next().unwrap().data, Cow::Owned(_)));
-    assert_eq!(views.count(), 255);
+    assert_eq!(views.count(), MAX_COMPOSITOR_BYTES / (1 << 20) - 1);
 }
 
 // oracle: mutant discarding the earlier snapshot or retaining a partially drained frame.

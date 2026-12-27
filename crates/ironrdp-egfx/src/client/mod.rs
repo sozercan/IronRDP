@@ -1234,7 +1234,6 @@ impl GraphicsPipelineClient {
                 );
                 self.negotiated_caps = None;
                 self.codec_caps = CodecCapabilities::default();
-                self.compositor.set_small_bitmap_cache(self.codec_caps.small_cache);
                 self.state = ClientState::Active;
                 return Ok(());
             }
@@ -1243,14 +1242,12 @@ impl GraphicsPipelineClient {
                 warn!(error = %e, "Failed to parse server's EGFX capabilities confirmation");
                 self.negotiated_caps = None;
                 self.codec_caps = CodecCapabilities::default();
-                self.compositor.set_small_bitmap_cache(self.codec_caps.small_cache);
                 self.state = ClientState::Active;
                 return Ok(());
             }
         };
 
         self.codec_caps = CodecCapabilities::from_capability_set(&cap);
-        self.compositor.set_small_bitmap_cache(self.codec_caps.small_cache);
         self.state = ClientState::Active;
         let cap = self.negotiated_caps.insert(cap);
 

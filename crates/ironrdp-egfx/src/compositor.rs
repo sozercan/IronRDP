@@ -24,7 +24,7 @@ use ironrdp_graphics::alpha::{self, AlphaDecodeError, AlphaRun};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use tracing::debug;
 
-use crate::cache::{CACHE_BYTES, CachedBitmap, SMALL_CACHE_BYTES};
+use crate::cache::{CACHE_BYTES, CachedBitmap};
 use crate::pdu::{Color, PixelFormat, Point};
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -39,21 +39,22 @@ const MAX_SCROLL_PREFIX: usize = 64;
 const MAX_SURFACE_DIM: u16 = 16384;
 const MAX_OUTPUT_DIM: u16 = 32766;
 
-/// Upper bound on the pixel bytes the compositor will hold at once, across every
-/// surface and every cache slot.
+/// Upper bound on the pixel bytes the compositor will hold at once for surfaces and what is drawn
+/// from them. The bitmap cache has [`CACHE_BYTES`] of its own.
 ///
 /// [`MAX_SURFACE_DIM`] bounds one allocation, which is not the property that
-/// matters: surfaces are keyed by `u16` and cache slots likewise, so a peer that
-/// stays under the per-edge limit can still ask for tens of thousands of them.
+/// matters: surfaces are keyed by `u16`, so a peer that stays under the per-edge
+/// limit can still ask for tens of thousands of them.
 /// This bounds the total instead.
 ///
-/// 256 MiB is chosen against what a real session needs rather than as a round
-/// number. A 4K surface is 3840*2160*4, about 33 MiB; MS-RDPEGFX servers
-/// legitimately keep a handful of those plus an offscreen cache, so this leaves
-/// room for roughly eight full-screen 4K canvases while making the 1 GiB
-/// single-surface case (16384*16384*4) impossible to reach.
+/// 512 MiB is chosen against what a real session needs rather than as a round
+/// number. A RemoteApp session has a surface for the desktop and one for each window. For a tablet
+/// with 2832 x 1993 pixels and room for two apps side by side, that is 64 MiB for the desktop and
+/// up to 38 MiB for each app that is open, with the picture its video codec refers to. After a
+/// change of the desktop's size, Windows creates the new surfaces before it deletes the old ones.
+/// The 1 GiB single-surface case (16384*16384*4) stays impossible to reach.
 #[cfg_attr(feature = "__test", visibility::make(pub))]
-const MAX_COMPOSITOR_BYTES: usize = 256 * 1024 * 1024;
+const MAX_COMPOSITOR_BYTES: usize = 512 * 1024 * 1024;
 
 /// A rectangular region of the graphics output whose pixels changed within a frame.
 ///
@@ -194,6 +195,8 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
+    /// Whether the budget refused a paint of that window, which the server does not send again.
+    missed_paint: bool,
     /// SolidFill uses the original pixel format even after a separate alpha update.
     pixel_format: PixelFormat,
     /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
@@ -407,6 +410,10 @@ pub(crate) struct Compositor {
     cache: BTreeMap<u16, CachedTile>,
     /// Advances on every cache store or paste; orders cache tiles by recency.
     use_clock: u64,
+    /// Pixel bytes in `cache`, at most [`CACHE_BYTES`]. Apart from `allocated_bytes`: the server
+    /// stores a tile once and pastes it from then on, so one that is refused because of what
+    /// surfaces take at the moment would leave every later paste of it undrawn.
+    cached_bytes: usize,
     /// Pixel bytes and dirty descriptors charged against [`MAX_COMPOSITOR_BYTES`].
     /// The running total keeps the check before each allocation O(1).
     allocated_bytes: usize,
@@ -430,8 +437,6 @@ pub(crate) struct Compositor {
     /// Bytes admitted for an owned desktop snapshot at EndFrame.
     /// The charge covers the larger of this sum and the live descriptors.
     snapshot_bytes: usize,
-    /// Whether the confirmed capabilities constrain the bitmap cache to 16 MB.
-    small_bitmap_cache: bool,
     /// Window deltas from completed frames, awaiting drain.
     ready_windows: Vec<WindowUpdate>,
     /// The mapping holds one strong reference. Only a consumer retaining a
@@ -465,8 +470,7 @@ impl Compositor {
     }
 
     /// Handle `ResetGraphics`: set the output size and drop the output deltas not yet
-    /// drained. Surfaces, window deltas and the bitmap cache are kept, the cache while it
-    /// stays within the protocol's cap.
+    /// drained. Surfaces, window deltas and the bitmap cache are kept.
     ///
     /// [3.3.5.14] Processing an RDPGFX_RESET_GRAPHICS_PDU message has the client resize the
     /// Graphics Output Buffer and nothing more, so surfaces outlive it, with the codec buffers
@@ -477,8 +481,8 @@ impl Compositor {
     ///
     /// What a reset keeps stays charged against [`MAX_COMPOSITOR_BYTES`] until the server deletes
     /// it, so a server that creates a surface's replacement before deleting the surface needs room
-    /// for both. Beside a full bitmap cache that is two 4K surfaces and their replacements; a
-    /// creation past the budget is refused like any other, and the surface's commands draw nothing.
+    /// for both. A creation past the budget is refused like any other, and the surface's commands
+    /// draw nothing.
     ///
     /// Output deltas produced before the reset are discarded, including committed ones
     /// the consumer has not drained yet: a payload may carry `EndFrame` and
@@ -512,29 +516,7 @@ impl Compositor {
             + self.reserved_bytes
             + self.ready_windows.iter().map(WindowUpdate::charge).sum::<usize>()
             + self.frame.len() * size_of::<DirtyRegion>();
-        // Within the 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server
-        // creates after the reset. A server that filled the cache past the cap could otherwise
-        // hold that room for the rest of the session, so such a cache is dropped on the reset.
-        let mut cached_bytes: usize = self.cache.values().map(|tile| tile.data.len()).sum();
-        let cap = if self.small_bitmap_cache {
-            SMALL_CACHE_BYTES
-        } else {
-            CACHE_BYTES
-        };
-        if cap < cached_bytes {
-            debug!(
-                cached_bytes,
-                cap, "Bitmap cache exceeds the MS-RDPEGFX cap; dropping it on reset"
-            );
-            self.cache.clear();
-            cached_bytes = 0;
-        }
-        self.allocated_bytes = kept_bytes + cached_bytes;
-    }
-
-    /// Apply the bitmap cache size the server confirmed (MS-RDPEGFX 3.3.1.4).
-    pub(crate) fn set_small_bitmap_cache(&mut self, small: bool) {
-        self.small_bitmap_cache = small;
+        self.allocated_bytes = kept_bytes;
     }
 
     /// Reserve only free space, without displacing any queued output.
@@ -663,6 +645,7 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
+                missed_paint: false,
                 pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
             },
@@ -1009,8 +992,7 @@ impl Compositor {
 
         // Charged before `copy_region`, not around the insert: the copy is the
         // allocation, so checking afterwards would still let a peer drive the
-        // transient the budget exists to prevent. The cache shares the surfaces'
-        // budget because both draw on the same process memory.
+        // transient the budget exists to prevent.
         if !self.claim_slot(cache_slot, len) {
             return;
         }
@@ -1019,7 +1001,7 @@ impl Compositor {
         // releasing rather than unwrapping: a charge without a matching insert would
         // leak budget permanently, which is a worse failure than a skipped tile.
         let Some(surface) = self.surfaces.get(&surface_id) else {
-            self.release(len);
+            self.cached_bytes -= len;
             return;
         };
 
@@ -1054,14 +1036,24 @@ impl Compositor {
         true
     }
 
-    /// Empty a cache slot and charge `len` bytes for its new tile, or refuse if the budget cannot
-    /// hold them, leaving the slot empty.
+    /// Empty a cache slot and charge `len` bytes for its new tile, or refuse if the cache would
+    /// exceed the size that a server can use (3.3.1.4), leaving the slot empty.
     ///
     /// The slot is released first, for the same reason as `create_surface`: `BTreeMap::insert`
     /// drops whatever occupied it, so caching repeatedly into one slot must not accumulate charge.
     fn claim_slot(&mut self, cache_slot: u16, len: usize) -> bool {
         self.evict_cache_entry(cache_slot);
-        self.charge(len)
+        let fits = len <= CACHE_BYTES - self.cached_bytes;
+        if fits {
+            self.cached_bytes += len;
+        } else {
+            debug!(
+                len,
+                cached = self.cached_bytes,
+                "Bitmap cache entry refused: the cache is full"
+            );
+        }
+        fits
     }
 
     /// Store a tile in a slot claimed with [`Self::claim_slot`], as the most recently used.
@@ -1134,7 +1126,7 @@ impl Compositor {
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn evict_cache_entry(&mut self, cache_slot: u16) {
         if let Some(tile) = self.cache.remove(&cache_slot) {
-            self.release(tile.data.len());
+            self.cached_bytes -= tile.data.len();
         }
     }
 
@@ -1377,13 +1369,42 @@ impl Compositor {
         }))
     }
 
-    /// Take all committed window updates, leaving the pending set empty.
+    /// Take all committed window updates, leaving the pending set empty. A window that missed a
+    /// paint, as the budget could not hold it, is painted as a whole once there is room.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn drain_window_updates(&mut self) -> Vec<WindowUpdate> {
-        let drained = core::mem::take(&mut self.ready_windows);
-        let released = drained.iter().map(WindowUpdate::charge).sum();
-        self.release(released);
+        let mut drained = self.take_window_updates();
+        // Not while the server draws the next frame there.
+        if !self.frame.is_empty() {
+            return drained;
+        }
+        let missed: Vec<u16> = self
+            .surfaces
+            .iter_mut()
+            .filter_map(|(id, surface)| core::mem::take(&mut surface.missed_paint).then_some(*id))
+            .collect();
+        for surface_id in missed {
+            let Some(window) = self.surfaces.get(&surface_id).and_then(|surface| surface.window) else {
+                continue;
+            };
+            let rect = ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: window.mapped_width,
+                bottom: window.mapped_height,
+            };
+            self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
+            // One at a time, as each can need all the room there is.
+            drained.append(&mut self.take_window_updates());
+        }
         drained
+    }
+
+    fn take_window_updates(&mut self) -> Vec<WindowUpdate> {
+        let taken = core::mem::take(&mut self.ready_windows);
+        let released = taken.iter().map(WindowUpdate::charge).sum();
+        self.release(released);
+        taken
     }
 
     /// INVARIANT: Both drains visit rectangles in `EndFrame` order with the original mapping.
@@ -1464,6 +1485,9 @@ impl Compositor {
         }
         if !self.charge(len) {
             self.scrolls.remove(&window.window_id);
+            if let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) {
+                surface.missed_paint = true;
+            }
             return;
         }
 
@@ -2758,10 +2782,11 @@ mod tests {
 
         c.reset(1920, 1080);
         assert_eq!(c.cache.len(), 1, "reset keeps the bitmap cache");
+        assert_eq!(c.cached_bytes, cached, "the cache stays charged");
         assert_eq!(
             c.allocated_bytes,
-            cached + 16 * 16 * BYTES_PER_PIXEL,
-            "the cache and the kept surface stay charged"
+            16 * 16 * BYTES_PER_PIXEL,
+            "the kept surface stays charged"
         );
 
         // The kept tile is still usable on a surface created after the reset.
@@ -2776,35 +2801,11 @@ mod tests {
         );
     }
 
-    /// A cache past the MS-RDPEGFX 3.3.1.4 cap is dropped on reset, so it cannot hold the
-    /// budget the surfaces created after the reset need.
-    // oracle: spec MS-RDPEGFX §3.3.1.4
+    /// A desktop resize keeps every tile: the server pastes them into the surfaces it creates
+    /// after it, and does not upload them again.
+    // oracle: mutant a reset that drops a cache over the 16 MB of `SMALL_CACHE`
     #[test]
-    fn reset_drops_a_cache_over_the_protocol_cap() {
-        const EDGE: u16 = 4096; // 64 MiB per surface, and per full-surface tile
-        let mut c = Compositor::default();
-        c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
-        for slot in 0..2 {
-            c.surface_to_cache(1, slot, 0, &rect(0, 0, EDGE, EDGE));
-        }
-        assert_eq!(c.cache.len(), 2);
-        assert!(c.cache.values().map(|tile| tile.data.len()).sum::<usize>() > CACHE_BYTES);
-
-        c.reset(1920, 1080);
-        assert!(c.cache.is_empty(), "a cache over the cap does not survive the reset");
-        // oracle: mutant the dropped cache left charged
-        assert_eq!(
-            c.allocated_bytes,
-            usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,
-            "only the kept surface stays charged"
-        );
-    }
-
-    /// A server confirming a 16 MB cache drops a larger one on reset.
-    // oracle: spec MS-RDPEGFX §3.3.1.4
-    #[test]
-    fn reset_drops_a_cache_over_the_small_cache_cap() {
+    fn reset_keeps_a_cache_over_the_small_cache_cap() {
         const EDGE: u16 = 2048; // 16 MiB per surface, and per full-surface tile
         let mut c = Compositor::default();
         c.reset(1920, 1080);
@@ -2812,48 +2813,97 @@ mod tests {
         for slot in 0..2 {
             c.surface_to_cache(1, slot, 0, &rect(0, 0, EDGE, EDGE));
         }
-        let cached: usize = c.cache.values().map(|tile| tile.data.len()).sum();
-        assert!(SMALL_CACHE_BYTES < cached && cached < CACHE_BYTES);
-
         c.reset(1920, 1080);
-        assert_eq!(c.cache.len(), 2, "a 32 MiB cache is within the 100 MB cap");
-
-        c.set_small_bitmap_cache(true);
-        c.reset(1920, 1080);
-        assert!(c.cache.is_empty(), "a 32 MiB cache exceeds the 16 MB cap");
-        // oracle: mutant a reset that releases the kept surface's charge
-        assert_eq!(
-            c.allocated_bytes,
-            usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,
-            "only the kept surface stays charged"
-        );
+        assert_eq!(c.cache.len(), 2);
     }
 
-    /// Cache slots are a second allocation pool keyed by `u16`. Charging them against
-    /// the same budget is what stops a peer from bypassing the surface limit by
-    /// parking the same pixels in tens of thousands of slots instead.
+    /// Cache slots are a second allocation pool keyed by `u16`, which holds no more than a server
+    /// can use, whatever the surfaces take.
+    // oracle: spec MS-RDPEGFX §3.3.1.4
     #[test]
-    fn cache_entries_are_refused_once_the_total_would_exceed_the_budget() {
-        const EDGE: u16 = 4096; // 64 MiB per surface, and per full-surface tile
+    fn cache_entries_are_refused_once_the_cache_is_full() {
+        const EDGE: u16 = 2048; // 16 MiB per surface, and per full-surface tile
         let mut c = Compositor::default();
         c.reset(1920, 1080);
         c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
-
         let after_surface = c.allocated_bytes;
-        let slots_that_fit = (MAX_COMPOSITOR_BYTES - after_surface) / after_surface;
+        let slots_that_fit = CACHE_BYTES / after_surface;
 
-        for slot in 0..u16::try_from(slots_that_fit).unwrap() {
+        for slot in 0..u16::try_from(slots_that_fit).unwrap() + 2 {
             c.surface_to_cache(1, slot, 0, &rect(0, 0, EDGE, EDGE));
         }
-        assert_eq!(c.cache.len(), slots_that_fit);
+        assert_eq!(c.cache.len(), slots_that_fit, "the tiles past the cap must be refused");
+        assert!(c.cached_bytes <= CACHE_BYTES);
+        assert_eq!(c.allocated_bytes, after_surface, "tiles take nothing from the surfaces");
+    }
 
-        c.surface_to_cache(1, u16::try_from(slots_that_fit).unwrap(), 0, &rect(0, 0, EDGE, EDGE));
-        assert_eq!(
-            c.cache.len(),
-            slots_that_fit,
-            "the tile crossing the shared budget must be refused"
-        );
+    /// What a consumer shows of window 7 after painting `updates`, `width` pixels wide.
+    fn paint_window(shown: &mut [u8], width: u16, updates: &[WindowUpdate]) {
+        for update in updates {
+            let r = &update.region;
+            let row_bytes = usize::from(r.right - r.left) * BYTES_PER_PIXEL;
+            for (row, y) in update.data.chunks_exact(row_bytes).zip(r.top..r.bottom) {
+                let start = (usize::from(y) * usize::from(width) + usize::from(r.left)) * BYTES_PER_PIXEL;
+                shown[start..start + row_bytes].copy_from_slice(row);
+            }
+        }
+    }
+
+    const GRAY: Color = Color {
+        b: 0x20,
+        g: 0x20,
+        r: 0x20,
+        xa: 0,
+    };
+
+    /// Windows sends a tile that repeats, such as a plain background, once and pastes it from
+    /// then on. A tile that is not kept leaves every later paste of it black.
+    // oracle: mutant the cache charged against the budget of the surfaces
+    #[test]
+    fn repeated_tiles_arrive_while_surfaces_fill_the_budget() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 128, 64, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (128, 64), (128, 64));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        // Room for what the window shows, but not for a tile too.
+        let room = 128 * 64 * BYTES_PER_PIXEL + 4 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes - room));
+        let filler = room - 64 * 64 * BYTES_PER_PIXEL + 1;
+        assert!(c.reserve_for_surface(1, filler));
+        c.solid_fill(1, &GRAY, &[rect(0, 0, 64, 64)]);
+        c.surface_to_cache(1, 3, 0, &rect(0, 0, 64, 64));
+        c.release_reservation(filler);
+        c.cache_to_surface(3, 1, &[Point { x: 64, y: 0 }]);
+        c.end_frame();
+
+        let mut shown = vec![0; 128 * 64 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 128, &c.drain_window_updates());
+        assert!(shown.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+    }
+
+    /// A paint that does not fit is late, not lost: the server does not send it again.
+    // oracle: mutant forgetting a refused window paint
+    #[test]
+    fn a_window_paint_over_the_budget_arrives_once_there_is_room() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 64, 64, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (64, 64), (64, 64));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let filler = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, filler));
+        c.solid_fill(1, &GRAY, &[rect(0, 0, 64, 64)]);
+        c.end_frame();
+        let mut shown = vec![0; 64 * 64 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 64, &c.drain_window_updates());
         assert!(c.allocated_bytes <= MAX_COMPOSITOR_BYTES);
+
+        c.release_reservation(filler);
+        paint_window(&mut shown, 64, &c.drain_window_updates());
+        assert!(shown.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+        assert!(c.drain_window_updates().is_empty(), "it arrives once");
+        assert_eq!(c.allocated_bytes, 64 * 64 * BYTES_PER_PIXEL);
     }
 
     /// The cache twin of the surface double-charge: repeatedly caching into one slot
@@ -2866,13 +2916,13 @@ mod tests {
         c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
 
         c.surface_to_cache(1, 7, 0, &rect(0, 0, EDGE, EDGE));
-        let once = c.allocated_bytes;
+        let once = c.cached_bytes;
 
         for _ in 0..8 {
             c.surface_to_cache(1, 7, 0, &rect(0, 0, EDGE, EDGE));
         }
 
-        assert_eq!(c.allocated_bytes, once, "one slot must hold one charge");
+        assert_eq!(c.cached_bytes, once, "one slot must hold one charge");
         assert_eq!(c.cache.len(), 1);
     }
 
@@ -2884,15 +2934,15 @@ mod tests {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
         c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
-        let surface_only = c.allocated_bytes;
+        let empty = c.cached_bytes;
 
         c.surface_to_cache(1, 7, 0, &rect(0, 0, EDGE, EDGE));
-        assert!(c.allocated_bytes > surface_only);
+        assert!(c.cached_bytes > empty);
 
         c.evict_cache_entry(7);
         assert_eq!(
-            c.allocated_bytes, surface_only,
-            "eviction must return the tile's bytes to the budget"
+            c.cached_bytes, empty,
+            "eviction must return the tile's bytes to the cache's budget"
         );
     }
 
@@ -3077,32 +3127,21 @@ mod tests {
         c.end_frame();
         let _ = c.drain_output();
 
-        // Neither rectangle contains the other, so the repeat filter keeps all four
+        // Neither rectangle contains the other, so the repeat filter keeps all of them
         // as distinct dirty regions. Each is one pixel row short of the surface.
-        c.solid_fill(
-            1,
-            &Color {
-                b: 0,
-                g: 0,
-                r: 0,
-                xa: 0,
-            },
-            &[
-                rect(0, 0, EDGE, EDGE - 1),
-                rect(0, 1, EDGE, EDGE),
-                rect(0, 0, EDGE, EDGE - 1),
-                rect(0, 1, EDGE, EDGE),
-            ],
-        );
+        let rects: Vec<_> = (0..MAX_COMPOSITOR_BYTES / (128 << 20))
+            .flat_map(|_| [rect(0, 0, EDGE, EDGE - 1), rect(0, 1, EDGE, EDGE)])
+            .collect();
+        c.solid_fill(1, &GRAY, &rects);
         c.end_frame();
 
-        // 64 MiB of surface leaves room for three of the four deltas, each one row
+        // 64 MiB of surface leaves room for all but one of the deltas, each one row
         // short of 64 MiB. An exact count also proves the repeat filter left all
-        // four regions distinct rather than collapsing them.
+        // regions distinct rather than collapsing them.
         let updates = c.drain_output();
         assert_eq!(
             updates.len(),
-            3,
+            MAX_COMPOSITOR_BYTES / (64 << 20) - 1,
             "the queue must refuse deltas once the shared budget is exhausted"
         );
         assert!(c.allocated_bytes <= MAX_COMPOSITOR_BYTES);
@@ -3120,7 +3159,7 @@ mod tests {
         c.reset(64, 64);
         c.create_surface(1, 64, 64, PixelFormat::XRgb);
 
-        // Spend the budget down to a known headroom rather than allocating 256 MiB
+        // Spend the budget down to a known headroom rather than allocating 512 MiB
         // of surfaces to reach it, so the loop below stays short.
         let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - FIT * ENTRY;
         assert!(c.charge(reserve));
