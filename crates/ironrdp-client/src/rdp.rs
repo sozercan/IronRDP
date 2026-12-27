@@ -6825,7 +6825,7 @@ async fn active_session(
                             worker.processor_mut().repaint_window(window_id);
                             ActiveSessionIteration::outputs(Vec::new())
                         } else {
-                            ActiveSessionIteration::outputs(active_stage.repaint_window(&mut image, window_id)?)
+                            ActiveSessionIteration::outputs(active_stage.repaint_window(&image, window_id))
                         }
                     }
                     RdpInputEvent::DisplayUpdates { enabled } => {
