@@ -665,6 +665,15 @@ impl Compositor {
         self.surfaces.contains_key(&id)
     }
 
+    /// Call this before a surface leaves its window, so there are no more owners than surfaces.
+    fn release_window(&mut self, id: u16) {
+        if let Some(window) = self.surfaces.get(&id).and_then(|surface| surface.window)
+            && self.owners.get(&window.window_id) == Some(&id)
+        {
+            self.owners.remove(&window.window_id);
+        }
+    }
+
     // A remap or a missed update invalidates the consumer's previous bitmap.
     fn forget_scrolls(&mut self, id: u16) {
         if let Some(mapping) = self.surfaces.get(&id).and_then(|s| s.window)
@@ -681,10 +690,10 @@ impl Compositor {
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn delete_surface(&mut self, id: u16) {
         self.forget_scrolls(id);
+        self.release_window(id);
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
-            self.owners.retain(|_, owner| *owner != id);
         }
     }
 
@@ -711,6 +720,7 @@ impl Compositor {
         target_height: u32,
     ) {
         self.forget_scrolls(id);
+        self.release_window(id);
         self.snapshot_committed();
         let mapping = OutputMapping {
             origin: (origin_x, origin_y),
@@ -723,7 +733,6 @@ impl Compositor {
         surface.mapping = Some(mapping);
         surface.window = None;
         surface.missed = None;
-        self.owners.retain(|_, owner| *owner != id);
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
@@ -763,13 +772,16 @@ impl Compositor {
         {
             self.scrolls.remove(&previous.window_id);
         }
+        if let Some(previous) = surface.window
+            && self.owners.get(&previous.window_id) == Some(&id)
+        {
+            self.owners.remove(&previous.window_id);
+        }
         self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
-        // No more entries than surfaces, however often the server maps them.
-        self.owners.retain(|_, owner| *owner != id);
         self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
