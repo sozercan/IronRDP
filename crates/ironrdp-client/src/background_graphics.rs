@@ -19,10 +19,19 @@ const BYTE_LIMIT: usize = 8 << 20;
 
 type Completed = (DvcMessageBatch, GraphicsOutput);
 
+/// What the worker made of one command, or a part of that.
+struct Completion {
+    /// The size of the command, with its first part.
+    size: usize,
+    /// Whether another part follows.
+    more: bool,
+    result: SessionResult<Completed>,
+}
+
 struct Open {
     id: u32,
     commands: sync::Receiver<Vec<u8>>,
-    completed: mpsc::Sender<(usize, SessionResult<Completed>)>,
+    completed: mpsc::Sender<Completion>,
 }
 
 impl Open {
@@ -45,8 +54,25 @@ impl Open {
             let size = command.as_ref().map_or(0, Vec::len);
             drop(command);
             let failed = result.is_err();
-            if self.completed.blocking_send((size, result)).is_err() || failed {
+            let mut more = !failed && gfx.has_late_window_updates();
+            if self.completed.blocking_send(Completion { size, more, result }).is_err() || failed {
                 break;
+            }
+            // The server can be quiet from here on, so do not wait for another command. The queue
+            // holds one part at a time.
+            while more {
+                let graphics = GraphicsOutput::drain(gfx);
+                more = !graphics.is_empty() && gfx.has_late_window_updates();
+                let result = DvcMessageBatch::try_new(self.id, Vec::new())
+                    .map(|batch| (batch, graphics))
+                    .map_err(SessionError::pdu);
+                if self
+                    .completed
+                    .blocking_send(Completion { size: 0, more, result })
+                    .is_err()
+                {
+                    break;
+                }
             }
             let Ok(next) = self.commands.recv() else {
                 break;
@@ -62,9 +88,9 @@ impl Open {
 
 struct Channel {
     commands: sync::SyncSender<Vec<u8>>,
-    completed: mpsc::Receiver<(usize, SessionResult<Completed>)>,
+    completed: mpsc::Receiver<Completion>,
     /// A decoded paint waiting for the application. It remains charged against both limits.
-    waiting: Option<(usize, Completed)>,
+    waiting: Option<(usize, bool, Completed)>,
     pending: usize,
     bytes: usize,
 }
@@ -124,23 +150,24 @@ impl GraphicsWorker {
             .channel
             .as_mut()
             .ok_or_else(|| SessionError::general("graphics channel closed"))?;
-        let (_, (_, graphics)) = match &mut channel.waiting {
+        let (_, _, (_, graphics)) = match &mut channel.waiting {
             Some(next) => next,
             None => {
-                let (size, result) = channel
+                let Completion { size, more, result } = channel
                     .completed
                     .recv()
                     .await
                     .ok_or_else(|| SessionError::general("graphics worker stopped"))?;
-                channel.waiting.insert((size, result?))
+                channel.waiting.insert((size, more, result?))
             }
         };
         // Protocol replies and decode-only commands need no display queue space.
         if !graphics.is_empty() {
             output.wait_for_capacity().await?;
         }
-        let (size, result) = channel.waiting.take().expect("paint retained across the wait");
-        channel.pending -= 1;
+        let (size, more, result) = channel.waiting.take().expect("paint retained across the wait");
+        // The command is done with its last part.
+        channel.pending -= usize::from(!more);
         channel.bytes -= size;
         Ok(result)
     }

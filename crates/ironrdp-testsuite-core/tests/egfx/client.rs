@@ -2268,8 +2268,8 @@ fn over_budget_window_target_keeps_the_previous_window() {
             window_id: 8,
             mapped_width: 1,
             mapped_height: 1,
-            target_width: 10_000,
-            target_height: 10_000,
+            target_width: 12_000,
+            target_height: 12_000,
         }),
     );
 
@@ -2298,7 +2298,7 @@ fn rejected_window_mapping_keeps_the_output_mapping() {
 #[case::empty_target((0, 4))]
 #[case::target_past_max_output_dim((32_767, 4))]
 #[case::target_past_u16((70_000, 4))]
-#[case::target_past_the_pixel_budget((10_000, 10_000))]
+#[case::target_past_the_pixel_budget((12_000, 12_000))]
 fn window_mapping_with_an_unpresentable_target_is_ignored(#[case] (target_width, target_height): (u32, u32)) {
     let mut client = setup_active_client_with_surface(None, 1, 4, 4);
     map_and_settle(
