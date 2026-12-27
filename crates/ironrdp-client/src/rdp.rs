@@ -6818,12 +6818,15 @@ async fn active_session(
                         }
                     }
                     RdpInputEvent::RepaintWindow { window_id } => {
+                        let window_id = u64::from(window_id);
                         if let Some(mut worker) =
                             active_stage.get_dvc_mut::<crate::background_graphics::GraphicsWorker>()
                         {
-                            worker.processor_mut().repaint_window(u64::from(window_id));
+                            worker.processor_mut().repaint_window(window_id);
+                            ActiveSessionIteration::outputs(Vec::new())
+                        } else {
+                            ActiveSessionIteration::outputs(active_stage.repaint_window(&mut image, window_id)?)
                         }
-                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::DisplayUpdates { enabled } => {
                         let mut outputs = Vec::new();
