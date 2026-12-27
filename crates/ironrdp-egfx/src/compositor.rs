@@ -1431,6 +1431,25 @@ impl Compositor {
         drained
     }
 
+    /// Paint the whole window again with the next [`Self::drain_window_updates`] outside of a frame.
+    /// Returns whether it has a surface.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn repaint_window(&mut self, window_id: u64) -> bool {
+        let Some(surface) = self.owners.get(&window_id).and_then(|id| self.surfaces.get_mut(id)) else {
+            return false;
+        };
+        let Some(window) = surface.window else {
+            return false;
+        };
+        surface.missed = Some(ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: window.mapped_width,
+            bottom: window.mapped_height,
+        });
+        true
+    }
+
     /// Whether another call of [`Self::drain_window_updates`] can have more to paint, even if the
     /// server sends nothing. If one returns nothing, there is no room for it yet.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
@@ -3053,6 +3072,28 @@ mod tests {
         let mut shown = vec![1; 8 * 8 * BYTES_PER_PIXEL];
         paint_window(&mut shown, 8, &c.drain_window_updates());
         assert!(shown.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0xFF]));
+    }
+
+    // oracle: mutant painting only what changed since the last drain
+    #[test]
+    fn a_window_can_be_painted_again() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 8, 8, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (8, 8), (8, 8));
+        c.solid_fill(1, &GRAY, &[rect(0, 0, 8, 8)]);
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        assert!(c.repaint_window(7));
+        // Not between the commands of a frame.
+        c.solid_fill(1, &GRAY, &[rect(0, 0, 1, 1)]);
+        assert!(c.drain_window_updates().is_empty());
+        c.end_frame();
+        let mut shown = vec![0; 8 * 8 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 8, &c.drain_window_updates());
+        assert!(shown.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+        assert!(!c.repaint_window(8), "it has no surface");
+        c.delete_surface(1);
+        assert!(!c.repaint_window(7));
     }
 
     // oracle: mutant keeping an owner for each window that a surface ever had

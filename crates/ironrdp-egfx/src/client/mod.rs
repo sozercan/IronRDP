@@ -796,6 +796,13 @@ impl GraphicsPipelineClient {
         self.compositor.drain_window_updates()
     }
 
+    /// Has [`Self::drain_window_updates`] return all of a window again, as its surface is now. Use
+    /// it when earlier updates came before the application knew the window: the server sends what
+    /// it drew once. Returns whether a surface is mapped to the window.
+    pub fn repaint_window(&mut self, window_id: u64) -> bool {
+        self.compositor.repaint_window(window_id)
+    }
+
     /// Whether [`Self::drain_window_updates`] can have more without anything new from the server:
     /// the parts of a window that did not fit in memory at once. Present what a call returned, then
     /// call it again, until this is false or a call returns nothing.

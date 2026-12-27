@@ -17,7 +17,16 @@ use crate::output_channel::OutputEventSender;
 const MESSAGE_LIMIT: usize = 32;
 const BYTE_LIMIT: usize = 8 << 20;
 
+// Requests for a repaint come on top of the messages, at most one for each window that is new.
+const REPAINT_LIMIT: usize = 512;
+
 type Completed = (DvcMessageBatch, GraphicsOutput);
+
+enum Command {
+    Message(Vec<u8>),
+    /// Paint all of this window again.
+    Repaint(u64),
+}
 
 /// What the worker made of one command, or a part of that.
 struct Completion {
@@ -30,7 +39,7 @@ struct Completion {
 
 struct Open {
     id: u32,
-    commands: sync::Receiver<Vec<u8>>,
+    commands: sync::Receiver<Command>,
     completed: mpsc::Sender<Completion>,
 }
 
@@ -39,11 +48,15 @@ impl Open {
         if self.completed.is_closed() {
             return;
         }
-        let mut command: Option<Vec<u8>> = None;
+        let mut command: Option<Command> = None;
         loop {
             let replies = match &command {
                 None => gfx.start(self.id),
-                Some(bytes) => gfx.process(self.id, bytes),
+                Some(Command::Message(bytes)) => gfx.process(self.id, bytes),
+                Some(Command::Repaint(window_id)) => {
+                    gfx.repaint_window(*window_id);
+                    Ok(Vec::new())
+                }
             };
             let result = replies.map_err(SessionError::pdu).and_then(|messages| {
                 let messages = ironrdp_dvc::encode_dvc_messages(self.id, messages, ironrdp_svc::ChannelFlags::empty())
@@ -51,7 +64,10 @@ impl Open {
                 let batch = DvcMessageBatch::try_new(self.id, messages).map_err(SessionError::pdu)?;
                 Ok((batch, GraphicsOutput::drain(gfx)))
             });
-            let size = command.as_ref().map_or(0, Vec::len);
+            let size = match &command {
+                Some(Command::Message(bytes)) => bytes.len(),
+                _ => 0,
+            };
             drop(command);
             let failed = result.is_err();
             let mut more = !failed && gfx.has_late_window_updates();
@@ -87,7 +103,7 @@ impl Open {
 }
 
 struct Channel {
-    commands: sync::SyncSender<Vec<u8>>,
+    commands: sync::SyncSender<Command>,
     completed: mpsc::Receiver<Completion>,
     /// A decoded paint waiting for the application. It remains charged against both limits.
     waiting: Option<(usize, bool, Completed)>,
@@ -129,6 +145,16 @@ impl GraphicsWorker {
 
     pub(crate) fn pending(&self) -> bool {
         self.channel.as_ref().is_some_and(|channel| channel.pending != 0)
+    }
+
+    /// Has the worker send all of a window again. Does nothing without an open channel.
+    pub fn repaint_window(&mut self, window_id: u64) {
+        let Some(channel) = self.channel.as_mut() else {
+            return;
+        };
+        if channel.commands.try_send(Command::Repaint(window_id)).is_ok() {
+            channel.pending += 1;
+        }
     }
 
     pub(crate) fn full(&self) -> bool {
@@ -187,7 +213,7 @@ impl DvcProcessor for GraphicsWorker {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        let (commands, rx) = sync::sync_channel(MESSAGE_LIMIT);
+        let (commands, rx) = sync::sync_channel(MESSAGE_LIMIT + REPAINT_LIMIT);
         let (tx, completed) = mpsc::channel(1);
         // Several opens can be superseded during a single slow frame.
         // There is only one live channel, so an outstanding wake also covers a replacement.
@@ -216,7 +242,7 @@ impl DvcProcessor for GraphicsWorker {
             .ok_or_else(|| pdu_other_err!("graphics channel closed"))?;
         channel
             .commands
-            .try_send(payload.to_vec())
+            .try_send(Command::Message(payload.to_vec()))
             .map_err(|_| pdu_other_err!("graphics worker unavailable"))?;
         channel.pending += 1;
         channel.bytes += payload.len();

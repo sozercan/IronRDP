@@ -97,6 +97,46 @@ async fn a_window_larger_than_the_free_memory_arrives_while_the_server_is_quiet(
     assert!(more.is_err(), "nothing is missing");
 }
 
+// oracle: mutant dropping the request, or never completing it
+#[tokio::test]
+async fn a_window_is_painted_again_on_request() {
+    let (tx, _rx) = mpsc::channel();
+    let mut graphics = GraphicsWorker::new(GraphicsPipelineClient::new(Box::new(Recorder(tx)), None)).unwrap();
+    let (output, _events) = output_channel(1);
+    graphics.start(7).unwrap();
+    let commands = [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+            surface_id: 1,
+            window_id: 42,
+            mapped_width: 2,
+            mapped_height: 2,
+        }),
+        GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+    ];
+    for command in &commands {
+        graphics
+            .process(7, &wrap_uncompressed(&encode_vec(command).unwrap()))
+            .unwrap();
+    }
+    graphics.repaint_window(42);
+    graphics.repaint_window(43);
+    let mut painted = Vec::new();
+    for _ in 0..commands.len() + 3 {
+        let (_, part) = tokio::time::timeout(Duration::from_secs(3), graphics.next(&output))
+            .await
+            .unwrap()
+            .unwrap();
+        painted.push(!part.is_empty());
+    }
+    assert_eq!(painted, [false, false, false, true, true, false]);
+}
+
 struct Paused {
     entered: mpsc::Sender<()>,
     resume: mpsc::Receiver<()>,

@@ -790,6 +790,14 @@ pub enum RdpInputEvent {
     DismissHoveringTouchContact {
         contact_id: u8,
     },
+    /// Sends all of a RemoteApp window again with [`RdpOutputEvent::WindowSurfaceUpdates`], from what the client
+    /// has of it.
+    ///
+    /// Updates and the order that announces their window come over different channels, in any order. The server
+    /// does not send again what came before the order.
+    RepaintWindow {
+        window_id: u32,
+    },
     /// Stops the server's display updates while nobody can see them, or resumes them with a repaint of the whole
     /// desktop. Sound and the other channels go on.
     ///
@@ -6808,6 +6816,14 @@ async fn active_session(
                             }
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
+                    }
+                    RdpInputEvent::RepaintWindow { window_id } => {
+                        if let Some(mut worker) =
+                            active_stage.get_dvc_mut::<crate::background_graphics::GraphicsWorker>()
+                        {
+                            worker.processor_mut().repaint_window(u64::from(window_id));
+                        }
+                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::DisplayUpdates { enabled } => {
                         let mut outputs = Vec::new();
