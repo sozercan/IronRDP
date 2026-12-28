@@ -48,6 +48,9 @@ fn a_captured_key_access_unit_is_self_contained() {
 #[test]
 fn three_and_four_byte_start_codes_delimit_the_same_units() {
     let mut mixed = annex_b(THREE, &[&SPS]);
+    // oracle: mutant returning an empty unit or skipping the PPS after consecutive start codes
+    mixed.extend_from_slice(FOUR);
+    mixed.extend_from_slice(THREE);
     mixed.extend(annex_b(FOUR, &[&PPS]));
     mixed.extend(annex_b(THREE, &[&IDR]));
 

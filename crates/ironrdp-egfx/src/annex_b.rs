@@ -73,8 +73,14 @@ impl<'a> Iterator for NalUnits<'a> {
 
     fn next(&mut self) -> Option<&'a [u8]> {
         loop {
-            if self.rest.is_empty() {
-                return None;
+            match self.rest {
+                [] => return None,
+                // Consecutive start codes delimit an empty unit.
+                [0, 0, 1, rest @ ..] | [0, 0, 0, 1, rest @ ..] => {
+                    self.rest = rest;
+                    continue;
+                }
+                _ => {}
             }
             let (unit, rest) = match find_start_code(self.rest) {
                 Some((at, after)) => (&self.rest[..at], &self.rest[after..]),
@@ -94,7 +100,7 @@ fn find_start_code(data: &[u8]) -> Option<(usize, usize)> {
     const PREFIX: &[u8] = &[0, 0, 1];
     static FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(PREFIX));
 
-    // For adjacent start codes and tiny NAL units, a few direct comparisons beat calling the searcher.
+    // For tiny NAL units, a few direct comparisons beat calling the searcher.
     data.windows(PREFIX.len())
         .take(8)
         .position(|window| window == PREFIX)
@@ -116,7 +122,9 @@ fn leading_codes<const N: usize>(unit: &[u8], skip_bytes: usize) -> Option<[u32;
     let max_rbsp_bytes = skip_bytes + N * 8;
     let max_payload_bytes = max_rbsp_bytes + max_rbsp_bytes / 2;
     let payload = unit.get(1..)?;
-    let rbsp = unescape(&payload[..payload.len().min(max_payload_bytes)]);
+    let prefix = &payload[..payload.len().min(max_payload_bytes)];
+    let unescaped = prefix.contains(&3).then(|| unescape(prefix));
+    let rbsp = unescaped.as_deref().unwrap_or(prefix);
     let mut bits = BitReader::new(rbsp.get(skip_bytes..)?);
     let mut codes = [0; N];
     for code in &mut codes {
