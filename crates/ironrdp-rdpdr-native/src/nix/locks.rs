@@ -18,7 +18,7 @@ const MAX_LOCKS: usize = 65_536;
 /// The most ranges one lock or unlock request may carry.
 ///
 /// Windows sends one range per lock request.
-/// Every range is checked against every held lock, so the cap bounds the work one request causes.
+/// Each range may need a scan of every held lock, so the cap bounds the work one request causes.
 const MAX_RANGES: usize = 64;
 
 /// The most ranges the waiting requests may carry together.
@@ -45,6 +45,9 @@ fn invalid_lock_range() -> NtStatus {
 pub(crate) struct ByteRangeLocks {
     /// INVARIANT: holds at most `MAX_LOCKS` entries.
     locks: Vec<ByteRangeLock>,
+    /// INVARIANT: no granted lock on any file ends beyond this byte.
+    /// A stale bound after a release only costs extra scans, so reset it when adding to an empty table.
+    last_byte_bound: u64,
     /// Requests waiting for conflicting locks to go away, oldest first.
     ///
     /// INVARIANT: the entries carry at most `MAX_WAITING_RANGES` ranges together.
@@ -207,8 +210,13 @@ impl ByteRangeLocks {
         exclusive: bool,
     ) -> Result<(), NtStatus> {
         let first_added = self.locks.len();
+        let mut bound = if first_added == 0 { 0 } else { self.last_byte_bound };
         for range in ranges {
-            let status = if self.conflicts(identity, owner, range.offset, range.length, exclusive, true) {
+            // UNTESTED: locks starting beyond the bound must skip the scan or ascending acquisition takes quadratic time.
+            // When changing this check, compare the CPU time to acquire successive ranges as the lock count doubles.
+            let status = if range.offset <= bound
+                && self.conflicts(identity, owner, range.offset, range.length, exclusive, true)
+            {
                 Some(NtStatus::LOCK_NOT_GRANTED)
             } else if MAX_LOCKS <= self.locks.len() {
                 Some(NtStatus::INSUFFICIENT_RESOURCES)
@@ -220,6 +228,9 @@ impl ByteRangeLocks {
                 self.locks.truncate(first_added);
                 return Err(status);
             }
+            // Bound zero-length locks by their offset so the exempt {0, 0} range cannot wrap the bound to u64::MAX.
+            let last = last_byte(range.offset, range.length.max(1));
+            bound = bound.max(last);
             self.locks.push(ByteRangeLock {
                 identity,
                 owner,
@@ -228,13 +239,14 @@ impl ByteRangeLocks {
                 exclusive,
             });
         }
+        self.last_byte_bound = bound;
         Ok(())
     }
 
     /// Grants the waiting requests on `identity` that no longer conflict, oldest first, and returns their responses.
     ///
     /// UNTESTED: waiting requests are retried only after a lock on their file is released.
-    /// Each retry checks every waiting range against every held lock, so retrying on every close or failed unlock would let a server make each small request cost that much.
+    /// A retry can check every waiting range against every held lock, so retrying on every close or failed unlock would let a server make each small request cost that much.
     /// The responses are the same either way, so after changing a caller, check that it calls this only when it released a lock, with that lock's file.
     fn grant_waiting(&mut self, identity: FileIdentity) -> Vec<SvcMessage> {
         let mut responses = Vec::new();
@@ -317,21 +329,18 @@ mod tests {
     // oracle: mutant lock cap check removed
     #[test]
     fn a_full_table_refuses_another_lock() {
-        let mut table = ByteRangeLocks {
-            locks: (1..MAX_LOCKS)
-                .map(|index| ByteRangeLock {
-                    identity: identity(),
-                    owner: 1,
-                    offset: u64::try_from(index).expect("index fits u64"),
-                    length: 1,
-                    exclusive: false,
-                })
-                .collect(),
-            ..ByteRangeLocks::default()
-        };
+        let mut table = ByteRangeLocks::default();
+        let file = identity();
+        for index in 1..MAX_LOCKS {
+            let offset = u64::try_from(index).expect("index fits u64");
+            assert_eq!(
+                table.lock(&request(1), file, &[range(offset, 1)], false, false),
+                Some(NtStatus::SUCCESS)
+            );
+        }
 
-        let at_cap = table.lock(&request(2), identity(), &[range(u64::MAX - 1, 1)], false, false);
-        let over_cap = table.lock(&request(2), identity(), &[range(u64::MAX - 2, 1)], false, false);
+        let at_cap = table.lock(&request(2), file, &[range(u64::MAX - 1, 1)], false, false);
+        let over_cap = table.lock(&request(2), file, &[range(u64::MAX - 2, 1)], false, false);
 
         assert_eq!(at_cap, Some(NtStatus::SUCCESS));
         assert_eq!(over_cap, Some(NtStatus::INSUFFICIENT_RESOURCES));
@@ -385,13 +394,17 @@ mod tests {
     fn a_refused_request_takes_none_of_its_ranges() {
         let mut table = ByteRangeLocks::default();
         assert_eq!(
-            table.lock(&request(1), identity(), &[range(5, 1)], true, false),
+            table.lock(&request(1), identity(), &[range(u64::MAX - 1, 2)], true, false),
             Some(NtStatus::SUCCESS)
         );
 
-        let status = table.lock(&request(2), identity(), &[range(0, 1), range(5, 1)], true, false);
+        let status = table.lock(&request(2), identity(), &[range(0, 1), range(u64::MAX, 1)], true, false);
 
         assert_eq!(status, Some(NtStatus::LOCK_NOT_GRANTED));
         assert!(!table.conflicts(identity(), 3, 0, 1, true, true));
+        assert_eq!(
+            table.lock(&request(3), identity(), &[range(u64::MAX, 1)], true, false),
+            Some(NtStatus::LOCK_NOT_GRANTED)
+        );
     }
 }

@@ -3009,11 +3009,15 @@ fn a_waiting_lock_is_granted_when_the_conflicting_lock_is_released() {
     let (_fixture, mut backend, first_id, second_id) = two_handles();
     let _ = lock(&mut backend, first_id, 1, LockOperation::Exclusive, false, 0, 10);
 
-    let waiting = lock(&mut backend, second_id, 2, LockOperation::Exclusive, true, 0, 10);
+    let waiting = lock(&mut backend, second_id, 2, LockOperation::Exclusive, true, 9, 10);
     let released = lock(&mut backend, first_id, 3, LockOperation::Unlock, false, 0, 10);
 
     assert!(waiting.is_empty());
     assert_eq!(completions(&released), [(2, NtStatus::SUCCESS), (3, NtStatus::SUCCESS)]);
+
+    // The new lock extends beyond the old one and protects its last byte too.
+    let conflict = lock(&mut backend, first_id, 4, LockOperation::Shared, false, 18, 1);
+    assert_eq!(response_status(&conflict), NtStatus::LOCK_NOT_GRANTED);
 }
 
 // oracle: spec MS-FSA §2.1.5.8
