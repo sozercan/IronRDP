@@ -11,13 +11,25 @@ pub(crate) fn contains_wildcards(component: &str) -> bool {
 
 /// Whether `name` matches `expression`, ignoring case.
 ///
-/// The match runs in time proportional to the product of both lengths, whatever wildcards the expression holds.
+/// Worst-case matching time is proportional to the product of both lengths.
 pub(crate) fn is_name_in_expression(name: &str, expression: &str) -> bool {
     if name.is_empty() || expression.is_empty() {
         return name.is_empty() && expression.is_empty();
     }
     if matches!(expression, "*" | "*.*") {
         return true;
+    }
+
+    // A literal suffix starting with a period includes the final period, so DOS_STAR can consume the same prefix as `*`.
+    // Only the suffix and the end of the name need to be ASCII: lowercasing the prefix cannot change that ending.
+    if let Some(suffix) = expression.strip_prefix(['*', '<'])
+        && suffix.starts_with('.')
+        && !contains_wildcards(suffix)
+        && suffix.is_ascii()
+        && let Some(ending) = name.get(name.len().saturating_sub(suffix.len())..)
+        && ending.is_ascii()
+    {
+        return ending.eq_ignore_ascii_case(suffix);
     }
 
     let name = name.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
@@ -68,6 +80,14 @@ mod tests {
     #[case::star_dot_star_matches_a_name_without_extension("*.*", "README", true)]
     #[case::star_suffix("*.txt", "notes.txt", true)]
     #[case::star_suffix_mismatch("*.txt", "notes.doc", false)]
+    #[case::suffix_needs_a_period("*.txt", "txt", false)]
+    #[case::empty_stem("<.txt", ".TXT", true)]
+    #[case::multi_part_suffix("<.tar.gz", "a.b.TAR.gz", true)]
+    #[case::wildcard_in_suffix("*.t?t", "notes.txt", true)]
+    #[case::dos_wildcard_in_suffix("<.txt>", "notes.txt", true)]
+    #[case::suffix_starts_inside_a_code_point("<.txt", "😀txt", false)]
+    // oracle: reference UnicodeData.txt, U+212A lowercase mapping to U+006B
+    #[case::unicode_case_in_suffix("*.k", "notes.K", true)]
     #[case::question_mark_is_one_character("a?c", "abc", true)]
     #[case::question_mark_needs_a_character("a?c", "ac", false)]
     #[case::case_is_ignored("*.TXT", "notes.txt", true)]
