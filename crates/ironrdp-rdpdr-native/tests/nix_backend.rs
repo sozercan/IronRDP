@@ -2952,6 +2952,8 @@ fn a_shared_lock_refuses_writes_even_through_its_owner() {
 #[rstest]
 #[case::the_zero_range_against_the_zero_range((0, 0), (0, 0), NtStatus::SUCCESS)]
 #[case::a_range_against_the_zero_range((0, 0), (0, 10), NtStatus::SUCCESS)]
+#[case::a_lock_across_a_zero_length_range((5, 0), (4, 2), NtStatus::LOCK_NOT_GRANTED)]
+#[case::a_lock_starting_at_a_zero_length_range((5, 0), (5, 2), NtStatus::SUCCESS)]
 #[case::length_zero_inside_a_lock((0, 10), (5, 0), NtStatus::LOCK_NOT_GRANTED)]
 #[case::length_zero_at_the_start_of_a_lock((5, 10), (5, 0), NtStatus::SUCCESS)]
 fn zero_length_ranges_overlap_by_their_last_byte(

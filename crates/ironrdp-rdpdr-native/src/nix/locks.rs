@@ -90,9 +90,9 @@ impl ByteRangeLocks {
         }
         let last = last_byte(offset, length);
         self.locks.iter().filter(|lock| lock.identity == identity).any(|lock| {
-            let overlaps = !(lock.offset == 0 && lock.length == 0)
-                && offset <= last_byte(lock.offset, lock.length)
-                && lock.offset <= last;
+            // Compare the distance into the lock instead of computing its last byte on every scan.
+            // A zero-length lock only conflicts when the access starts before it and reaches its offset.
+            let overlaps = lock.offset <= last && (offset < lock.offset || offset - lock.offset < lock.length);
             if !overlaps {
                 return false;
             }
@@ -393,8 +393,14 @@ mod tests {
     #[test]
     fn a_refused_request_takes_none_of_its_ranges() {
         let mut table = ByteRangeLocks::default();
+        // The second range must see the first even before the request commits.
+        let overlapping = [range(u64::MAX - 1, 2), range(u64::MAX, 1)];
         assert_eq!(
-            table.lock(&request(1), identity(), &[range(u64::MAX - 1, 2)], true, false),
+            table.lock(&request(1), identity(), &overlapping, true, false),
+            Some(NtStatus::LOCK_NOT_GRANTED)
+        );
+        assert_eq!(
+            table.lock(&request(1), identity(), &overlapping[..1], true, false),
             Some(NtStatus::SUCCESS)
         );
 
