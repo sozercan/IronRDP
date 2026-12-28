@@ -308,6 +308,12 @@ pub(super) fn blit(
         return area;
     }
 
+    let solid = match (rop, source, pattern) {
+        // For BLACKNESS and WHITENESS the ROP byte is also the value of each color channel.
+        (0x00 | 0xFF, None, None) => Some(pixel(format, [rop; 3]).to_ne_bytes()),
+        (0xF0, _, Some(Pattern::Solid(color))) => Some(color.to_ne_bytes()),
+        _ => None,
+    };
     let alpha = alpha_offset(format);
     let width = area.width();
     let row_bytes = width * BYTES_PER_PIXEL;
@@ -322,10 +328,9 @@ pub(super) fn blit(
             &source.surface.data[start..start + row_bytes]
         });
 
-        match (rop, src_row, pattern) {
+        match (rop, src_row, solid) {
             (0xCC, Some(src_row), _) => dst_row.copy_from_slice(src_row),
-            (0xF0, _, Some(Pattern::Solid(color))) => {
-                let bytes = color.to_ne_bytes();
+            (_, _, Some(bytes)) => {
                 for pixel in dst_row.chunks_exact_mut(BYTES_PER_PIXEL) {
                     pixel.copy_from_slice(&bytes);
                 }

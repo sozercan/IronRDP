@@ -826,6 +826,21 @@ fn missing_cache_entries_are_skipped() {
     assert!(graphics_update(&outputs).is_none());
 }
 
+// oracle: mutant guard against clearing alpha or setting the wrong byte when DstBlt fills with black.
+#[rstest::rstest]
+#[case::alpha_first(PixelFormat::ARgb32, [0xFF, 0, 0, 0])]
+#[case::alpha_last(PixelFormat::RgbA32, BLACK)]
+fn dst_blt_fills_are_opaque_within_bounds(#[case] format: PixelFormat, #[case] opaque_black: [u8; 4]) {
+    let (mut stage, _) = stage(Some(32));
+    let mut image = DecodedImage::new(format, 3, 1);
+    // WHITENESS covers the first two pixels, then BLACKNESS covers the last two.
+    let white = [0x09, 0x00, 0x1f, 0, 0, 0, 0, 2, 0, 1, 0, 0xff];
+    let black = with_bounds(vec![0x09, 0x00, 0x1f, 0, 0, 0, 0, 3, 0, 1, 0, 0x00], 1, [1, 0, 2, 0]);
+    draw(&mut stage, &mut image, 1, &white);
+    draw(&mut stage, &mut image, 1, &black);
+    assert_eq!(image.data(), [WHITE, opaque_black, opaque_black].as_flattened());
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.7 (DSTINVERT 0x55, PATINVERT 0x5A and the generic ternary operation 0x96)
 #[test]
 fn raster_operations_combine_pattern_and_destination() {
