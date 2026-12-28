@@ -445,16 +445,22 @@ impl Processor {
                     // structure ([MS-RDPEGDI] section 2.2.2.5.1).
                     debug!("32 bpp compressed RDP6_BITMAP_STREAM");
 
-                    match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
-                        update.bitmap_data,
-                        &mut buf,
-                        usize::from(update.width),
-                        usize::from(update.height),
-                    ) {
-                        // RDP6 bitmap streams are bottom-up, so reverse them while decoding to
-                        // keep the framebuffer top-down. This matches FreeRDP's GDI frontend,
-                        // which passes `vFlip = TRUE` to its planar bitmap decoder.
-                        Ok(()) => apply_bitmap(image.apply_rgb24(&buf, &update_rectangle, update.width, true))?,
+                    // Flip bottom-up Planar rows while blitting, using packed RGBA for fast row copies.
+                    // Keep RGB24 for wider sources because its blitter skips the extra pixels in each row.
+                    let decoder = &mut self.bitmap_stream_decoder;
+                    let width = usize::from(update.width);
+                    let height = usize::from(update.height);
+                    let blit_result = if update.width == update_rectangle.width() {
+                        decoder
+                            .decode_bitmap_stream_to_rgba32(update.bitmap_data, &mut buf, width, height)
+                            .map(|()| image.apply_rgba32(&buf, &update_rectangle, true))
+                    } else {
+                        decoder
+                            .decode_bitmap_stream_to_rgb24(update.bitmap_data, &mut buf, width, height)
+                            .map(|()| image.apply_rgb24(&buf, &update_rectangle, update.width, true))
+                    };
+                    match blit_result {
+                        Ok(result) => apply_bitmap(result)?,
                         Err(err) => {
                             warn!("Invalid RDP6_BITMAP_STREAM: {err}");
                             None
