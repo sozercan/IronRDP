@@ -165,15 +165,18 @@ fn round_trip_two_color_stripe() {
 // Adversarial Input (no panic, no hang, correct errors)
 // ============================================================================
 
+// oracle: mutant clipping a run to the whole surface instead of the remaining pixels.
 #[test]
 fn adversarial_residual_max_run_length_completes_quickly() {
-    // run_length = u32::MAX in a 1x1 surface: must not spin for 4B iterations
     let mut dec = ClearCodecDecoder::new();
-    let residual = [0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    let residual = [
+        1, 2, 3, 1, // One pixel.
+        4, 5, 6, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // u32::MAX pixels, clipped to two.
+        7, 8, 9, 1, // Beyond the surface.
+    ];
     let stream = make_residual_stream(0, 0, None, &residual);
-    let result = dec.decode(&stream, 1, 1).unwrap();
-    assert_eq!(result.len(), 4);
-    assert_eq!(&result[..3], &[0xFF, 0x00, 0x00]); // BGR written correctly
+    let result = dec.decode(&stream, 3, 1).unwrap();
+    assert_eq!(result, [1, 2, 3, 255, 4, 5, 6, 255, 4, 5, 6, 255]);
 }
 
 #[test]

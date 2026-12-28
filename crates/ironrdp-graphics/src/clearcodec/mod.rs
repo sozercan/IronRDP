@@ -161,25 +161,20 @@ impl ClearCodecDecoder {
         // from adversarial run_length values (FreeRDP CVE GHSA-32q9-m5qr-9j2v).
         if !composite.residual_data.is_empty() {
             let segments = decode_residual_layer(composite.residual_data)?;
-            let max_offset = output.len();
-            let mut offset = 0;
+            #[expect(
+                clippy::incompatible_msrv,
+                reason = "slice::as_chunks_mut is available at this crate's Rust 1.94 minimum"
+            )]
+            let (mut remaining, _) = output.as_chunks_mut::<BGRA_BYTES>();
             for seg in &segments {
-                // Trim each segment's run_length to the bytes remaining in the
-                // output buffer. When a segment's declared run would exceed
-                // the buffer, the excess is intentionally dropped (not a
-                // parse error) so a single malformed segment cannot CPU-spin
-                // the decoder. Subsequent segments are also skipped via the
-                // `break` below once the buffer is full.
-                let pixels_remaining = (max_offset.saturating_sub(offset)) / 4;
-                let effective_run = u32::try_from(pixels_remaining).unwrap_or(u32::MAX).min(seg.run_length);
-                for _ in 0..effective_run {
-                    output[offset] = seg.blue;
-                    output[offset + 1] = seg.green;
-                    output[offset + 2] = seg.red;
-                    output[offset + 3] = 0xFF; // Alpha
-                    offset += 4;
-                }
-                if offset >= max_offset {
+                // Clip excess pixels rather than rejecting an overlong run.
+                let count = usize::try_from(seg.run_length)
+                    .unwrap_or(usize::MAX)
+                    .min(remaining.len());
+                let (run, rest) = remaining.split_at_mut(count);
+                run.fill([seg.blue, seg.green, seg.red, 0xFF]);
+                remaining = rest;
+                if remaining.is_empty() {
                     break;
                 }
             }
