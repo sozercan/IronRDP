@@ -26,10 +26,16 @@ pub fn combine_u64(lo: u32, hi: u32) -> u64 {
 }
 
 pub fn to_utf16_bytes(value: &str) -> Vec<u8> {
-    value
-        .encode_utf16()
-        .flat_map(|i| i.to_le_bytes().to_vec())
-        .collect::<Vec<u8>>()
+    let mut units = Vec::new();
+    if value.is_ascii() {
+        // Each byte is one code unit.
+        // Leave room for callers that append a terminator.
+        units.reserve_exact(value.len() + 1);
+        units.extend(value.bytes().map(|byte| [byte, 0]));
+    } else {
+        units.extend(value.encode_utf16().map(u16::to_le_bytes));
+    }
+    units.into_flattened()
 }
 
 pub fn from_utf16_bytes(mut value: &[u8]) -> String {
