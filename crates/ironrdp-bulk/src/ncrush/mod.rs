@@ -601,26 +601,10 @@ impl NCrushContext {
                         .copy_within(src_start..src_start + copy_length, history_ptr);
                     history_ptr += copy_length;
                 } else {
-                    // Slow path: LZ77 overlap (length > offset).
-                    // Must copy byte-by-byte: earlier output feeds later input.
-                    for i in 0..copy_length {
-                        self.history_buffer[history_ptr] = self.history_buffer[src_start + i];
-                        history_ptr += 1;
-                    }
-
-                    // Handle repeating pattern (overlap).
-                    let pattern_start = src_start + copy_offset_usize;
-                    let mut idx = 0usize;
-                    let mut remaining = length_of_match;
-                    while remaining > copy_offset_usize {
-                        if idx >= copy_offset_usize {
-                            idx = 0;
-                        }
-                        self.history_buffer[history_ptr] = self.history_buffer[pattern_start + idx];
-                        history_ptr += 1;
-                        idx += 1;
-                        remaining -= 1;
-                    }
+                    let end = history_ptr + length_of_match;
+                    // Offset zero repeats the byte already at the destination.
+                    crate::repeat_match(&mut self.history_buffer[src_start..end], copy_offset_usize.max(1));
+                    history_ptr = end;
                 }
             } else {
                 // --- Wrap case: source wraps around the buffer boundary ---
@@ -1511,6 +1495,36 @@ mod tests {
     }
 
     // --- decompress tests ---
+
+    #[test]
+    fn cached_overlap_repeats_from_the_start_of_history() {
+        let mut ctx = NCrushContext::new();
+        ctx.history_buffer[..3].copy_from_slice(b"ABC");
+        ctx.history_offset = 3;
+        ctx.offset_cache[0] = 3;
+        ctx.history_buffer[42] = 0xFF;
+
+        // Two matches from cache slot 0 (LEC 289), lengths 35 (LOM 16 + 1) and 4 (LOM 2), then EOS.
+        let output = ctx
+            .decompress(&[0xF8, 0x15, 0xAC, 0xFF, 0x0B], crate::flags::PACKET_COMPRESSED)
+            .unwrap();
+        // oracle: reference LZ77 forward copy continuing the same period across both matches.
+        assert_eq!(output, b"ABCABCABCABCABCABCABCABCABCABCABCABCABC");
+        assert_eq!(ctx.history_buffer[42], 0xFF);
+    }
+
+    #[test]
+    fn zero_offset_repeats_the_first_destination_byte() {
+        let mut ctx = NCrushContext::new();
+        ctx.history_buffer[0] = 0xAA;
+
+        // Cache slot 0 initially holds zero, with a match length of 35.
+        // oracle: mutant treating NCRUSH offset zero as an MPPC self-copy.
+        let output = ctx
+            .decompress(&[0xF8, 0x95, 0xFF, 0x0B], crate::flags::PACKET_COMPRESSED)
+            .unwrap();
+        assert_eq!(output, &[0xAA; 35]);
+    }
 
     #[test]
     fn test_ncrush_decompress_uncompressed_passthrough() {
