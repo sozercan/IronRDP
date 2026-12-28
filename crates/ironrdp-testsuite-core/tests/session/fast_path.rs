@@ -300,6 +300,37 @@ fn render(frame: &[u8]) -> DecodedImage {
     render_all(&[frame.to_vec()])
 }
 
+// oracle: mutant (blitting padded Planar rows as packed, skipping the bottom-up flip or copying stream alpha)
+#[rstest::rstest]
+#[case::packed(1, &[0, 0, 128, 1, 4, 2, 5, 3, 6, 0])]
+#[case::padded(2, &[0, 0, 99, 128, 99, 1, 99, 4, 99, 2, 99, 5, 99, 3, 99, 6, 99, 0])]
+fn planar_bitmap_draws_opaque_bottom_up_rows(#[case] width: u16, #[case] bitmap_data: &[u8]) {
+    // The A, R, G and B planes each start with the bottom row.
+    // The padded case adds a second column filled with 99.
+    let rectangle = InclusiveRectangle {
+        left: 1,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
+    let update = BitmapUpdateData {
+        rectangles: vec![BitmapData {
+            rectangle: rectangle.clone(),
+            width,
+            height: 2,
+            bits_per_pixel: 32,
+            compression_flags: Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR,
+            compressed_data_header: None,
+            bitmap_data,
+        }],
+    };
+    let mut image = DecodedImage::new(PixelFormat::BgrA32, 2, 2);
+    let updates = processor().process_bitmap_update(&mut image, update).unwrap();
+
+    assert!(matches!(updates.as_slice(), [UpdateKind::Region(region)] if region == &rectangle));
+    assert_eq!(image.data(), &[0, 0, 0, 0, 6, 5, 4, 255, 0, 0, 0, 0, 3, 2, 1, 255]);
+}
+
 #[test]
 fn compressed_fastpath_update_decompresses_like_its_uncompressed_twin() {
     let payload = bitmap_update_payload();
