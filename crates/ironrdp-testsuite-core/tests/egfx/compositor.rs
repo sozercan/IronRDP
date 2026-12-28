@@ -68,6 +68,36 @@ fn a_clipped_subrectangle_keeps_the_surface_stride_but_no_final_padding() {
     assert_eq!(&update.data[20..], &data[16..24]);
 }
 
+// oracle: mutant using the clipped width as the source stride or requiring a fourth byte to copy RGB.
+#[test]
+fn a_clipped_argb_bitmap_writes_only_complete_rgb_triples() {
+    let mut c = Compositor::default();
+    c.create_surface(1, 4, 2, PixelFormat::ARgb);
+    c.map_surface_to_window(1, 7, (4, 2), (4, 2));
+    c.apply_alpha(
+        1,
+        &rect(0, 0, 4, 2),
+        &[0x4C, 0x41, 0, 0, 10, 20, 30, 40, 50, 60, 70, 80],
+    )
+    .unwrap();
+    let src: Vec<u8> = (1..=23).collect();
+    c.apply_bitmap(1, &rect(1, 0, 5, 2), &src);
+    c.apply_bitmap(1, &rect(3, 1, 4, 2), &[31, 32]);
+    c.end_frame();
+    let updates = c.drain_window_updates();
+    let expected = [
+        [0, 0, 0, 10],
+        [1, 2, 3, 20],
+        [5, 6, 7, 30],
+        [9, 10, 11, 40],
+        [0, 0, 0, 50],
+        [17, 18, 19, 60],
+        [21, 22, 23, 70],
+        [0, 0, 0, 80],
+    ];
+    assert_eq!(updates[0].data, expected.as_flattened());
+}
+
 // oracle: mutant using the translated right edge or the surface width as the packed row length.
 #[test]
 fn a_translated_snapshot_packs_adjacent_rows_before_the_next_write() {
