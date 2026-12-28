@@ -1095,6 +1095,21 @@ impl DecodedImage {
                             self.data[dst_idx..dst_idx + SRC_COLOR_DEPTH].copy_from_slice(src_pixel);
                         })
                 });
+        } else if format == PixelFormat::BgrX32 && self.pixel_format == PixelFormat::RgbA32 {
+            // Read BGRX as a big-endian word and drop X to get 0x00BBGGRR.
+            // Writing it little-endian with an opaque high byte gives RGBA.
+            let row_bytes = rectangle_width * DST_COLOR_DEPTH;
+            for (row_idx, row) in rgb32.chunks_exact(source_width * SRC_COLOR_DEPTH).rev().enumerate() {
+                let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+                let dst = &mut self.data[start..start + row_bytes];
+                for (pixel, bgrx) in dst
+                    .chunks_exact_mut(DST_COLOR_DEPTH)
+                    .zip(row.chunks_exact(SRC_COLOR_DEPTH))
+                {
+                    let bgr = u32::from_be_bytes(bgrx.try_into().expect("four-byte pixel")) >> 8;
+                    pixel.copy_from_slice(&(bgr | 0xff00_0000).to_le_bytes());
+                }
+            }
         } else {
             let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
             rgb32

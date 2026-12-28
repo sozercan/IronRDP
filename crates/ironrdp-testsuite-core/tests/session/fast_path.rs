@@ -215,6 +215,49 @@ fn restored_pointer_preserves_background_changes_while_hidden() {
     assert_visible_pixels(&image, &expected);
 }
 
+// oracle: mutant (copying the X byte as alpha, losing the bottom-up stride or overwriting the software pointer).
+#[test]
+fn cropped_bgrx_bitmap_updates_the_opaque_background_under_the_pointer() {
+    let (mut processor, mut image) = software_pointer_fixture();
+    processor
+        .process_pointer_update(&mut image, PointerUpdateData::SetPosition(Point16 { x: 2, y: 1 }))
+        .unwrap();
+    processor
+        .process_pointer_update(&mut image, PointerUpdateData::Color(CURSOR_IMAGE))
+        .unwrap();
+
+    let bitmap = BitmapUpdateData {
+        rectangles: vec![BitmapData {
+            rectangle: InclusiveRectangle {
+                left: 1,
+                top: 1,
+                right: 2,
+                bottom: 2,
+            },
+            width: 4,
+            height: 2,
+            bits_per_pixel: 32,
+            compression_flags: Compression::empty(),
+            compressed_data_header: None,
+            bitmap_data: &[
+                3, 2, 1, 0, 6, 5, 4, 7, 90, 91, 92, 93, 94, 95, 96, 97, // Bottom row, last two pixels cropped.
+                9, 8, 7, 0, 12, 11, 10, 8, 80, 81, 82, 83, 84, 85, 86, 87, // Top row, last two pixels cropped.
+            ],
+        }],
+    };
+    processor.process_bitmap_update(&mut image, bitmap).unwrap();
+
+    // The cursor inverts the pixel at (2, 1) until hidden.
+    assert_eq!(&image.data()[24..28], &[245, 244, 243, 255]);
+    processor
+        .process_pointer_update(&mut image, PointerUpdateData::SetHidden)
+        .unwrap();
+    let mut expected = [0; 64];
+    expected[20..28].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
+    expected[36..44].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+    assert_eq!(image.data(), expected);
+}
+
 /// Encodes the inner FastPath Bitmap update: a single uncompressed 8x8 32bpp
 /// rectangle filled with a repetitive (and therefore compressible) pattern.
 fn bitmap_update_payload() -> Vec<u8> {
