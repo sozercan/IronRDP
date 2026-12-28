@@ -25,6 +25,43 @@ const COMPRESS_MAX_SIZE: usize = 16384;
 /// Mask for the compression control flags (COMPRESSED | AT_FRONT | FLUSHED).
 const BULK_COMPRESSION_FLAGS_MASK: u32 = 0xE0;
 
+/// Each direction retains independent histories for the algorithms it uses.
+#[derive(Default)]
+struct Contexts {
+    mppc: Option<MppcContext>,
+    ncrush: Option<NCrushContext>,
+    xcrush: Option<XCrushContext>,
+}
+
+impl Contexts {
+    fn mppc(&mut self, level: u32) -> &mut MppcContext {
+        // RDP4 and RDP5 share a history but use different window sizes.
+        let ctx = self.mppc.get_or_insert_with(|| MppcContext::new(level));
+        ctx.set_compression_level(level);
+        ctx
+    }
+
+    fn ncrush(&mut self) -> &mut NCrushContext {
+        self.ncrush.get_or_insert_with(NCrushContext::new)
+    }
+
+    fn xcrush(&mut self) -> &mut XCrushContext {
+        self.xcrush.get_or_insert_with(XCrushContext::new)
+    }
+
+    fn reset(&mut self) {
+        if let Some(ctx) = &mut self.mppc {
+            ctx.reset(false);
+        }
+        if let Some(ctx) = &mut self.ncrush {
+            ctx.reset(false);
+        }
+        if let Some(ctx) = &mut self.xcrush {
+            ctx.reset(false);
+        }
+    }
+}
+
 /// Bulk compression/decompression coordinator.
 ///
 /// Manages send (compression) and receive (decompression) context pairs
@@ -35,18 +72,8 @@ const BULK_COMPRESSION_FLAGS_MASK: u32 = 0xE0;
 pub struct BulkCompressor {
     /// The compression level to use for outgoing data.
     compression_level: CompressionType,
-    /// MPPC context for sending (compression).
-    mppc_send: MppcContext,
-    /// MPPC context for receiving (decompression).
-    mppc_recv: MppcContext,
-    /// NCRUSH context for sending (compression).
-    ncrush_send: NCrushContext,
-    /// NCRUSH context for receiving (decompression).
-    ncrush_recv: NCrushContext,
-    /// XCRUSH context for sending (compression).
-    xcrush_send: XCrushContext,
-    /// XCRUSH context for receiving (decompression).
-    xcrush_recv: XCrushContext,
+    send: Contexts,
+    recv: Contexts,
     /// Internal output buffer for compressed data.
     output_buffer: Box<[u8; OUTPUT_BUFFER_SIZE]>,
 
@@ -60,7 +87,7 @@ pub struct BulkCompressor {
 impl BulkCompressor {
     /// Creates a new bulk compressor/decompressor with the given compression level.
     ///
-    /// Allocates send and receive contexts for MPPC, NCRUSH, and XCRUSH.
+    /// Allocates each algorithm context on first use in each direction.
     /// The `compression_level` determines which algorithm is used for
     /// outbound compression. Inbound decompression automatically selects
     /// the algorithm based on the type bits in the packet flags.
@@ -73,14 +100,6 @@ impl BulkCompressor {
     /// - `Rdp61` (0x03): XCRUSH (two-level: chunk matching + MPPC)
     ///
     pub fn new(compression_level: CompressionType) -> Self {
-        // MPPC contexts are created with level 1 by default and adjusted dynamically.
-        let mppc_send = MppcContext::new(1);
-        let mppc_recv = MppcContext::new(1);
-        let ncrush_send = NCrushContext::new();
-        let ncrush_recv = NCrushContext::new();
-        let xcrush_send = XCrushContext::new();
-        let xcrush_recv = XCrushContext::new();
-
         // Heap-allocate the 64KB output buffer to avoid stack overflow.
         // Vec length is exactly OUTPUT_BUFFER_SIZE, so the try_into is infallible.
         let output_buffer = {
@@ -90,12 +109,8 @@ impl BulkCompressor {
 
         Self {
             compression_level,
-            mppc_send,
-            mppc_recv,
-            ncrush_send,
-            ncrush_recv,
-            xcrush_send,
-            xcrush_recv,
+            send: Contexts::default(),
+            recv: Contexts::default(),
             output_buffer,
             total_uncompressed_bytes: 0,
             total_compressed_bytes: 0,
@@ -137,16 +152,10 @@ impl BulkCompressor {
         let comp_type = CompressionType::from_flags(flags)?;
 
         let result = match comp_type {
-            CompressionType::Rdp4 => {
-                self.mppc_recv.set_compression_level(0);
-                self.mppc_recv.decompress(src_data, flags)
-            }
-            CompressionType::Rdp5 => {
-                self.mppc_recv.set_compression_level(1);
-                self.mppc_recv.decompress(src_data, flags)
-            }
-            CompressionType::Rdp6 => self.ncrush_recv.decompress(src_data, flags),
-            CompressionType::Rdp61 => self.xcrush_recv.decompress(src_data, flags),
+            CompressionType::Rdp4 => self.recv.mppc(0).decompress(src_data, flags),
+            CompressionType::Rdp5 => self.recv.mppc(1).decompress(src_data, flags),
+            CompressionType::Rdp6 => self.recv.ncrush().decompress(src_data, flags),
+            CompressionType::Rdp61 => self.recv.xcrush().decompress(src_data, flags),
         }?;
 
         // Update decompression metrics.
@@ -183,16 +192,10 @@ impl BulkCompressor {
         }
 
         let (compressed_size, flags) = match self.compression_level {
-            CompressionType::Rdp4 => {
-                self.mppc_send.set_compression_level(0);
-                self.mppc_send.compress(src_data, &mut *self.output_buffer)
-            }
-            CompressionType::Rdp5 => {
-                self.mppc_send.set_compression_level(1);
-                self.mppc_send.compress(src_data, &mut *self.output_buffer)
-            }
-            CompressionType::Rdp6 => self.ncrush_send.compress(src_data, &mut *self.output_buffer),
-            CompressionType::Rdp61 => self.xcrush_send.compress(src_data, &mut *self.output_buffer),
+            CompressionType::Rdp4 => self.send.mppc(0).compress(src_data, &mut *self.output_buffer),
+            CompressionType::Rdp5 => self.send.mppc(1).compress(src_data, &mut *self.output_buffer),
+            CompressionType::Rdp6 => self.send.ncrush().compress(src_data, &mut *self.output_buffer),
+            CompressionType::Rdp61 => self.send.xcrush().compress(src_data, &mut *self.output_buffer),
         }?;
 
         // Update compression metrics.
@@ -256,12 +259,8 @@ impl BulkCompressor {
     /// Resets all compression and decompression contexts.
     ///
     pub fn reset(&mut self) {
-        self.mppc_send.reset(false);
-        self.mppc_recv.reset(false);
-        self.ncrush_send.reset(false);
-        self.ncrush_recv.reset(false);
-        self.xcrush_send.reset(false);
-        self.xcrush_recv.reset(false);
+        self.send.reset();
+        self.recv.reset();
     }
 }
 
