@@ -272,6 +272,21 @@ fn idr_slice(pps_id: u32) -> Vec<u8> {
         .nal(0x65)
 }
 
+// oracle: spec ITU-T H.264 §7.3.1, §7.3.3, §9.1 (the third code names the PPS after removing prevention bytes)
+#[test]
+fn an_escaped_slice_header_needs_the_entire_pps_id() {
+    let slice = Bits::default()
+        .exp_golomb(0x7FFF_FFFF) // 31 leading zeros and a 31-bit suffix of zeros.
+        .exp_golomb(7)
+        .exp_golomb(255)
+        .nal(0x65);
+    let complete = annex_b(THREE, &[&slice]);
+    let truncated = annex_b(THREE, &[&slice[..slice.len() - 1]]);
+
+    assert_eq!(AccessUnit::parse(&complete).slice_pps, [255]);
+    assert!(AccessUnit::parse(&truncated).malformed);
+}
+
 /// Parameter sets announced under alternating ids are resolved slice to PPS to SPS, so a decoder
 /// starting on an IDR gets the sets that IDR refers to, not the last ones seen.
 // oracle: spec ITU-T H.264 §7.4.1.2.1 (a slice activates the PPS it names, which activates the SPS it names)
