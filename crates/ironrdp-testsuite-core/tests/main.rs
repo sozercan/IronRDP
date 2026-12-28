@@ -37,6 +37,7 @@ mod qoiz;
 mod rail;
 mod rail_dvc;
 mod rdcleanpath;
+mod rdp8;
 mod rdpadrv;
 mod rdpaudio;
 mod rdpdr;
