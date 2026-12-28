@@ -1973,15 +1973,28 @@ fn blit_color_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[
     let src_stride = usize::from(w) * BYTES_PER_PIXEL;
     let copy_cols = usize::from(w).min(usize::from(dst.width).saturating_sub(usize::from(x)));
     let copy_rows = usize::from(h).min(usize::from(dst.height).saturating_sub(usize::from(y)));
-    for row in 0..copy_rows {
+    let copy_bytes = copy_cols * BYTES_PER_PIXEL;
+    if copy_bytes == 0 {
+        return;
+    }
+
+    for (row, src_row) in src.chunks(src_stride).take(copy_rows).enumerate() {
         let dst_start = (usize::from(y) + row) * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
-        let src_start = row * src_stride;
-        for col in 0..copy_cols {
-            let d = dst_start + col * BYTES_PER_PIXEL;
-            let s = src_start + col * BYTES_PER_PIXEL;
-            if let (Some(dst_pixel), Some(src_pixel)) = (dst.data.get_mut(d..d + 3), src.get(s..s + 3)) {
-                dst_pixel.copy_from_slice(src_pixel);
-            }
+        let Some(dst_row) = dst.data.get_mut(dst_start..) else {
+            break;
+        };
+        let len = copy_bytes.min(src_row.len()).min(dst_row.len());
+        let dst_pixels = dst_row[..len].chunks_exact_mut(BYTES_PER_PIXEL);
+        let src_pixels = src_row[..len].chunks_exact(BYTES_PER_PIXEL);
+        // Merge whole RGBA words so the compiler can vectorize adjacent pixels.
+        for (dst_pixel, src_pixel) in dst_pixels.zip(src_pixels) {
+            let rgb = u32::from_le_bytes(*src_pixel.first_chunk().expect("four-byte pixel")) & 0x00FF_FFFF;
+            let alpha = u32::from_le_bytes(*dst_pixel.first_chunk().expect("four-byte pixel")) & 0xFF00_0000;
+            dst_pixel.copy_from_slice(&(rgb | alpha).to_le_bytes());
+        }
+        // A short buffer may still contain all three color bytes of the last pixel.
+        if len % BYTES_PER_PIXEL == 3 {
+            dst_row[len - 3..len].copy_from_slice(&src_row[len - 3..len]);
         }
     }
 }
