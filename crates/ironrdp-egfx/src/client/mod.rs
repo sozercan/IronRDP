@@ -2317,55 +2317,71 @@ impl GraphicsPipelineClient {
             // A tile position listed twice in one tileset is decoded once: the last occurrence is
             // the one that would remain painted.
             let mut seen = BTreeSet::new();
-            for tile in tile_set.tiles.iter().rev() {
-                if !seen.insert((tile.x, tile.y)) {
-                    continue;
-                }
-                let tile_left = origin_x + u32::from(tile.x) * tile_size;
-                let tile_top = origin_y + u32::from(tile.y) * tile_size;
-                let Some(tile_rect) = clip(tile_left, tile_top, tile_size, tile_size) else {
+            // Within a tileset the quantization tables and entropy algorithm are fixed, so
+            // adjacent tiles with identical encoded components and indices share one decode.
+            let runs = tile_set.tiles.chunk_by(|a, b| {
+                a.y_quant_index == b.y_quant_index
+                    && a.cb_quant_index == b.cb_quant_index
+                    && a.cr_quant_index == b.cr_quant_index
+                    && a.y_data == b.y_data
+                    && a.cb_data == b.cb_data
+                    && a.cr_data == b.cr_data
+            });
+            for run in runs.rev() {
+                let mut visible_tiles = run
+                    .iter()
+                    .rev()
+                    .filter_map(|tile| {
+                        if !seen.insert((tile.x, tile.y)) {
+                            return None;
+                        }
+                        let tile_left = origin_x + u32::from(tile.x) * tile_size;
+                        let tile_top = origin_y + u32::from(tile.y) * tile_size;
+                        let tile_rect = clip(tile_left, tile_top, tile_size, tile_size)?;
+                        let visible = region.intersect_rectangle(&tile_rect).rectangles;
+                        (!visible.is_empty()).then_some((tile, tile_left, tile_top, visible))
+                    })
+                    .peekable();
+                let Some((tile, ..)) = visible_tiles.peek() else {
                     continue;
                 };
-                let visible = region.intersect_rectangle(&tile_rect).rectangles;
-                if visible.is_empty() {
-                    continue;
-                }
-
                 let pixels = self
                     .rfx_tiles
                     .decode(tile, &tile_set.quants, tile_set.entropy_algorithm)
                     .map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
 
-                for rectangle in visible {
-                    let destination_rectangle = ExclusiveRectangle {
-                        left: rectangle.left,
-                        top: rectangle.top,
-                        right: rectangle.right + 1,
-                        bottom: rectangle.bottom + 1,
-                    };
-                    // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
-                    // at least the tile origin and at most 64 past it: the subtractions cannot
-                    // underflow and the results fit a `u16`.
-                    let local_edge = |edge: u16, origin: u32| {
-                        u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
-                    };
-                    let local = ExclusiveRectangle {
-                        left: local_edge(destination_rectangle.left, tile_left),
-                        top: local_edge(destination_rectangle.top, tile_top),
-                        right: local_edge(destination_rectangle.right, tile_left),
-                        bottom: local_edge(destination_rectangle.bottom, tile_top),
-                    };
-                    let update = BitmapUpdate {
-                        surface_id,
-                        width: destination_rectangle.right - destination_rectangle.left,
-                        height: destination_rectangle.bottom - destination_rectangle.top,
-                        destination_rectangle,
-                        codec_id: Codec1Type::RemoteFx,
-                        data: copy_frame_region(pixels, tile_size, &local),
-                    };
-                    self.compositor
-                        .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-                    self.handler.on_bitmap_updated(&update);
+                for (_, tile_left, tile_top, visible) in visible_tiles {
+                    for rectangle in visible {
+                        let destination_rectangle = ExclusiveRectangle {
+                            left: rectangle.left,
+                            top: rectangle.top,
+                            right: rectangle.right + 1,
+                            bottom: rectangle.bottom + 1,
+                        };
+                        // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
+                        // at least the tile origin and at most 64 past it: the subtractions cannot
+                        // underflow and the results fit a `u16`.
+                        let local_edge = |edge: u16, origin: u32| {
+                            u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
+                        };
+                        let local = ExclusiveRectangle {
+                            left: local_edge(destination_rectangle.left, tile_left),
+                            top: local_edge(destination_rectangle.top, tile_top),
+                            right: local_edge(destination_rectangle.right, tile_left),
+                            bottom: local_edge(destination_rectangle.bottom, tile_top),
+                        };
+                        let update = BitmapUpdate {
+                            surface_id,
+                            width: destination_rectangle.right - destination_rectangle.left,
+                            height: destination_rectangle.bottom - destination_rectangle.top,
+                            destination_rectangle,
+                            codec_id: Codec1Type::RemoteFx,
+                            data: copy_frame_region(pixels, tile_size, &local),
+                        };
+                        self.compositor
+                            .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
+                        self.handler.on_bitmap_updated(&update);
+                    }
                 }
             }
         }

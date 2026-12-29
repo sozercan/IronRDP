@@ -262,14 +262,12 @@ fn solid(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
 fn remotefx_paints_a_multi_tile_image() {
     // oracle: spec MS-RDPEGFX §2.2.2.1 (CAVIDEO rectangles are relative to destRect) and
     // MS-RDPRFX §2.2.2.3.4.1 (a tile sits at xIdx and yIdx times 64); colors are the test input
-    const W: u16 = 100;
+    const W: u16 = 164;
     const H: u16 = 70;
-    // A 2x2 grid of whole tiles, red in the first column and blue in the second. The region
-    // rectangle crops it to the 100x70 surface, as a server does for a surface whose size is not
-    // a multiple of 64.
+    // Each row ends with two identical blue tiles, only the second of which is clipped on the right.
     let mut image = Vec::new();
     for _ in 0..128 {
-        for x in 0..128 {
+        for x in 0..192 {
             image.extend_from_slice(if x < 64 {
                 &[200, 30, 30, 255]
             } else {
@@ -279,7 +277,7 @@ fn remotefx_paints_a_multi_tile_image() {
     }
     let message = encode_rfx(
         &image,
-        128,
+        192,
         128,
         vec![RfxRectangle {
             x: 0,
@@ -298,7 +296,7 @@ fn remotefx_paints_a_multi_tile_image() {
         vec![wire(Codec1Type::RemoteFx, rect(0, 0, W, H), message)],
     );
 
-    for (x, y) in [(0, 0), (20, 60), (63, 10), (64, 10), (70, 65), (99, 69)] {
+    for (x, y) in [(0, 0), (20, 60), (63, 10), (64, 10), (70, 65), (128, 10), (163, 69)] {
         let expected = if x < 64 { [200, 30, 30, 255] } else { [60, 90, 160, 255] };
         assert_close(pixel(&output, W, x, y), expected);
     }
