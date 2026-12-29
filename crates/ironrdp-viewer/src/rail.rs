@@ -8,6 +8,7 @@
 //!
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1508,21 +1509,33 @@ impl RailWindows {
             );
             return;
         }
-        let pixels = match &window.pixels {
-            Some(pixels) => pixels.crop(size.width, size.height),
+        // UNTESTED: even a small update redraws the whole window. Without an overlay, profile a redraw
+        // at the mapped size to check that it borrows the pixels instead of allocating another frame.
+        let pixels: Cow<'_, [u32]> = match &window.pixels {
+            Some(content)
+                if u32::from(content.width) == size.width
+                    && u32::from(content.height) == size.height
+                    && content.pixels.len() == usize::from(content.width) * usize::from(content.height) =>
+            {
+                Cow::Borrowed(&content.pixels)
+            }
+            Some(content) => Cow::Owned(content.crop(size.width, size.height)),
             None if frame.is_empty() => return,
             // UNTESTED: painting passes the desktop origin `set_desktop_origin` was given; reaching this needs a viewer
             // with live windows, which the test suites cannot open.
             None => window
                 .model
-                .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height)),
+                .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height))
+                .into(),
         };
         #[cfg(feature = "teams")]
         let pixels = {
             let mut pixels = pixels;
-            // Graphics pipeline content carries alpha, which the video covers opaquely.
-            let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
-            teams_video.composite_window(&mut pixels, &teams_windows, window_id, alpha);
+            if !teams_windows.is_empty() && window.model.is_visible() {
+                // Graphics pipeline content carries alpha, which the video covers opaquely.
+                let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
+                teams_video.composite_window(pixels.to_mut(), &teams_windows, window_id, alpha);
+            }
             pixels
         };
         // Content with transparency, such as client-side shadows, shows through to the windows
@@ -1542,7 +1555,7 @@ impl RailWindows {
         match local.surface.buffer_mut() {
             Ok(mut buffer) => {
                 // softbuffer takes 0x00RRGGBB.
-                for (target, pixel) in buffer.iter_mut().zip(&pixels) {
+                for (target, pixel) in buffer.iter_mut().zip(pixels.iter()) {
                     *target = pixel & 0x00FF_FFFF;
                 }
                 if let Err(error) = buffer.present() {
