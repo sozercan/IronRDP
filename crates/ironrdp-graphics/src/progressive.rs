@@ -803,17 +803,17 @@ fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
 /// It stands for 512 levels, and an 8-bit image needs no more than 128.
 const MAX_NARROW_SAMPLE: i16 = 8191;
 
-/// Returns the one sample value the reduce-extrapolate inverse DWT gives a component, when its coefficients show that
-/// it gives only one.
-///
+/// Returns the constant sample value of a flat component in either DWT layout.
 /// With no detail in any band each lifting step copies or averages its neighbours, so a uniform LL3 passes through.
-fn flat_level(coefficients: &[i16; COEFFICIENTS_PER_COMPONENT]) -> Option<i16> {
-    let (detail, ll3) = coefficients.split_at(ll3_offset(true));
+fn flat_level(use_reduce_extrapolate: bool, coefficients: &[i16; COEFFICIENTS_PER_COMPONENT]) -> Option<i16> {
+    let (detail, ll3) = coefficients.split_at(ll3_offset(use_reduce_extrapolate));
     let level = ll3[0];
-    // Folding over every coefficient, without an early exit, lets the checks vectorize.
+    // Check the small LL3 band first to avoid scanning the detail bands on most nonuniform tiles.
+    if ll3.iter().fold(0, |any, coefficient| any | (coefficient ^ level)) != 0 {
+        return None;
+    }
     let has_detail = detail.iter().fold(0, |any, coefficient| any | coefficient) != 0;
-    let varies = ll3.iter().fold(0, |any, coefficient| any | (coefficient ^ level)) != 0;
-    (!has_detail && !varies).then_some(level)
+    (!has_detail).then_some(level)
 }
 
 /// Converts a tile with [`ycbcr_to_rgb`], in i32 lanes when every sample allows it.
@@ -1203,47 +1203,43 @@ impl TileState {
         let mut y_buf = self.coefficients[0];
         let mut cb_buf = self.coefficients[1];
         let mut cr_buf = self.coefficients[2];
-        let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
 
         // The progressive state remains in DecDwtQ form until all refinements are applied.
         for (buffer, quant) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(&self.base_quant) {
             dequantize_component_ccq(buffer, quant, self.use_reduce_extrapolate, SAMPLE_FRACTION_BITS);
         }
 
-        // Inverse DWT.
-        if self.use_reduce_extrapolate {
-            // Window backgrounds are flat in every component, and text on them usually is in Cb and Cr.
-            let levels = [&y_buf, &cb_buf, &cr_buf].map(flat_level);
-            if let [Some(y), Some(cb), Some(cr)] = levels {
-                let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
-                for pixel in pixels
-                    .chunks_exact_mut(TILE_BYTES_PER_PIXEL)
-                    .take(COEFFICIENTS_PER_COMPONENT)
-                {
-                    pixel.copy_from_slice(&[r, g, b, 0xFF]);
-                }
-                return;
+        // Window backgrounds are flat in every component, and text on them usually is in Cb and Cr.
+        let levels = [&y_buf, &cb_buf, &cr_buf].map(|buf| flat_level(self.use_reduce_extrapolate, buf));
+        if let [Some(y), Some(cb), Some(cr)] = levels {
+            let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
+            // Pack the pixel once so the fill can store whole vectors.
+            let rgba = (u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | 0xFF00_0000).to_le_bytes();
+            let tile = &mut pixels[..COEFFICIENTS_PER_COMPONENT * TILE_BYTES_PER_PIXEL];
+            for pixel in tile.chunks_exact_mut(TILE_BYTES_PER_PIXEL) {
+                pixel.copy_from_slice(&rgba);
             }
-            for (buffer, level) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(levels) {
-                match level {
-                    Some(level) => buffer.fill(level),
-                    None => crate::dwt_extrapolate::decode(buffer, &mut temp),
-                }
+            return;
+        }
+
+        let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
+        for (buffer, level) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(levels) {
+            if let Some(level) = level {
+                buffer.fill(level);
+            } else if self.use_reduce_extrapolate {
+                crate::dwt_extrapolate::decode(buffer, &mut temp);
+            } else {
+                // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+                // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
+                // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
+                // under the 2047 levels an i16 holds at 12.4.
+                // At 14 and 15 a search backs it, and the test
+                // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
+                // keeps the two worst tiles it found.
+                // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
+                // carrying more fractional bits or quantizing this path harder.
+                crate::dwt::decode(buffer, &mut temp);
             }
-        } else {
-            // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
-            // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
-            // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
-            // under the 2047 levels an i16 holds at 12.4.
-            // At 14 and 15 a search backs it, and the test
-            // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
-            // keeps the two worst tiles it found.
-            // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
-            // carrying more fractional bits or quantizing this path harder.
-            let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
-            crate::dwt::decode(&mut y_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
-            crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
         }
 
         // YCbCr to RGBA conversion.
