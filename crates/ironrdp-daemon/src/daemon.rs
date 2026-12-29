@@ -1762,14 +1762,8 @@ impl Daemon {
     }
 
     fn query_logs(&self, substring: Option<&str>, last: Option<u32>) -> Response {
-        let mut lines = self.logs.query(substring);
-        if let Some(last) = last {
-            let last = usize::try_from(last).unwrap_or(usize::MAX);
-            if last < lines.len() {
-                lines.drain(0..lines.len() - last);
-            }
-        }
-        Response::Ok(Payload::Logs(lines))
+        let last = last.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        Response::Ok(Payload::Logs(self.logs.query_with_limit(substring, last)))
     }
 
     fn session_info(&self) -> Response {
@@ -4889,6 +4883,29 @@ mod tests {
             insecure.certificate_validation(),
             CertificateValidation::DangerouslyAcceptInvalidCertificate
         );
+    }
+
+    // oracle: mutant a log query that limits before filtering or returns the newest match first
+    #[tokio::test]
+    async fn query_logs_returns_the_last_matches_in_chronological_order() {
+        let daemon = Daemon::with_overlay(PropertySet::new());
+        let dispatch = crate::logbuf::session_dispatch(Arc::clone(&daemon.logs), None);
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!("Update one");
+            tracing::info!("Update two");
+            tracing::info!("Heartbeat");
+            tracing::info!("Update three");
+        });
+
+        let request = Request::QueryLogs {
+            substring: Some("Update".to_owned()),
+            last: Some(2),
+        };
+        assert!(matches!(
+            daemon.handle(request).await.response(),
+            Response::Ok(Payload::Logs(lines))
+                if matches!(lines.as_slice(), [a, b] if a.contains("Update two") && b.contains("Update three"))
+        ));
     }
 
     #[test]
