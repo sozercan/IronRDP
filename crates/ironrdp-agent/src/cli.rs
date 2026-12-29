@@ -2774,11 +2774,7 @@ fn exit_on_daemon_error(error: anyhow::Error, format: OutputFormat) -> anyhow::E
     error
 }
 
-fn push_json_payload(
-    values: &mut Vec<serde_json::Value>,
-    output_bytes: &mut usize,
-    payload: &Payload,
-) -> anyhow::Result<()> {
+fn push_json_payload(values: &mut Vec<NowJson>, output_bytes: &mut usize, payload: &Payload) -> anyhow::Result<()> {
     if values.len() == MAX_JSON_STREAM_EVENTS {
         anyhow::bail!("JSON stream exceeds the {MAX_JSON_STREAM_EVENTS}-event limit; use --format ndjson");
     }
@@ -2908,10 +2904,26 @@ fn print_now_ndjson(payload: &Payload) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn now_payload_json(payload: &Payload) -> serde_json::Value {
+// Keep output as bytes until serialization instead of allocating a JSON value per byte.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum NowJson {
+    // Match the sorted key order of the other JSON objects.
+    Output {
+        data: Vec<u8>,
+        last: bool,
+        operation_id: u64,
+        sequence: u64,
+        stream: &'static str,
+        r#type: &'static str,
+    },
+    Other(serde_json::Value),
+}
+
+fn now_payload_json(payload: &Payload) -> NowJson {
     use serde_json::json;
 
-    match payload {
+    NowJson::Other(match payload {
         Payload::Empty => json!({"type": "ok"}),
         Payload::NowCapabilities(capabilities) => json!({
             "type": "capabilities",
@@ -2930,14 +2942,19 @@ fn now_payload_json(payload: &Payload) -> serde_json::Value {
             json!({"type": "operations", "operations": operations.iter().map(operation_json).collect::<Vec<_>>()})
         }
         Payload::NowEvent(event) => match &event.kind {
-            OperationEventKind::Output { stream, data, last } => json!({
-                "type": "output",
-                "operation_id": event.operation_id,
-                "sequence": event.sequence,
-                "stream": format!("{stream:?}").to_ascii_lowercase(),
-                "data": data,
-                "last": last,
-            }),
+            OperationEventKind::Output { stream, data, last } => {
+                return NowJson::Output {
+                    data: data.clone(),
+                    last: *last,
+                    operation_id: event.operation_id,
+                    sequence: event.sequence,
+                    stream: match stream {
+                        NowStream::Stdout => "stdout",
+                        NowStream::Stderr => "stderr",
+                    },
+                    r#type: "output",
+                };
+            }
             OperationEventKind::Completed { exit_code } => json!({
                 "type": "completed", "operation_id": event.operation_id, "sequence": event.sequence, "exit_code": exit_code
             }),
@@ -2966,7 +2983,7 @@ fn now_payload_json(payload: &Payload) -> serde_json::Value {
             })),
         }),
         _ => json!({"type": "unsupported_payload"}),
-    }
+    })
 }
 
 fn operation_json(operation: &OperationInfo) -> serde_json::Value {
@@ -3567,6 +3584,28 @@ mod tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["ironrdp-agent", "type-unicode", "--text", "test"]).is_ok());
+    }
+
+    // oracle: mutant a formatter that changes key order, encodes output as text or swaps streams
+    #[test]
+    fn now_output_matches_the_json_object_encoding() {
+        use ironrdp_rpc::ipc::{NowStream, OperationEvent, OperationEventKind, Payload};
+
+        let payload = Payload::NowEvent(OperationEvent {
+            operation_id: u64::MAX,
+            sequence: 7,
+            kind: OperationEventKind::Output {
+                stream: NowStream::Stderr,
+                data: vec![0, 128, 255],
+                last: false,
+            },
+        });
+        let expected = serde_json::json!({
+            "type": "output", "operation_id": u64::MAX, "sequence": 7,
+            "stream": "stderr", "data": [0, 128, 255], "last": false,
+        });
+        let actual = serde_json::to_string(&super::now_payload_json(&payload)).expect("serialize output");
+        assert_eq!(actual, expected.to_string());
     }
 
     #[test]
