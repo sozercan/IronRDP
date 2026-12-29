@@ -3,7 +3,7 @@ run-name: "Optional checks for PR #${{ github.event.pull_request.number }}"
 
 on:
   pull_request_target:
-    branches: [master]
+    branches: [kafes/main]
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:

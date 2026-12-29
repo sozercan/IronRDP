@@ -40,7 +40,7 @@ Follow the [regression guidance](../../ARCHITECTURE.md#testing) to retain a smal
 
 ## Shadow evaluation
 
-[Optional check recommendations](../workflows/optional-checks.yml) observes public, same-repository human PRs to `master` on open, reopen, head update and ready for review.
+[Optional check recommendations](../workflows/optional-checks.yml) observes public, same-repository human PRs to `kafes/main` on open, reopen, head update and ready for review.
 It skips drafts, bots and forks, so results describe only this cohort.
 Keep the workflow out of required checks.
 It checks out only the trusted default branch and has read-only contents access.

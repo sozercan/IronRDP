@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - uses: actions/github-script@v8

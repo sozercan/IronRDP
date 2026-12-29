@@ -28,7 +28,7 @@ A retry could duplicate a review or leave the count incorrect.
 - Use **Re-run failed jobs** on the original run only after confirming that the job failed before publishing any part of the result, for example while claiming ownership.
   The same workflow run can continue its lease.
 - If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
-  Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
+  Open **Actions → Pull request automation → Run workflow**, select the default branch, enter the PR number and leave `force` off.
   - For a failed classification, leave `review` off.
   - For a failed review, confirm that `AI classification` is valid and the latest `CI` run passed on the current commit, then enable `review`.
 
@@ -135,7 +135,7 @@ Protocol-related changes always require the protocol specialist.
 Medium- and high-risk changes always require the skeptical specialist.
 Deterministic analysis also selects these optional specialists from the pull request's file list and patches, mirroring the `code-review` skill:
 
-- `intent-drift` runs when a changed path is governed by an intent file on `master` or added by the pull request, following the `intent-files` placement rule.
+- `intent-drift` runs when a changed path is governed by an intent file on the default branch or added by the pull request, following the `intent-files` placement rule.
 - `intent-review` runs when the pull request adds or modifies an `INTENT*.md` or `*.intent*.md` file.
 - `test` runs when a changed, non-removed Rust or C# file holds tests, as described below.
 - `dependency` runs when a `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, or `.csproj` file gains lines.
