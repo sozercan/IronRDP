@@ -1928,41 +1928,50 @@ fn blit_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[u8]) {
 
 /// Write one alpha run of a `w`-pixel-wide rectangle at `(x, y)` into the alpha bytes of a canvas,
 /// clipping to the canvas. `first_pixel` is the run's row-major index within the rectangle.
+#[inline]
 fn write_alpha_run(dst: &mut CanvasMut<'_>, (x, y, w): (u16, u16, u16), first_pixel: usize, run: AlphaRun<'_>) {
     let width = usize::from(w);
     if width == 0 {
         return;
     }
     let stride = usize::from(dst.width) * BYTES_PER_PIXEL;
-    let visible_cols = width.min(usize::from(dst.width).saturating_sub(usize::from(x)));
-    let visible_rows = usize::from(dst.height).saturating_sub(usize::from(y));
+    let visible_cols = usize::from(dst.width.saturating_sub(x));
+    let visible_rows = usize::from(dst.height.saturating_sub(y));
     if visible_cols == 0 || visible_rows == 0 {
         return;
     }
 
-    let mut pixel = first_pixel;
+    let mut row = first_pixel / width;
+    let mut col = first_pixel % width;
     let mut offset = 0usize;
     let len = run.len();
-    while offset < len {
-        let row = pixel / width;
-        let col = pixel % width;
-        // Rows only grow, so once one falls below the canvas the rest of the run does too.
-        if visible_rows <= row {
-            break;
-        }
+    while offset < len && row < visible_rows {
         let count = (width - col).min(len - offset);
-        let row_base = (usize::from(y) + row) * stride + usize::from(x) * BYTES_PER_PIXEL;
-        for i in 0..count.min(visible_cols.saturating_sub(col)) {
-            let value = match run {
-                AlphaRun::Values(values) => values[offset + i],
-                AlphaRun::Fill { value, .. } => value,
+        if col < visible_cols {
+            let visible = count.min(visible_cols - col);
+            let start = (usize::from(y) + row) * stride + (usize::from(x) + col) * BYTES_PER_PIXEL;
+            let end = (start + visible * BYTES_PER_PIXEL).min(dst.data.len());
+            let Some(bytes) = dst.data.get_mut(start..end) else {
+                break;
             };
-            if let Some(byte) = dst.data.get_mut(row_base + (col + i) * BYTES_PER_PIXEL + 3) {
-                *byte = value;
+            let pixels = bytes.chunks_exact_mut(BYTES_PER_PIXEL);
+            match run {
+                AlphaRun::Values(values) => {
+                    for (pixel, &value) in pixels.zip(&values[offset..]) {
+                        pixel[3] = value;
+                    }
+                }
+                AlphaRun::Fill { value, .. } => {
+                    for pixel in pixels {
+                        pixel[3] = value;
+                    }
+                }
             }
         }
-        pixel += count;
+        // Clipped pixels still consume their positions in the run.
         offset += count;
+        row += 1;
+        col = 0;
     }
 }
 
