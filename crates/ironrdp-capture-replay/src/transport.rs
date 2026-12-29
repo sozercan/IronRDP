@@ -368,9 +368,11 @@ fn has_x224_connection_initiation(client_stream: &PacketStream, server_stream: &
 }
 
 fn starts_with_x224_connection_tpdu(stream: &PacketStream, code: u8) -> bool {
-    // UNTESTED: Keep the probe independent of capture size to avoid copying the entire stream.
-    // If x224_connection_tpdu_end changes, check the largest frame it accepts and measure copies on a large capture.
+    // INVARIANT: x224_connection_tpdu_end requires a frame length of LI + 5 and rejects LI = 255.
     const MAX_FRAME_LEN: usize = 4 /* TPKT */ + 1 /* LI */ + 254 /* maximum LI */;
+
+    // UNTESTED: Copy at most one prefix per direction to avoid copying the entire recording.
+    // Measure bytes copied on a large capture when changing this loop.
     let mut prefix = [0; MAX_FRAME_LEN];
     let mut filled = 0;
     for (_, bytes) in stream {
