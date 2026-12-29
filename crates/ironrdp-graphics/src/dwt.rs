@@ -44,9 +44,13 @@ fn encode_block<const SUBBAND_WIDTH: usize>(buffer: &mut [i16], temp_buffer: &mu
 fn dwt_vertical<const SUBBAND_WIDTH: usize>(buffer: &[i16], dwt: &mut [i16]) {
     let total_width = SUBBAND_WIDTH * 2;
 
-    for x in 0..total_width {
-        for n in 0..SUBBAND_WIDTH {
-            let y = n * 2;
+    let buffer = &buffer[..total_width * total_width];
+    let dwt = &mut dwt[..total_width * total_width];
+
+    // Write both bands contiguously, processing rows in order so L can read the previous H row.
+    for n in 0..SUBBAND_WIDTH {
+        let y = n * 2;
+        for x in 0..total_width {
             let l_index = n * total_width + x;
             let h_index = l_index + SUBBAND_WIDTH * total_width;
             let src_index = y * total_width + x;
