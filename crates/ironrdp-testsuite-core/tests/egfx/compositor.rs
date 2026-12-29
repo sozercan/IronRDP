@@ -214,6 +214,29 @@ fn scaled_views_sample_the_translated_surface_before_clipping() {
     assert!(views.next().is_none());
 }
 
+// oracle: mutant forcing repeated rows opaque or copying the surface stride instead of the clipped width.
+#[test]
+fn vertical_scaling_repeats_only_the_visible_part_of_each_dirty_row() {
+    let mut c = Compositor::default();
+    c.reset(12, 9);
+    c.create_surface(1, 12, 4, PixelFormat::XRgb);
+    c.map_surface_scaled(1, 2, 1, 12, 12);
+    c.end_frame();
+    let _ = c.drain_output();
+
+    let pixels: Vec<_> = (1..=18).map(|i| [i, 42, 99, 255 - i]).collect();
+    c.apply_bitmap(1, &rect(2, 1, 11, 3), pixels.as_flattened());
+    c.end_frame();
+
+    // Tripling the height leaves three copies of the first row and two of the second after clipping.
+    let first = &pixels[..8];
+    let second = &pixels[9..17];
+    let expected = [first, first, first, second, second].concat();
+    let view = c.drain_output_views().next().unwrap();
+    assert_eq!(view.region, rect(4, 4, 12, 9));
+    assert_eq!(view.data.as_ref(), expected.as_flattened());
+}
+
 fn assert_committed_pixels_survive(mutate: impl FnOnce(&mut Compositor)) {
     let mut c = Compositor::default();
     c.reset(3, 1);

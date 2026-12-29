@@ -1840,14 +1840,14 @@ fn copy_scaled_region(
     };
     let target_left = u32::from(output_rect.left).saturating_sub(mapping.origin.0);
     let target_top = u32::from(output_rect.top).saturating_sub(mapping.origin.1);
-    let source_column_offsets = (0..width)
+    let source_columns = (0..width)
         .map(|x| {
             usize::from(
                 u16::try_from(
                     (u64::from(target_left) + u64::from(x)) * u64::from(src_width) / u64::from(mapping.target_width),
                 )
                 .unwrap_or(u16::MAX),
-            ) * BYTES_PER_PIXEL
+            )
         })
         .collect::<Vec<_>>();
 
@@ -1857,52 +1857,59 @@ fn copy_scaled_region(
     let mut runs: Vec<core::ops::Range<usize>> = Vec::new();
     let max_runs = usize::from(width) / 8;
     if max_runs > 0 {
-        for &offset in &source_column_offsets {
-            if let Some(last) = runs.last_mut().filter(|r| r.end == offset) {
-                last.end += BYTES_PER_PIXEL;
+        for &column in &source_columns {
+            if let Some(last) = runs.last_mut().filter(|r| r.end == column) {
+                last.end += 1;
             } else if runs.len() == max_runs {
                 runs.clear();
                 break;
             } else {
-                runs.push(offset..offset + BYTES_PER_PIXEL);
+                runs.push(column..column + 1);
             }
         }
     }
 
-    let mut out = Vec::with_capacity(len);
+    // A truncated final pixel counts as missing, just like a pixel past the end.
+    #[expect(
+        clippy::incompatible_msrv,
+        reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+    )]
+    let (pixels, _) = src.as_chunks::<BYTES_PER_PIXEL>();
+    let mut out = Vec::with_capacity(len / BYTES_PER_PIXEL);
+    let mut previous_source_y = None;
+    // INVARIANT: Each completed row appends exactly `width` pixels, including any zero padding.
     for y in 0..height {
         let source_y = u16::try_from(
             (u64::from(target_top) + u64::from(y)) * u64::from(src_height) / u64::from(mapping.target_height),
         )
         .unwrap_or(u16::MAX);
-        let source_row_offset = usize::from(source_y) * usize::from(stride_width) * BYTES_PER_PIXEL;
+        if previous_source_y == Some(source_y) {
+            out.extend_from_within(out.len() - usize::from(width)..);
+            continue;
+        }
+        previous_source_y = Some(source_y);
+
+        let source_row_offset = usize::from(source_y) * usize::from(stride_width);
         if !runs.is_empty() {
             for range in &runs {
                 let start = source_row_offset + range.start;
                 let end = source_row_offset + range.end;
-                if let Some(bytes) = src.get(start..end) {
-                    out.extend_from_slice(bytes);
+                if let Some(run) = pixels.get(start..end) {
+                    out.extend_from_slice(run);
                 } else {
-                    for offset in (start..end).step_by(BYTES_PER_PIXEL) {
-                        out.extend_from_slice(
-                            src.get(offset..offset + BYTES_PER_PIXEL)
-                                .unwrap_or(&[0; BYTES_PER_PIXEL]),
-                        );
-                    }
+                    out.extend((start..end).map(|offset| pixels.get(offset).copied().unwrap_or_default()));
                 }
             }
         } else {
-            for &column in &source_column_offsets {
-                let offset = source_row_offset + column;
-                out.extend_from_slice(
-                    src.get(offset..offset + BYTES_PER_PIXEL)
-                        .unwrap_or(&[0; BYTES_PER_PIXEL]),
-                );
-            }
+            out.extend(
+                source_columns
+                    .iter()
+                    .map(|&column| pixels.get(source_row_offset + column).copied().unwrap_or_default()),
+            );
         }
     }
 
-    out
+    out.into_flattened()
 }
 
 /// Write a tightly-packed RGBA8888 buffer into a sub-rectangle of a canvas,
