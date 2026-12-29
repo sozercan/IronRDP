@@ -227,6 +227,30 @@ fn scr_blt_copies_overlapping_areas_from_the_original_pixels() {
     assert_eq!(pixel(&image, 2, 0), BLACK);
 }
 
+// oracle: mutant guard against smearing rows during a vertical scroll or shifting pixels when clipping the source
+#[rstest::rstest]
+#[case::down(-1, 0, 1, 2)]
+#[case::up(1, 3, 2, 1)]
+fn scr_blt_preserves_overlapping_rows_when_clipped(
+    #[case] src_y: i16,
+    #[case] red_y: u16,
+    #[case] copied_y: usize,
+    #[case] black_y: usize,
+) {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, red_y, 4, 1, [0xff, 0, 0]);
+    // Copy from (0, src_y) to (0, 0), limiting the destination to the middle two columns.
+    let mut scroll = vec![0x09, 0x02, 0x7f, 0, 0, 0, 0, 4, 0, 3, 0, 0xcc, 0, 0];
+    scroll.extend(src_y.to_le_bytes());
+    orders.extend(with_bounds(scroll, 1, [1, 0, 2, 2]));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 0, copied_y), BLACK);
+    assert_eq!(pixel(&image, 1, copied_y), RED);
+    assert_eq!(pixel(&image, 2, copied_y), RED);
+    assert_eq!(pixel(&image, 2, black_y), BLACK);
+    assert_eq!(pixel(&image, 3, copied_y), BLACK);
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.3 (BS_HATCHED, HS_HORIZONTAL); reference
 // FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (GDI_BS_HATCHED_PATTERNS) and libfreerdp/codec/color.c
 // (freerdp_image_copy_from_monochrome: clear bits take the foreground color)

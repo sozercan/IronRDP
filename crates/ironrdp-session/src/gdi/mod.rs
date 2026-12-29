@@ -941,7 +941,7 @@ fn scr_blt(
     })
 }
 
-/// Copies within the target surface, through a copy of the source pixels.
+/// Copies within the target surface, preserving the source pixels of each blit on overlap.
 fn screen_to_screen(
     target: Target<'_>,
     format: PixelFormat,
@@ -958,9 +958,21 @@ fn screen_to_screen(
     with_canvas(target, &extent, |canvas| {
         let bounds = canvas.bounds();
         blits.iter().fold(empty(), |changed, &(dst, src_x, src_y)| {
-            let src_rect = dst.offset(src_x - dst.left, src_y - dst.top).intersect(&bounds);
+            let dx = src_x - dst.left;
+            let dy = src_y - dst.top;
+            let src_rect = dst.offset(dx, dy).intersect(&bounds);
             if src_rect.is_empty() {
                 return changed;
+            }
+            // Limit in-place SRCCOPY to scrolling along one axis.
+            // Diagonal moves with slightly misaligned rows can be slower than copying through a temporary surface.
+            if rop == 0xCC && (dx == 0 || dy == 0) {
+                // Map the clipped source back to the destination before applying the order bounds.
+                let area = src_rect.offset(-dx, -dy).intersect(clip).intersect(&bounds);
+                if !area.is_empty() {
+                    canvas.copy_within(&area, dx, dy);
+                }
+                return changed.union(&area);
             }
             let copy = canvas.copy_out(&src_rect);
             let source = Source {
