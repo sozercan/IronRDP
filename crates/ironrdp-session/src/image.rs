@@ -887,25 +887,34 @@ impl DecodedImage {
         const DST_COLOR_DEPTH: usize = 4;
 
         let image_width = usize::from(self.width);
+        let row_bytes = usize::from(update_rectangle.width()) * DST_COLOR_DEPTH;
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
-        rgb24.enumerate().for_each(|(row_idx, row)| {
-            row.chunks_exact(SRC_COLOR_DEPTH)
-                .take(usize::from(update_rectangle.width()))
-                .enumerate()
-                .for_each(|(col_idx, src_pixel)| {
-                    let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
+        for (row_idx, row) in rgb24.enumerate() {
+            let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+            let dst = &mut self.data[start..start + row_bytes];
+            let pixels = dst
+                .chunks_exact_mut(DST_COLOR_DEPTH)
+                .zip(row.chunks_exact(SRC_COLOR_DEPTH));
 
-                    self.data[dst_idx + ri] = src_pixel[0];
-                    self.data[dst_idx + gi] = src_pixel[1];
-                    self.data[dst_idx + bi] = src_pixel[2];
-                    self.data[dst_idx + ai] = 0xFF;
-                })
-        });
+            // A fixed channel order lets the compiler vectorize RGBA and RGBX writes.
+            if [ri, gi, bi, ai] == [0, 1, 2, 3] {
+                for (dst, src) in pixels {
+                    dst.copy_from_slice(&[src[0], src[1], src[2], 0xff]);
+                }
+            } else {
+                for (dst, src) in pixels {
+                    dst[ri] = src[0];
+                    dst[gi] = src[1];
+                    dst[bi] = src[2];
+                    dst[ai] = 0xff;
+                }
+            }
+        }
 
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
 
