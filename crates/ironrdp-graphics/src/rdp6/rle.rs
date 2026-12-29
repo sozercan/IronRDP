@@ -67,80 +67,59 @@ impl core::error::Error for RleEncodeError {}
 /// RLE-encoded color plane decoder implementation for RDP6 bitmap stream
 #[derive(Debug)]
 struct RlePlaneDecoder {
-    /// RDP6 performs per-scanline encoding, therefore segment decoder require state reset
-    /// for when each scanline is started (e.g. resetting last decoded byte value to 0)
-    last_decoded_byte: u8,
-
     width: usize,
     height: usize,
-
-    decoded_data: [u8; MAX_DECODED_SEGMENT_SIZE],
-    decoded_data_len: usize,
 }
 
 impl RlePlaneDecoder {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            last_decoded_byte: 0,
-            width,
-            height,
-            decoded_data: [0; MAX_DECODED_SEGMENT_SIZE],
-            decoded_data_len: 0,
-        }
-    }
+    /// Decodes a single scanline before delta transformation.
+    fn decode_scanline(&self, mut src: &[u8], mut dst: &mut [u8]) -> Result<usize, RleDecodeError> {
+        let initial_len = src.len();
+        let mut remaining = self.width;
+        let mut last = 0;
 
-    fn decompress_next_segment(&mut self, mut src: &[u8]) -> Result<usize, RleDecodeError> {
-        let control_byte = src.read_u8().map_err(RleDecodeError::ReadCompressedData)?;
+        while remaining != 0 {
+            let control_byte = src.read_u8().map_err(RleDecodeError::ReadCompressedData)?;
 
-        if control_byte == 0 {
-            return Err(RleDecodeError::InvalidSegmentHeader);
-        }
+            if control_byte == 0 {
+                return Err(RleDecodeError::InvalidSegmentHeader);
+            }
 
-        let rle_bytes_field = control_byte & 0x0F;
-        let raw_bytes_field = (control_byte >> 4) & 0x0F;
+            let raw_bytes_field = usize::from(control_byte >> 4);
+            let (run_length, raw_bytes_count) = match control_byte & 0x0F {
+                1 => (16 + raw_bytes_field, 0),
+                2 => (32 + raw_bytes_field, 0),
+                rle_control => (usize::from(rle_control), raw_bytes_field),
+            };
 
-        let (run_length, raw_bytes_count) = match rle_bytes_field {
-            1 => (16 + usize::from(raw_bytes_field), 0),
-            2 => (32 + usize::from(raw_bytes_field), 0),
-            rle_control => (usize::from(rle_control), usize::from(raw_bytes_field)),
-        };
-
-        self.decoded_data_len = raw_bytes_count + run_length;
-
-        src.read_exact(&mut self.decoded_data[..raw_bytes_count])
-            .map_err(RleDecodeError::ReadCompressedData)?;
-
-        if raw_bytes_count > 0 {
-            // save last decoded byte for the next segments decoding
-            self.last_decoded_byte = self.decoded_data[raw_bytes_count - 1];
-        }
-
-        self.decoded_data[raw_bytes_count..self.decoded_data_len].fill(self.last_decoded_byte);
-
-        Ok(raw_bytes_count + 1)
-    }
-
-    /// Decodes single RLE-encoded scanline, without performing delta transformation
-    fn decode_scanline(&mut self, src: &[u8], mut dst: &mut [u8]) -> Result<usize, RleDecodeError> {
-        let mut decoded_columns = 0;
-        let mut read_bytes = 0;
-
-        self.last_decoded_byte = 0;
-
-        while decoded_columns < self.width {
-            read_bytes += self.decompress_next_segment(&src[read_bytes..])?;
-
-            if decoded_columns + self.decoded_data_len > self.width {
+            let segment_len = raw_bytes_count + run_length;
+            if !(raw_bytes_count <= src.len() && segment_len <= remaining) {
+                // A truncated literal takes precedence over a scanline overrun.
+                // Read into scratch space so a rejected segment never changes the scanline.
+                src.read_exact(&mut [0; 15][..raw_bytes_count])
+                    .map_err(RleDecodeError::ReadCompressedData)?;
                 return Err(RleDecodeError::SegmentDoNotFitScanline);
             }
 
-            dst.write_all(&self.decoded_data[..self.decoded_data_len])
-                .map_err(RleDecodeError::WriteDecompressedData)?;
-
-            decoded_columns += self.decoded_data_len;
+            let (raw, rest) = src.split_at(raw_bytes_count);
+            src = rest;
+            if let Some(&value) = raw.last() {
+                last = value;
+                dst.write_all(raw).map_err(RleDecodeError::WriteDecompressedData)?;
+            }
+            if run_length != 0 {
+                if let Some(run) = dst.split_off_mut(..run_length) {
+                    run.fill(last);
+                } else {
+                    // Preserve the partial write and WriteZero error on a short destination.
+                    dst.write_all(&[last; MAX_DECODED_SEGMENT_SIZE][..run_length])
+                        .map_err(RleDecodeError::WriteDecompressedData)?;
+                }
+            }
+            remaining -= segment_len;
         }
 
-        Ok(read_bytes)
+        Ok(initial_len - src.len())
     }
 
     /// Performs delta transformation as described in 3.1.9.2.3 of [MS-RDPEGDI]
@@ -164,7 +143,7 @@ impl RlePlaneDecoder {
             });
     }
 
-    fn decode(mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, RleDecodeError> {
+    fn decode(self, src: &[u8], dst: &mut [u8]) -> Result<usize, RleDecodeError> {
         let mut read_bytes = 0;
 
         read_bytes += self.decode_scanline(src, dst)?;
@@ -195,7 +174,7 @@ pub(crate) fn decompress_8bpp_plane(
     width: usize,
     height: usize,
 ) -> Result<usize, RleDecodeError> {
-    RlePlaneDecoder::new(width, height).decode(src, dst)
+    RlePlaneDecoder { width, height }.decode(src, dst)
 }
 
 /// Returns the minimum number of bytes an RLE-compressed 8bpp color plane takes.
