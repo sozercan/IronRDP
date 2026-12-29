@@ -668,44 +668,34 @@ fn bgra_to_top_down_rgba(
         &mut rows_normal
     };
 
-    // DIB stores BGRA colors while PNG uses RGBA.
-    // DIBv1 (CF_DIB) does not have alpha channel, and the fourth byte is always set to 0xFF.
-    // DIBv5 (CF_DIBV5) supports alpha channel, so we should preserve it if it is present.
-    let transform: fn((&mut [u8], &[u8])) = match (header.bit_count, dst_color_type) {
-        (24 | 32, png::ColorType::Rgb) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-        },
-        (24, png::ColorType::Rgba) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-            pixel_out[3] = 0xFF;
-        },
-        (32, png::ColorType::Rgba) => |(pixel_out, pixel_in)| {
-            pixel_out[0] = pixel_in[2];
-            pixel_out[1] = pixel_in[1];
-            pixel_out[2] = pixel_in[0];
-            pixel_out[3] = pixel_in[3];
-        },
-        _ => unreachable!("possible values are restricted by header validation and logic above"),
-    };
-
     // Per invariants: width * dst_n_samples <= 10_000 * 4 < u32::MAX
     #[expect(clippy::arithmetic_side_effects)]
     let dst_stride = usize::from(width) * dst_n_samples;
 
     let mut dst_bitmap = vec![0u8; dst_bitmap_len];
 
-    dst_bitmap
-        .chunks_exact_mut(dst_stride)
-        .zip(rows)
-        .for_each(|(dst_row, src_row)| {
-            let dst_pixels = dst_row.chunks_exact_mut(dst_n_samples);
-            let src_pixels = src_row.chunks_exact(src_n_samples);
-            dst_pixels.zip(src_pixels).for_each(transform);
-        });
+    // Select the conversion once per row to avoid an indirect call per pixel.
+    // Zipping with the unpadded destination skips even a full three bytes of BGR padding.
+    for (dst_row, src_row) in dst_bitmap.chunks_exact_mut(dst_stride).zip(rows) {
+        match (header.bit_count, preserve_alpha) {
+            (24 | 32, false) => {
+                for (dst, src) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(src_n_samples)) {
+                    dst.copy_from_slice(&[src[2], src[1], src[0]]);
+                }
+            }
+            (24, true) => {
+                for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                    dst.copy_from_slice(&[src[2], src[1], src[0], 0xFF]);
+                }
+            }
+            (32, true) => {
+                for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+                }
+            }
+            _ => unreachable!("bit count restricted by header validation"),
+        }
+    }
 
     Ok(PngEncoderContext {
         bitmap: dst_bitmap,
