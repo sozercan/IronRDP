@@ -602,7 +602,7 @@ impl UpdateEncoder {
                 // Many short row copies can cost more than one contiguous copy, even for sparse changes.
                 let sparse = match diffs {
                     [] => true,
-                    [rect] => rect.width * rect.height < width * height / 4,
+                    [rect] => rect.width * rect.height < (width * height).div_ceil(4),
                     _ => false,
                 };
                 if sparse
