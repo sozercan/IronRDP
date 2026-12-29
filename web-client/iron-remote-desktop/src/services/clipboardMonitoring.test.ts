@@ -31,7 +31,7 @@ class FakePermissionStatus extends EventTarget {
 
 const notAllowed = (message: string) => new DOMException(message, 'NotAllowedError');
 
-describe('clipboard monitoring after NotAllowedError', () => {
+describe('clipboard monitoring', () => {
     let permission: FakePermissionStatus;
     let query: ReturnType<typeof vi.fn>;
     let reads: ReturnType<typeof vi.fn>;
@@ -66,6 +66,38 @@ describe('clipboard monitoring after NotAllowedError', () => {
         vi.restoreAllMocks();
         vi.unstubAllGlobals();
     });
+
+    it.each([
+        { offset: 4, changedByte: 0 },
+        { offset: 4, changedByte: 6 },
+        { offset: 1, changedByte: 6 },
+    ])(
+        'suppresses an image echo at offset $offset but sends a change at byte $changedByte',
+        async ({ offset, changedByte }) => {
+            vi.stubGlobal('ClipboardItem', class {});
+            const setCallback = vi.spyOn(RemoteDesktopService.prototype, 'setOnRemoteClipboardChanged');
+            const { service } = await started();
+            const send = vi.spyOn(service, 'onClipboardChanged');
+            const local = Uint8Array.of(1, 2, 3, 4, 5, 6, 7);
+            const remote = new Uint8Array(16).subarray(offset, offset + local.length);
+            remote.set(local);
+            const data = new module.ClipboardData();
+            data.items = () => [{ mimeType: () => 'image/png', value: () => remote }];
+            const [remoteCopies] = setCallback.mock.calls[0];
+            remoteCopies(data);
+            reads.mockResolvedValue([
+                { types: ['image/png'], getType: async () => ({ arrayBuffer: async () => local.slice().buffer }) },
+            ]);
+
+            await vi.advanceTimersByTimeAsync(200);
+            expect(send).not.toHaveBeenCalled();
+
+            local[changedByte]++;
+            await vi.advanceTimersByTimeAsync(200);
+            expect(send).toHaveBeenCalledTimes(1);
+            expect(console.error).not.toHaveBeenCalled();
+        },
+    );
 
     it('keeps monitoring when the permission is granted', async () => {
         await started();
