@@ -379,6 +379,8 @@ pub struct Daemon {
     /// Serializes synchronous RDP session construction so concurrent IPC `connect` requests cannot
     /// both observe an empty session slot before either one installs its session.
     connect_lock: Mutex<()>,
+    /// Limits the daemon to one RGB snapshot and encoder at a time, including across reconnects.
+    screenshot_lock: Arc<tokio::sync::Mutex<()>>,
     logs: Arc<LogBuffer>,
     /// Operator-provided overlay layered on top of every `Connect` (overlay wins). Holds any
     /// preconfigured settings, credentials in particular.
@@ -905,6 +907,7 @@ impl Daemon {
         Ok(Self {
             state: Mutex::new(None),
             connect_lock: Mutex::new(()),
+            screenshot_lock: Arc::default(),
             logs,
             overlay,
             credentials_loaded,
@@ -1022,7 +1025,7 @@ impl Daemon {
             Request::QueryLogs { substring, last } => {
                 DaemonResponse::Single(self.query_logs(substring.as_deref(), last))
             }
-            Request::Screenshot => DaemonResponse::Single(self.screenshot()),
+            Request::Screenshot => DaemonResponse::Single(self.screenshot().await),
             Request::WaitFrame {
                 after_frame,
                 timeout_ms,
@@ -1987,28 +1990,31 @@ impl Daemon {
         }
     }
 
-    fn screenshot(&self) -> Response {
-        let guard = self.state.lock().expect("daemon state poisoned");
-        let Some(session) = guard.as_ref() else {
-            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+    async fn screenshot(&self) -> Response {
+        let screenshot_guard = Arc::clone(&self.screenshot_lock).lock_owned().await;
+        let (width, height, rgb) = {
+            let guard = self.state.lock().expect("daemon state poisoned");
+            let Some(session) = guard.as_ref() else {
+                return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+            };
+            let live = session.live.lock().expect("session live state poisoned");
+            let Some(frame) = live.frame.as_ref() else {
+                return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no frame available yet");
+            };
+            (frame.width, frame.height, pack_rgb(&frame.pixels))
         };
-        let live = session.live.lock().expect("session live state poisoned");
-        let Some(frame) = live.frame.as_ref() else {
-            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no frame available yet");
-        };
-        match encode_png(frame.width, frame.height, &frame.pixels) {
+
+        let encoded = tokio::task::spawn_blocking(move || {
+            // Cancelling the request does not stop a running encoder, so the encoder owns the slot.
+            let _guard = screenshot_guard;
+            encode_png(width, height, &rgb)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        match encoded {
             Ok(png) => {
-                debug!(
-                    width = frame.width,
-                    height = frame.height,
-                    bytes = png.len(),
-                    "Encoded screenshot"
-                );
-                Response::Ok(Payload::Screenshot {
-                    width: frame.width,
-                    height: frame.height,
-                    png,
-                })
+                debug!(width, height, bytes = png.len(), "Encoded screenshot");
+                Response::Ok(Payload::Screenshot { width, height, png })
             }
             Err(error) => Response::typed_error(
                 crate::ipc::AgentErrorCategory::Internal,
@@ -3183,23 +3189,24 @@ fn notify(notification: &Option<mpsc::Sender<()>>) {
     }
 }
 
-/// Encodes a retained framebuffer to PNG bytes.
-///
 /// `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields `[0, R, G, B]`); the leading byte is the unused
 /// alpha placeholder, so we emit opaque 8-bit RGB.
-fn encode_png(width: u16, height: u16, pixels: &[u32]) -> anyhow::Result<Vec<u8>> {
+fn pack_rgb(pixels: &[u32]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(pixels.len() * 3 /* RGB */);
     for pixel in pixels {
         let [_, r, g, b] = pixel.to_be_bytes();
         rgb.extend_from_slice(&[r, g, b]);
     }
+    rgb
+}
 
+fn encode_png(width: u16, height: u16, rgb: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, u32::from(width), u32::from(height));
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().context("write PNG header")?;
-    writer.write_image_data(&rgb).context("write PNG image data")?;
+    writer.write_image_data(rgb).context("write PNG image data")?;
     writer.finish().context("finish PNG stream")?;
     Ok(png)
 }
@@ -4465,6 +4472,47 @@ mod tests {
         guard.frame_number = frame_number;
         drop(guard);
         (daemon, live)
+    }
+
+    // oracle: mutant releasing the screenshot slot when the request is cancelled but its encoder still owns the frame
+    #[test]
+    fn cancelled_screenshot_keeps_its_slot_until_encoding_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let (daemon, live) = session_at_frame(1);
+            // Stall the only blocking worker so the first encoding stays queued even after cancellation.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            tokio::select! {
+                biased;
+                _ = daemon.handle(Request::Screenshot) => panic!("encoder should be queued"),
+                () = async {} => {}
+            }
+
+            // The next request must wait for the slot before taking its own snapshot.
+            let (next, ()) = tokio::join!(biased; daemon.handle(Request::Screenshot), async {
+                live.lock().expect("session live state poisoned").present(Frame {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0x0012_3456],
+                });
+                drop(release);
+            });
+            blocker.await.expect("release encoder");
+            assert!(matches!(
+                next.response(),
+                Response::Ok(Payload::Screenshot {
+                    width: 1,
+                    height: 1,
+                    ..
+                })
+            ));
+        });
     }
 
     // oracle: mutant an output consumer that counts a frame without storing it, or stores one without counting it
