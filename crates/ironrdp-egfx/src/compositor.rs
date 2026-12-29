@@ -1989,17 +1989,33 @@ fn blit_color_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[
 /// Fill a sub-rectangle of a canvas with a single RGBA8888 pixel, clipping to the
 /// canvas bounds.
 fn fill_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, px: [u8; 4]) {
-    let dst_stride = usize::from(dst.width) * BYTES_PER_PIXEL;
-    let copy_cols = usize::from(w).min(usize::from(dst.width).saturating_sub(usize::from(x)));
-    let copy_rows = usize::from(h).min(usize::from(dst.height).saturating_sub(usize::from(y)));
-    for row in 0..copy_rows {
-        let dst_y = usize::from(y) + row;
-        let base = dst_y * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
-        for col in 0..copy_cols {
-            let offset = base + col * BYTES_PER_PIXEL;
-            if offset + BYTES_PER_PIXEL <= dst.data.len() {
-                dst.data[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&px);
-            }
+    let stride_pixels = usize::from(dst.width);
+    let copy_cols = usize::from(w.min(dst.width.saturating_sub(x)));
+    let copy_rows = usize::from(h.min(dst.height.saturating_sub(y)));
+    if copy_cols == 0 || copy_rows == 0 {
+        return;
+    }
+
+    let start = (usize::from(y) * stride_pixels + usize::from(x)) * BYTES_PER_PIXEL;
+    let Some(data) = dst.data.get_mut(start..) else {
+        return;
+    };
+
+    // A vertical line needs only one store per stride, without a separate fill loop for each row.
+    if copy_cols == 1 {
+        for pixel in data
+            .chunks_exact_mut(BYTES_PER_PIXEL)
+            .step_by(stride_pixels)
+            .take(copy_rows)
+        {
+            pixel.copy_from_slice(&px);
+        }
+        return;
+    }
+
+    for row in data.chunks_mut(stride_pixels * BYTES_PER_PIXEL).take(copy_rows) {
+        for pixel in row.chunks_exact_mut(BYTES_PER_PIXEL).take(copy_cols) {
+            pixel.copy_from_slice(&px);
         }
     }
 }

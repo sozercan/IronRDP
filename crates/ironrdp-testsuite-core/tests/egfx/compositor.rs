@@ -231,6 +231,33 @@ fn assert_committed_pixels_survive(mutate: impl FnOnce(&mut Compositor)) {
     assert!(views.next().is_none());
 }
 
+// oracle: mutant letting a fill past the right edge overwrite the gap on the next row.
+#[test]
+fn solid_fills_preserve_pixels_between_a_vertical_line_and_a_clipped_rectangle() {
+    let mut c = Compositor::default();
+    c.reset(4, 3);
+    c.create_surface(1, 4, 3, PixelFormat::ARgb);
+    let background = [7, 8, 9, 255];
+    c.apply_bitmap(1, &rect(0, 0, 4, 3), [background; 12].as_flattened());
+    let color = Color {
+        r: 1,
+        g: 2,
+        b: 3,
+        xa: 128,
+    };
+    c.solid_fill(1, &color, &[rect(0, 0, 1, 3), rect(2, 1, 6, 4)]);
+    c.map_surface(1, 0, 0);
+    c.end_frame();
+
+    let fill = [1, 2, 3, 128];
+    let expected = [
+        [fill, background, background, background],
+        [fill, background, fill, fill],
+        [fill, background, fill, fill],
+    ];
+    assert_eq!(c.drain_output()[0].data, expected.as_flattened().as_flattened());
+}
+
 // oracle: spec MS-RDPEGFX §3.3.5.12 (the output receives the mapped pixels at EndFrame).
 #[test]
 fn a_solid_fill_preserves_the_completed_frame() {
