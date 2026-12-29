@@ -1953,6 +1953,23 @@ test("review context is bounded and tied to the reviewed head", async () => {
   );
 });
 
+test("PR automation loads trusted scripts from the repository default branch", () => {
+  const workflow = readWorkflow();
+  const bootstrap = fs.readFileSync(path.join(__dirname, "../workflows/pr-automation-label-bootstrap.yml"), "utf8");
+  for (const source of [workflow, bootstrap]) {
+    const checkouts = source.match(/- uses: actions\/checkout@\S+/g) || [];
+    const trusted = source.match(
+      /- uses: actions\/checkout@\S+\s+with:\s+ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\s+persist-credentials: false/g,
+    ) || [];
+    assert.notEqual(checkouts.length, 0);
+    assert.equal(trusted.length, checkouts.length);
+  }
+  const classifier = workflowJob(workflow, "classifier");
+  assert.match(classifier, /DEFAULT_BRANCH: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.ok(classifier.includes('git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/automation"'));
+  assert.match(classifier, /git checkout --detach origin\/automation/);
+});
+
 test("LLM evidence is bound to the resolved pull request base", () => {
   const githubDirectory = path.join(__dirname, "..");
   const workflow = readWorkflow(githubDirectory);
@@ -3760,8 +3777,9 @@ test("quota failures mark classification while an unattempted review stays block
   assert.equal(classification.failed, true);
   assert.equal(classification.comments[0].kind, "global-quota");
   assert.deepEqual(desiredLabels(classification, FAILURE_LABEL), [FAILURE_LABEL]);
-  assert.match(markerBody(classification.comments[0], "Devolutions", "IronRDP"),
-    /Automation remains blocked until capacity is available/);
+  const body = markerBody(classification.comments[0], "Devolutions", "IronRDP");
+  assert.match(body, /Automation remains blocked until capacity is available/);
+  assert.ok(body.includes("/blob/HEAD/.github/PR_AUTOMATION.md"));
 
   const review = resolveReviewState({
     expectedSha: SHA, labels: ["risk/high"],

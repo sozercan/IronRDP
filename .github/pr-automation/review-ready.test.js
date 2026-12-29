@@ -502,6 +502,6 @@ test("main review body alone gains one footer for body or inline findings and en
   assert.match(workflow, /issue_comment:\s*\n\s*types: \[created\]/);
   assert.match(workflow, /pr-automation-mutation-\$\{\{ github.event.issue.number \}\}/);
   assert.match(workflow, /cancel-in-progress: false/);
-  assert.match(workflow, /ref: master\s*\n\s*persist-credentials: false/);
+  assert.match(workflow, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\s*\n\s*persist-credentials: false/);
   assert.doesNotMatch(workflow, /pull_request_target|review-pipeline|openai-agent|head\.ref/);
 });

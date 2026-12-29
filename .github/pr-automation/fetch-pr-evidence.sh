@@ -52,7 +52,7 @@ find pr-head -depth \
   -exec rm -rf {} +
 rm -rf pr-head/.github/copilot-instructions.md pr-head/.github/instructions
 
-# Pinning the base avoids races with master while the merge-base comparison excludes base-only changes.
+# Pinning the base avoids races with base branch updates while the merge-base comparison excludes base-only changes.
 mkdir -p pr-evidence
 git -C pr-head diff --no-color --find-renames --name-status \
   origin/pull-request-base...origin/pull-request-head > pr-evidence/changed-files.txt

@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: resolve
@@ -134,7 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: gate
@@ -180,7 +180,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: analyze
@@ -237,7 +237,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: claim
@@ -284,7 +284,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: limit
@@ -464,6 +464,7 @@ jobs:
         name: Fetch base and PR head without credentials
         shell: bash
         env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           HEAD_SHA: ${{ needs.resolve-pr.outputs.head-sha }}
           BASE_SHA: ${{ needs.resolve-pr.outputs.base-sha }}
         run: |
@@ -473,8 +474,8 @@ jobs:
           git init .
           git config --local core.hooksPath /dev/null
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags origin +master:refs/remotes/origin/master
-          git checkout --detach origin/master
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/automation"
+          git checkout --detach origin/automation
           if ! bash ./.github/pr-automation/fetch-pr-evidence.sh \
             "$HEAD_SHA" "$BASE_SHA"; then
             reason="pull request evidence unavailable"
@@ -552,7 +553,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: resolve
@@ -624,7 +625,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: gate
@@ -791,7 +792,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - id: claim
@@ -871,7 +872,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Download review resolver artifacts
@@ -1064,7 +1065,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: master
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Download review state
