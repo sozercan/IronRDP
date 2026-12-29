@@ -254,6 +254,28 @@ fn bitmap_update_smaller_than_a_kept_frame_sends_only_the_tile_that_differs() {
 }
 
 #[test]
+fn repeating_a_shared_frame_after_a_sparse_change_sends_nothing() {
+    let desktop = DesktopSize {
+        width: 193,
+        height: 145,
+    };
+    let frame = bitmap(0, 0, desktop.width, desktop.height);
+    let mut data = frame.data.to_vec();
+    // Change only the last pixel, in a one-column tile at the bottom right.
+    let last_pixel = data.len() - 4;
+    data[last_pixel] ^= 0xff;
+    let changed = BitmapUpdate {
+        data: data.into(),
+        ..frame
+    };
+
+    let sent = encode_in_turn_on(desktop, &[frame, changed.clone(), changed]);
+    // oracle: mutant a kept desktop that misses the changed edge tile and sends it again
+    assert!(!sent[1].is_empty());
+    assert!(sent[2].is_empty());
+}
+
+#[test]
 fn bitmap_update_larger_once_encoded_than_twice_its_pixels_draws_exactly() {
     // A one-pixel update's encoding is longer than the buffer first sized for it, twice its 4 bytes of pixels.
     let update = bitmap(0, 0, 1, 1);

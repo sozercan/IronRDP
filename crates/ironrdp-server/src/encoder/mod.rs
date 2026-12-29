@@ -594,6 +594,33 @@ impl UpdateEncoder {
             && bitmap.width.get() == self.desktop_size.width
             && bitmap.height.get() == self.desktop_size.height
         {
+            // Converting shared pixels to BytesMut copies the entire desktop.
+            // The diffs cover every changed pixel, but not padding or trailing bytes.
+            if let Some(fb) = self.framebuffer.as_mut() {
+                let width = usize::from(self.desktop_size.width);
+                let height = usize::from(self.desktop_size.height);
+                // Many short row copies can cost more than one contiguous copy, even for sparse changes.
+                let sparse = match diffs {
+                    [] => true,
+                    [rect] => rect.width * rect.height < width * height / 4,
+                    _ => false,
+                };
+                if sparse
+                    && !bitmap.data.is_unique()
+                    && fb.width == bitmap.width
+                    && fb.height == bitmap.height
+                    && fb.format == bitmap.format
+                    && fb.stride == bitmap.stride.get()
+                    && fb.stride == width * 4
+                    && fb.data.len() == bitmap.data.len()
+                    && fb.stride.checked_mul(height) == Some(bitmap.data.len())
+                {
+                    fb.update_diffs(&bitmap, diffs);
+                    self.framebuffer_outdated = false;
+                    return;
+                }
+            }
+
             match bitmap.try_into() {
                 Ok(framebuffer) => {
                     self.framebuffer = Some(framebuffer);
