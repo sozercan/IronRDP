@@ -2163,14 +2163,13 @@ impl GraphicsPipelineClient {
             .decode(bitmap_data, dest_width, dest_height)
             .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?;
 
-        // ClearCodec outputs BGRA; convert to RGBA for the uniform BitmapUpdate format
-        let rgba = convert_bgra_to_rgba(&bgra);
+        debug_assert!(bgra.len().is_multiple_of(4), "BGRA input length not aligned to 4 bytes");
 
         let update = BitmapUpdate {
             surface_id,
             destination_rectangle: dest_rect.clone(),
             codec_id: Codec1Type::ClearCodec,
-            data: rgba,
+            data: convert_bgra_to_rgba(bgra, None),
             width: dest_width,
             height: dest_height,
         };
@@ -2583,17 +2582,11 @@ impl GraphicsPipelineClient {
         let dest_width = pdu.destination_rectangle.right - pdu.destination_rectangle.left;
         let dest_height = pdu.destination_rectangle.bottom - pdu.destination_rectangle.top;
 
-        // Convert wire-format pixels to RGBA.
-        // BitmapUpdate.data is always RGBA8888 regardless of codec -- this is
-        // the convention so that handlers get a uniform pixel format.
-        // Uncompressed wire format is 32-bit LE (0xAARRGGBB → bytes [B, G, R, A]).
-        let rgba_data = convert_uncompressed_to_rgba(&pdu.bitmap_data);
-
         let update = BitmapUpdate {
             surface_id: pdu.surface_id,
             destination_rectangle: pdu.destination_rectangle,
             codec_id: Codec1Type::Uncompressed,
-            data: rgba_data,
+            data: convert_bgra_to_rgba(pdu.bitmap_data, Some(0xFF)),
             width: dest_width,
             height: dest_height,
         };
@@ -2707,33 +2700,17 @@ fn bitmap_cache_limits(caps: &CodecCapabilities) -> (u16, usize) {
 // Frame Cropping
 // ============================================================================
 
-/// Convert BGRA pixel data to RGBA8888
-///
-/// ClearCodec produces BGRA output per [MS-RDPEGFX 2.2.4.1]. Reorder to
-/// [R, G, B, A] for the uniform `BitmapUpdate` pixel format.
-fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
-    debug_assert!(src.len().is_multiple_of(4), "BGRA input length not aligned to 4 bytes");
-    let mut dst = Vec::with_capacity(src.len());
-    for pixel in src.chunks_exact(4) {
-        dst.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+/// Convert complete BGRA pixels to RGBA in place for `BitmapUpdate`.
+/// Preserve the ClearCodec decoder’s alpha bytes; uncompressed updates are always opaque.
+fn convert_bgra_to_rgba(mut pixels: Vec<u8>, alpha_override: Option<u8>) -> Vec<u8> {
+    pixels.truncate(pixels.len() / 4 * 4);
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        if let Some(alpha) = alpha_override {
+            pixel[3] = alpha;
+        }
     }
-    dst
-}
-
-/// Convert uncompressed 32bpp little-endian pixels to RGBA8888
-///
-/// The wire format for uncompressed graphics is 0xAARRGGBB in a 32-bit
-/// little-endian word, which corresponds to bytes [B, G, R, A]. This
-/// reorders to [R, G, B, 0xFF], treating all pixels as fully opaque.
-fn convert_uncompressed_to_rgba(src: &[u8]) -> Vec<u8> {
-    let mut dst = Vec::with_capacity(src.len());
-    for pixel in src.chunks_exact(4) {
-        let b = pixel[0];
-        let g = pixel[1];
-        let r = pixel[2];
-        dst.extend_from_slice(&[r, g, b, 0xFF]);
-    }
-    dst
+    pixels
 }
 
 /// Gives one AVC444 view to `decoder`: its picture, or `None` while an asynchronous decoder works on it.
@@ -3312,7 +3289,7 @@ mod tests {
             0xFF, 0x00, 0x00, 0xCC, // B=255, G=0, R=0, A=204 (blue)
             0x00, 0xFF, 0x00, 0x80, // B=0, G=255, R=0, A=128 (green)
         ];
-        let rgba = convert_bgra_to_rgba(&bgra);
+        let rgba = convert_bgra_to_rgba(bgra, None);
         // Expected: [R, G, B, A] per pixel
         assert_eq!(
             rgba,
@@ -3329,8 +3306,9 @@ mod tests {
         let wire_pixels = vec![
             0x00, 0x80, 0xFF, 0xCC, // B=0, G=128, R=255, A=204
             0x10, 0x20, 0x30, 0x40, // B=16, G=32, R=48, A=64
+            0x01, 0x02, 0x03, // An incomplete pixel is discarded.
         ];
-        let rgba = convert_uncompressed_to_rgba(&wire_pixels);
+        let rgba = convert_bgra_to_rgba(wire_pixels, Some(0xFF));
         // Expected: [R, G, B, 0xFF] per pixel (alpha forced to opaque)
         assert_eq!(rgba, vec![0xFF, 0x80, 0x00, 0xFF, 0x30, 0x20, 0x10, 0xFF]);
     }
