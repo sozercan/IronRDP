@@ -1472,10 +1472,9 @@ pub struct GraphicsPipelineServer {
     /// Stored from DvcProcessor::start() for proactive frame encoding
     channel_id: Option<u32>,
 
-    /// ZGFX compressor state (history buffer shared across frames)
-    zgfx_compressor: Compressor,
-    /// Whether to compress EGFX output with ZGFX
-    compression_mode: CompressionMode,
+    /// ZGFX mode and history shared across frames, absent for `Never`.
+    /// UNTESTED: Check allocations at construction and close so `Never` avoids the unused 2.5 MB history.
+    zgfx: Option<(CompressionMode, Compressor)>,
 }
 
 /// Payload for a single tile within a mixed-codec frame.
@@ -1582,8 +1581,7 @@ impl GraphicsPipelineServer {
             reset_graphics_sent: false,
             output_queue: VecDeque::new(),
             channel_id: None,
-            zgfx_compressor: Compressor::new(),
-            compression_mode: CompressionMode::Never,
+            zgfx: None,
         }
     }
 
@@ -1599,7 +1597,9 @@ impl GraphicsPipelineServer {
         self.reset_graphics_sent = false;
         self.output_queue.clear();
         self.channel_id = None;
-        self.zgfx_compressor = Compressor::new();
+        if let Some((_, compressor)) = &mut self.zgfx {
+            *compressor = Compressor::new();
+        }
         self.qoe.clear();
     }
 
@@ -1616,7 +1616,10 @@ impl GraphicsPipelineServer {
     /// ZGFX would have matched it against the history.
     pub fn with_compression(handler: Box<dyn GraphicsPipelineHandler>, compression_mode: CompressionMode) -> Self {
         let mut server = Self::new(handler);
-        server.compression_mode = compression_mode;
+        server.zgfx = match compression_mode {
+            CompressionMode::Never => None,
+            CompressionMode::Auto | CompressionMode::Always => Some((compression_mode, Compressor::new())),
+        };
         server
     }
 
@@ -3802,7 +3805,7 @@ impl GraphicsPipelineServer {
     /// encoding logic, not a runtime condition.
     #[expect(clippy::as_conversions, reason = "Box<T> to Box<dyn Trait> coercion")]
     pub fn drain_output(&mut self) -> Vec<DvcMessage> {
-        let mode = self.compression_mode;
+        let mode = self.zgfx.as_ref().map_or(CompressionMode::Never, |(mode, _)| *mode);
         let pdus: Vec<_> = self.output_queue.drain(..).collect();
 
         // `drain_output` runs synchronously on the caller's send path (for example under `GfxServerHandle`'s mutex on
@@ -3832,13 +3835,11 @@ impl GraphicsPipelineServer {
                         if matches!(wire.codec_id, Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2)
                 );
 
-                let wrapped = match mode {
-                    CompressionMode::Never => wrap_uncompressed(&pdu_bytes),
-                    CompressionMode::Auto | CompressionMode::Always if is_h264 => {
-                        wrap_uncompressed_recorded(&pdu_bytes, &mut self.zgfx_compressor)
-                    }
-                    CompressionMode::Auto | CompressionMode::Always => {
-                        compress_and_wrap_egfx(&pdu_bytes, &mut self.zgfx_compressor, mode)
+                let wrapped = match &mut self.zgfx {
+                    None => wrap_uncompressed(&pdu_bytes),
+                    Some((_, compressor)) if is_h264 => wrap_uncompressed_recorded(&pdu_bytes, compressor),
+                    Some((_, compressor)) => {
+                        compress_and_wrap_egfx(&pdu_bytes, compressor, mode)
                             // None of the compressor's encoders returns an error today. If one ever did, the
                             // tokens before it would already be in the history, so recording this PDU again
                             // here would not bring the peer back in step. Both histories would need a reset.
