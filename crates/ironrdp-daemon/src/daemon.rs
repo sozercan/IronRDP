@@ -4474,20 +4474,71 @@ mod tests {
         (daemon, live)
     }
 
-    // oracle: mutant releasing the screenshot slot when the request is cancelled but its encoder still owns the frame
-    #[test]
-    fn cancelled_screenshot_keeps_its_slot_until_encoding_finishes() {
+    /// Keeps the only blocking worker occupied until the test drops the sender.
+    fn with_stalled_encoder(test: impl AsyncFnOnce(std::sync::mpsc::Sender<()>)) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .build()
             .expect("build runtime");
         runtime.block_on(async {
-            let (daemon, live) = session_at_frame(1);
-            // Stall the only blocking worker so the first encoding stays queued even after cancellation.
+            let (started, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).expect("signal worker started");
                 let _ = wait.recv();
             });
+            ready.await.expect("wait for worker");
+            test(release).await;
+            blocker.await.expect("release encoder");
+        });
+    }
+
+    // oracle: mutant retaining the session locks during encoding or reading the replacement frame
+    #[test]
+    fn screenshot_allows_frame_replacement_and_returns_the_original_pixels() {
+        with_stalled_encoder(async |release| {
+            let (daemon, _, live, _) = active_rail_session(false);
+            live.lock().expect("session live state poisoned").present(Frame {
+                width: 2,
+                height: 1,
+                pixels: vec![0xff12_3456, 0x0078_9abc],
+            });
+            let shot = daemon.handle(Request::Screenshot);
+            tokio::pin!(shot);
+            tokio::select! {
+                biased;
+                _ = &mut shot => panic!("encoder should be queued"),
+                () = async {} => {}
+            }
+
+            assert!(daemon.state.try_lock().is_ok(), "screenshot held daemon state");
+            live.try_lock().expect("screenshot held live state").present(Frame {
+                width: 1,
+                height: 2,
+                pixels: vec![0; 2],
+            });
+            drop(release);
+
+            let response = shot.await;
+            let Response::Ok(Payload::Screenshot { width, height, png }) = response.response() else {
+                panic!("expected screenshot");
+            };
+            assert_eq!((*width, *height), (2, 1));
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .expect("read PNG header");
+            let mut rgb = [0; 6];
+            let info = reader.next_frame(&mut rgb).expect("decode screenshot");
+            assert_eq!((info.width, info.height), (2, 1));
+            assert_eq!(rgb, [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+        });
+    }
+
+    // oracle: mutant releasing the screenshot slot when the request is cancelled but its encoder still owns the frame
+    #[test]
+    fn cancelled_screenshot_keeps_its_slot_until_encoding_finishes() {
+        with_stalled_encoder(async |release| {
+            let (daemon, live) = session_at_frame(1);
             tokio::select! {
                 biased;
                 _ = daemon.handle(Request::Screenshot) => panic!("encoder should be queued"),
@@ -4503,7 +4554,6 @@ mod tests {
                 });
                 drop(release);
             });
-            blocker.await.expect("release encoder");
             assert!(matches!(
                 next.response(),
                 Response::Ok(Payload::Screenshot {
