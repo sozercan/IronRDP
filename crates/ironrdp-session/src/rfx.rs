@@ -149,6 +149,7 @@ impl DecodingContext {
         trace!("Clipping rectangles: {:?}", clipping_rectangles);
 
         let mut final_update_rectangle = clipping_rectangles.extents.clone();
+        let mut first_tile = true;
 
         for (update_rectangle, tile) in tiles_to_rectangles(tile_set.tiles.as_slice(), destination).zip(&tile_set.tiles)
         {
@@ -171,7 +172,9 @@ impl DecodingContext {
                 PixelFormat::RgbA32,
                 &clipping_rectangles,
                 &update_rectangle,
+                first_tile,
             )?;
+            first_tile = false;
 
             final_update_rectangle = final_update_rectangle.union(&current_update_rectangle);
         }

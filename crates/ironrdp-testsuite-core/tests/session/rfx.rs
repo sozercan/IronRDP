@@ -19,6 +19,61 @@ fn decode_decodes_valid_sequence_of_messages() {
     assert_eq!(DECODED_IMAGE.as_ref(), image.data());
 }
 
+// oracle: reference opaque overlay on a blank image or the first pixel of the sample tile.
+#[rstest]
+#[case::outside_clip(2, &[0; FORMAT_SIZE])]
+#[case::under_pointer(1, &DECODED_IMAGE[..FORMAT_SIZE])]
+fn later_tile_preserves_pointer_and_damage(#[case] tile_x: u16, #[case] background: &[u8]) {
+    use std::sync::Arc;
+
+    use ironrdp_graphics::pointer::DecodedPointer;
+
+    let encoded = encode_edited_messages(|block| match block {
+        Block::Channels(channels) => channels.0[0].width = 192,
+        Block::CodecChannel(CodecChannel::Region(region)) => region.rectangles[0].width = 65,
+        Block::CodecChannel(CodecChannel::TileSet(set)) => {
+            let mut second = set.tiles[0].clone();
+            second.x = tile_x;
+            set.tiles.push(second);
+        }
+        _ => {}
+    });
+    let destination = InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 191,
+        bottom: 63,
+    };
+    let mut image = DecodedImage::new(PixelFormat::BgrX32, 192, 64);
+    image.move_pointer(64, 0).unwrap();
+    image
+        .update_pointer(Arc::new(DecodedPointer {
+            width: 2,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bitmap_data: [1, 2, 3, 255].repeat(2),
+        }))
+        .unwrap();
+
+    let (_, damage) = DecodingContext::new()
+        .decode(&mut image, &destination, &mut ReadCursor::new(&encoded))
+        .unwrap();
+    // The clip ends at x=64, but the pointer extends one pixel farther even if neither tile touches it.
+    // oracle: mutant reporting only the union of clipped tiles and pointers they touch.
+    assert_eq!(
+        damage,
+        InclusiveRectangle {
+            right: 65,
+            ..destination
+        }
+    );
+    let start = 64 * FORMAT_SIZE;
+    assert_eq!(&image.data()[start..start + 3], &[1, 2, 3]);
+    image.move_pointer(0, 0).unwrap();
+    assert_eq!(&image.data()[start..start + FORMAT_SIZE], background);
+}
+
 /// Each quantization index of a [2.2.2.3.4.1] TS_RFX_TILE "specifies an index into the TS_RFX_CODEC_QUANT
 /// array provided in the TS_RFX_TILESET message". An index past the end is a decoding error, not a panic.
 ///
