@@ -36,12 +36,19 @@ pub fn rfx_encode_component(
     quant: &ironrdp_pdu::codecs::rfx::Quant,
     mode: ironrdp_pdu::codecs::rfx::EntropyAlgorithm,
 ) -> Result<usize, rlgr::RlgrError> {
+    const LL3_START: usize = 64 * 64 - 8 * 8;
+
     assert_eq!(input.len(), 64 * 64);
 
-    let mut temp = [0; 64 * 64]; // size = 8k, too big?
+    if input[1..] == input[..input.len() - 1] {
+        // A constant plane has zero detail at every DWT level and keeps its value throughout LL3.
+        input[..LL3_START].fill(0);
+    } else {
+        let mut temp = [0; 64 * 64];
+        dwt::encode(input, &mut temp);
+    }
 
-    dwt::encode(input, temp.as_mut_slice());
     quantization::encode(input, quant);
-    subband_reconstruction::encode(&mut input[4032..]);
+    subband_reconstruction::encode(&mut input[LL3_START..]);
     rlgr::encode(mode, input, output)
 }

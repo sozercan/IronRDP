@@ -576,3 +576,20 @@ fn a_smooth_gradient_tile_round_trips_without_negative_quantization_spikes() {
         assert_eq!(actual[3], 255);
     }
 }
+
+#[test]
+fn a_component_with_only_the_last_sample_nonzero_preserves_corner_detail() {
+    // oracle: reference hand-derived corner coefficient.
+    // Each high-pass halves the lone odd sample, so the last HH1 coefficient is 2048 / 4 = 512.
+    // Quantizing with HH1 = 9 divides it by 256, leaving 2.
+    let mut plane = [0; 4096];
+    plane[4095] = 2048;
+    let quant = Quant {
+        hh1: 9,
+        ..Quant::default()
+    };
+
+    encode_plane(&mut plane, &quant, EntropyAlgorithm::Rlgr1);
+
+    assert_eq!(plane[3071], 2);
+}
