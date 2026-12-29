@@ -213,8 +213,6 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
     fn write_aycocg_planes<const CHANNELS: usize>(&self, params: AYCoCgParams, planes: &[u8], dst: &mut [u8]) {
         #![allow(clippy::similar_names, reason = "it’s hard to find better names for co, cg, etc")]
 
-        let sample_shift = usize::from(params.chroma_subsampling);
-
         let (y_offset, co_offset, cg_offset) = (
             self.color_plane_offsets[0],
             self.color_plane_offsets[1],
@@ -225,20 +223,33 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         let co_plane = &planes[co_offset..co_offset + self.chroma_plane_size];
         let cg_plane = &planes[cg_offset..cg_offset + self.chroma_plane_size];
 
-        for (idx, (pixel, &y)) in dst.chunks_exact_mut(CHANNELS).zip(y_plane).enumerate() {
-            let chroma_row = (idx / self.image_width) >> sample_shift;
-            let chroma_col = (idx % self.image_width) >> sample_shift;
-            let chroma_idx = chroma_row * self.chroma_width + chroma_col;
-
-            let co = co_plane[chroma_idx];
-            let cg = cg_plane[chroma_idx];
-
+        let write_pixel = |pixel: &mut [u8], y, co, cg| {
             let Rgb { r, g, b } = ycocg_with_cll_to_rgb(params.color_loss_level, y, co, cg);
 
             // MS-RDPEGDI §3.1.9.1.2 describes a swap in the 24 bpp source.
             // The wire format decides the correction for both RGB and RGBA destinations.
-            let rgb = if params.alpha { [r, g, b] } else { [b, g, r] };
-            write_rgb_pixel::<CHANNELS>(pixel, rgb);
+            let rgba = if params.alpha { [r, g, b, 0xFF] } else { [b, g, r, 0xFF] };
+            pixel.copy_from_slice(&rgba[..CHANNELS]);
+        };
+
+        if !params.chroma_subsampling {
+            for (((pixel, &y), &co), &cg) in dst.chunks_exact_mut(CHANNELS).zip(y_plane).zip(co_plane).zip(cg_plane) {
+                write_pixel(pixel, y, co, cg);
+            }
+        } else if !dst.is_empty() {
+            // Each chroma sample covers a 2x2 block, clipped at the right and bottom edges.
+            let rows = dst
+                .chunks_exact_mut(self.image_width * CHANNELS)
+                .zip(y_plane.chunks_exact(self.image_width));
+            for (row, (pixels, luma)) in rows.enumerate() {
+                let start = (row / 2) * self.chroma_width;
+                let chroma = co_plane[start..].iter().zip(&cg_plane[start..]);
+                for ((pair, ys), (&co, &cg)) in pixels.chunks_mut(2 * CHANNELS).zip(luma.chunks(2)).zip(chroma) {
+                    for (pixel, &y) in pair.chunks_exact_mut(CHANNELS).zip(ys) {
+                        write_pixel(pixel, y, co, cg);
+                    }
+                }
+            }
         }
     }
 
