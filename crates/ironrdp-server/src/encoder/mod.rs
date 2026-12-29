@@ -932,7 +932,11 @@ impl BitmapHandler {
 
 impl BitmapUpdateHandler for BitmapHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let min_len = bitmap.data.len() * 2; // TODO: estimate bitmap encoded size
+        // UNTESTED: A subregion keeps the frame stride, so counting gaps can retain a frame-sized buffer.
+        // Check that a narrow vertical strip needs no more scratch than the same pixels packed together.
+        let pixels = usize::from(bitmap.width.get()) * usize::from(bitmap.height.get());
+        let pixel_bytes = pixels.saturating_mul(usize::from(bitmap.format.bytes_per_pixel()));
+        let min_len = pixel_bytes.min(bitmap.data.len()) * 2;
         if self.buffer.len() < min_len {
             self.buffer.resize(min_len, 0);
         }
