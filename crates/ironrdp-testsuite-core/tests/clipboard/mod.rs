@@ -435,7 +435,7 @@ fn short_format_names_truncate_between_characters() {
 #[rstest::rstest]
 #[case::empty("", b"\0\0")]
 #[case::ascii_with_nul("A\0B", b"A\0\0\0B\0\0\0")]
-#[case::mixed("Aé中🦀", &[0x41, 0, 0xE9, 0, 0x2D, 0x4E, 0x3E, 0xD8, 0x80, 0xDD, 0, 0])]
+#[case::mixed("A\u{e9}\u{4e2d}\u{1f980}", &[0x41, 0, 0xE9, 0, 0x2D, 0x4E, 0x3E, 0xD8, 0x80, 0xDD, 0, 0])]
 fn unicode_response_appends_one_utf16le_terminator(#[case] text: &str, #[case] expected: &[u8]) {
     assert_eq!(FormatDataResponse::new_unicode_string(text).data(), expected);
 }
