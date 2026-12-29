@@ -44,7 +44,7 @@ use core::panic::AssertUnwindSafe;
 use ironrdp_core::invalid_field_err;
 use ironrdp_pdu::codecs::rfx::EntropyAlgorithm;
 use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCodecQuant, TILE_FLAG_DIFFERENCE};
-use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
 
 use crate::dwt_extrapolate::BandInfo;
 use crate::rectangle_processing::{RectangleRuns, Region};
@@ -1725,6 +1725,8 @@ impl ProgressiveDecoder {
             }
 
             let mut clipping_region = Region::new();
+            // INVARIANT: While ordered, bands are strictly separated and each runs left to right without overlap.
+            let mut ordered = true;
             for rectangle in &region.rects {
                 let left = rectangle.x.min(surface_width);
                 let top = rectangle.y.min(surface_height);
@@ -1735,12 +1737,27 @@ impl ProgressiveDecoder {
                         &mut region_clipping_work,
                         clipping_region.rectangles.len().saturating_add(1),
                     )?;
-                    clipping_region.union_rectangle(InclusiveRectangle {
+                    let rectangle = InclusiveRectangle {
                         left,
                         top,
                         right: right - 1,
                         bottom: bottom - 1,
-                    });
+                    };
+                    if ordered && let Some(last) = clipping_region.rectangles.last() {
+                        // Below the last band or to its right, union copies the prefix and appends.
+                        // For a single scanline, union copies the band without adding the new rectangle.
+                        let extends_band = last.top == rectangle.top
+                            && last.bottom == rectangle.bottom
+                            && rectangle.top < rectangle.bottom
+                            && last.right < rectangle.left;
+                        if last.bottom < rectangle.top || extends_band {
+                            clipping_region.extents = clipping_region.extents.union(&rectangle);
+                            clipping_region.rectangles.push(rectangle);
+                            continue;
+                        }
+                        ordered = false;
+                    }
+                    clipping_region.union_rectangle(rectangle);
                 }
             }
 
