@@ -382,8 +382,18 @@ impl RailDesktop {
             );
         }
 
-        // The window is drawn again both where it was and where the order puts it.
-        self.damage_window(window_id);
+        // A window appearing after a reset can recover a kept surface even from a title-only order.
+        // Style matters because layered windows can show stale pixels during a local move.
+        let placed = state.window_offset.is_some() || state.window_size.is_some();
+        let redraw = is_new
+            || placed
+            || state.window_rects.is_some()
+            || state.show_state.is_some()
+            || state.style.is_some()
+            || !self.windows.contains_key(&window_id);
+        if redraw {
+            self.damage_window(window_id);
+        }
         let window = self.window_mut(window_id);
         if let Some(offset) = state.window_offset {
             window.x = offset.x;
@@ -419,7 +429,9 @@ impl RailDesktop {
         if let Some(button) = state.taskbar_button {
             window.taskbar_button = Some(button);
         }
-        self.damage_window(window_id);
+        if redraw {
+            self.damage_window(window_id);
+        }
         if let Some(show_state) = state.show_state {
             self.follow_restore(window_id, show_state);
         }
@@ -433,7 +445,6 @@ impl RailDesktop {
             || state.taskbar_button.is_some();
         self.list_changed |= changes_list;
 
-        let placed = state.window_offset.is_some() || state.window_size.is_some();
         if placed {
             self.placed_by_server(window_id);
         }
@@ -1458,6 +1469,26 @@ mod tests {
         assert_eq!(pixel(&desktop, 3, 0), BACKGROUND);
     }
 
+    // oracle: mutant a title update repaints the window or fails to refresh the window list.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_title_change_updates_the_window_list_without_repainting() {
+        let mut desktop = RailDesktop::new(8, 8);
+        desktop.apply_orders(&[shown(1, ShowState::Show, (2, 2), (4, 4))]);
+        fill_surface(&mut desktop, 1, (4, 4), RED);
+        compose(&mut desktop);
+        desktop.take_window_list().unwrap();
+
+        let renamed = WindowState {
+            title: Some("Saved".to_owned()),
+            ..WindowState::default()
+        };
+        desktop.apply_orders(&[state(1, renamed)]);
+
+        assert!(compose(&mut desktop).is_empty());
+        assert_eq!(desktop.take_window_list().unwrap()[0].title, "Saved");
+    }
+
     // oracle: mutant a partial surface update that repaints the whole window, or the wrong place.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -1683,6 +1714,25 @@ mod tests {
 
         assert_eq!(pixel(&desktop, 0, 0), RED, "the pixels sent before the reset are kept");
         assert_eq!(pixel(&desktop, 1, 1), BLUE);
+    }
+
+    // oracle: mutant a title-only order after a reset recovers the surface but leaves the canvas blank.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_title_order_can_bring_back_a_kept_surface() {
+        let mut desktop = RailDesktop::new(4, 4);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        desktop.apply_orders(&[desktop_resend(true, false)]);
+        compose(&mut desktop);
+
+        let resent = WindowState {
+            title: Some("Notepad".to_owned()),
+            ..WindowState::default()
+        };
+        desktop.apply_orders(&[state(1, resent)]);
+        compose(&mut desktop);
+
+        assert_eq!(pixel(&desktop, 0, 0), RED);
     }
 
     // oracle: mutant kept surfaces never dropped, so a window the resend did not send again keeps its memory.
