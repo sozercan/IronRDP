@@ -640,7 +640,8 @@ fn raw_alpha_replaces_only_the_alpha_channel() {
     let (mut client, updates) = client_with_surface(4, 2);
     // ALPHACODEC_BITMAP_STREAM: alphaSig 0x414C, compressed 0, then one byte per pixel.
     let mut alpha = vec![0x4C, 0x41, 0x00, 0x00];
-    alpha.extend_from_slice(&[0, 32, 64, 96, 128, 160, 192, 255]);
+    // The fifth column is clipped but still consumes a byte on each row.
+    alpha.extend_from_slice(&[0, 32, 64, 96, 17, 128, 160, 192, 255, 23]);
 
     let output = render_frame(
         &mut client,
@@ -648,12 +649,13 @@ fn raw_alpha_replaces_only_the_alpha_channel() {
         2,
         vec![
             uncompressed(4, 2, [10, 20, 30, 255]),
-            wire(Codec1Type::Alpha, rect(0, 0, 4, 2), alpha),
+            wire(Codec1Type::Alpha, rect(0, 0, 5, 2), alpha),
         ],
     );
 
     assert_eq!(pixel(&output, 4, 0, 0), [10, 20, 30, 0]);
     assert_eq!(pixel(&output, 4, 1, 0), [10, 20, 30, 32]);
+    assert_eq!(pixel(&output, 4, 0, 1), [10, 20, 30, 128]);
     assert_eq!(pixel(&output, 4, 3, 1), [10, 20, 30, 255]);
 
     let updates = updates.0.lock().unwrap();
