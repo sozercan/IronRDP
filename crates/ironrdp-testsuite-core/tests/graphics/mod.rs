@@ -2,6 +2,7 @@ mod alpha;
 mod bit_reader;
 mod clearcodec;
 mod color_conversion;
+mod diff;
 mod dwt;
 mod dwt_extrapolate;
 mod image_processing;

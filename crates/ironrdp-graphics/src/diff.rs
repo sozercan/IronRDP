@@ -55,26 +55,53 @@ fn find_different_tiles<const BPP: usize>(
     let tiles_y = height.div_ceil(TILE_SIZE);
     let mut tile_differences = vec![false; tiles_x * tiles_y];
 
-    tile_differences.iter_mut().enumerate().for_each(|(idx, diff)| {
-        let tile_start_x = (idx % tiles_x) * TILE_SIZE;
-        let tile_end_x = (tile_start_x + TILE_SIZE).min(width);
-        let tile_start_y = (idx / tiles_x) * TILE_SIZE;
-        let tile_end_y = (tile_start_y + TILE_SIZE).min(height);
+    if tiles_x == 0 || BPP == 0 {
+        return tile_differences;
+    }
 
-        // Check for any difference in tile using slice comparisons
-        let has_diff = (tile_start_y..tile_end_y).any(|y| {
-            let row_start1 = y * stride1;
-            let row_start2 = y * stride2;
-            let tile_row_start1 = row_start1 + tile_start_x * BPP;
-            let tile_row_end1 = row_start1 + tile_end_x * BPP;
-            let tile_row_start2 = row_start2 + tile_start_x * BPP;
-            let tile_row_end2 = row_start2 + tile_end_x * BPP;
+    let row_bytes = width * BPP;
+    let tile_row_bytes = TILE_SIZE.saturating_mul(BPP);
 
-            image1[tile_row_start1..tile_row_end1] != image2[tile_row_start2..tile_row_end2]
-        });
+    // Compare whole rows in memory order until the first change in each band.
+    for (band, tiles) in tile_differences.chunks_mut(tiles_x).enumerate() {
+        let start = band * TILE_SIZE;
+        let end = (start + TILE_SIZE).min(height);
+        let mut remaining = tiles_x;
+        for y in start..end {
+            let row1 = &image1[y * stride1..][..row_bytes];
+            let row2 = &image2[y * stride2..][..row_bytes];
+            if remaining == tiles_x && row1 == row2 {
+                continue;
+            }
 
-        *diff = has_diff;
-    });
+            let pairs = row1.chunks(tile_row_bytes).zip(row2.chunks(tile_row_bytes));
+            for (diff, (a, b)) in tiles.iter_mut().zip(pairs) {
+                if !*diff && a != b {
+                    *diff = true;
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+
+            // Finish mostly changed bands by column to avoid scanning dirty flags on every row.
+            if remaining <= tiles_x.div_ceil(4) {
+                for (x, diff) in tiles.iter_mut().enumerate() {
+                    if *diff {
+                        continue;
+                    }
+                    let left = x * tile_row_bytes;
+                    let right = (left + tile_row_bytes).min(row_bytes);
+                    *diff = (y + 1..end).any(|row| {
+                        image1[row * stride1 + left..row * stride1 + right]
+                            != image2[row * stride2 + left..row * stride2 + right]
+                    });
+                }
+                break;
+            }
+        }
+    }
 
     tile_differences
 }
