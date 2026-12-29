@@ -97,6 +97,30 @@ fn a_zero_tile_decodes_to_mid_gray() {
     }
 }
 
+#[rstest::rstest]
+#[case::flat(|_| 96)]
+#[case::varying_ll3(|x: u8| 96 + x.min(56))]
+#[case::constant_ll3_with_detail(|x: u8| 96 + 16 * (x % 2))]
+fn exactly_representable_luma_round_trips(#[case] gray: fn(u8) -> u8) {
+    // oracle: property round-trip
+    // The ramp stops at the last LL3 sample, so it needs no detail coefficients.
+    // The alternating levels have constant LL3 but a nonzero horizontal detail band.
+    let levels: [u8; 4096] = core::array::from_fn(|i| gray(u8::try_from(i % 64).unwrap()));
+    let mut luma = levels.map(|level| (i16::from(level) - 128) * 32);
+    let quant = Quant::default();
+    let entropy = EntropyAlgorithm::Rlgr1;
+    let y = encode_plane(&mut luma, &quant, entropy);
+    let zero = flat_component(0, &quant, entropy);
+    let mut encoded = tile(0, 0, &zero);
+    encoded.y_data = &y;
+
+    let mut decoder = TileDecoder::new();
+    let pixels = decoder.decode(&encoded, &[quant], entropy).unwrap();
+    for (pixel, gray) in pixels.chunks_exact(4).zip(levels) {
+        assert_eq!(pixel, [gray, gray, gray, 255]);
+    }
+}
+
 #[test]
 fn a_tile_naming_a_missing_quant_is_rejected() {
     // oracle: spec MS-RDPRFX §2.2.2.3.4.1 (quantIdx fields index the tileset's quantVals array)

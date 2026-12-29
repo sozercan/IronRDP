@@ -150,6 +150,9 @@ impl TileDecoder {
         quants: &[Quant],
         entropy_algorithm: EntropyAlgorithm,
     ) -> Result<&[u8], RfxDecodeError> {
+        const LL3_OFFSET: usize = TILE_PIXELS - 8 * 8;
+        const ZERO_DETAILS: &[i16] = &[0; LL3_OFFSET];
+
         let quant = |index: u8| {
             quants.get(usize::from(index)).ok_or(RfxDecodeError::InvalidQuantIndex {
                 index,
@@ -164,9 +167,17 @@ impl TileDecoder {
 
         for ((quant, data), output) in components.into_iter().zip(self.ycbcr.iter_mut()) {
             rlgr::decode(entropy_algorithm, data, output)?;
-            subband_reconstruction::decode(&mut output[4032..]);
+            subband_reconstruction::decode(&mut output[LL3_OFFSET..]);
             quantization::decode(output, quant);
-            dwt::decode(output, &mut self.temp);
+
+            // With zero detail, each inverse DWT pass preserves a constant low band.
+            let (details, ll3) = output.split_at_mut(LL3_OFFSET);
+            let value = ll3[0];
+            if ll3.iter().all(|&v| v == value) && details == ZERO_DETAILS {
+                details.fill(value);
+            } else {
+                dwt::decode(output, &mut self.temp);
+            }
         }
 
         let ycbcr = YCbCrBuffer {
