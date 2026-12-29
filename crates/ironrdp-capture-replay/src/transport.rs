@@ -364,8 +364,24 @@ fn assemble_flow(mut segments: Vec<Segment>) -> Result<(Flow, Vec<Flow>), Replay
 }
 
 fn has_x224_connection_initiation(client_stream: &PacketStream, server_stream: &PacketStream) -> bool {
-    x224_connection_tpdu_end(&flatten(client_stream), 0xe0).is_some()
-        && x224_connection_tpdu_end(&flatten(server_stream), 0xd0).is_some()
+    starts_with_x224_connection_tpdu(client_stream, 0xe0) && starts_with_x224_connection_tpdu(server_stream, 0xd0)
+}
+
+fn starts_with_x224_connection_tpdu(stream: &PacketStream, code: u8) -> bool {
+    // UNTESTED: Keep the probe independent of capture size to avoid copying the entire stream.
+    // If x224_connection_tpdu_end changes, check the largest frame it accepts and measure copies on a large capture.
+    const MAX_FRAME_LEN: usize = 4 /* TPKT */ + 1 /* LI */ + 254 /* maximum LI */;
+    let mut prefix = [0; MAX_FRAME_LEN];
+    let mut filled = 0;
+    for (_, bytes) in stream {
+        let count = bytes.len().min(prefix.len() - filled);
+        prefix[filled..filled + count].copy_from_slice(&bytes[..count]);
+        filled += count;
+        if filled == prefix.len() {
+            break;
+        }
+    }
+    x224_connection_tpdu_end(&prefix[..filled], code).is_some()
 }
 
 pub(crate) fn x224_connection_tpdu_end(bytes: &[u8], code: u8) -> Option<usize> {
@@ -795,6 +811,34 @@ mod tests {
         assert_eq!(flatten(&capture.flow.client_stream), connection_request());
         assert_eq!(flatten(&capture.flow.server_stream), connection_confirm());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn requires_the_last_byte_of_a_split_maximum_length_request() {
+        // oracle: mutant Shortening the prefix loses a complete request; padding it accepts a truncated one.
+        let path = std::env::temp_dir().join(format!("ironrdp-capture-replay-split-{}.pcapng", std::process::id()));
+        let mut request = [0; 259];
+        request[..6].copy_from_slice(&[3, 0, 1, 3, 254, 0xe0]);
+        let recording = |tail: &[u8]| {
+            pcapng([
+                ethernet_tcp(1, 2, 100, 0x02, &[]),
+                ethernet_tcp(1, 2, 101, 0x10, &request[..3]),
+                ethernet_tcp(1, 2, 104, 0x10, &request[3..258]),
+                ethernet_tcp(1, 2, 359, 0x10, tail),
+                ethernet_tcp(2, 1, 200, 0x10, &connection_confirm()),
+            ])
+        };
+
+        std::fs::write(&path, recording(&[])).unwrap();
+        assert!(matches!(read_capture(&path), Err(ReplayError::UnsupportedTransport)));
+
+        std::fs::write(&path, recording(b"\0tail")).unwrap();
+        let capture = read_capture(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            flatten(&capture.flow.client_stream),
+            [request.as_slice(), b"tail"].concat()
+        );
     }
 
     #[test]
