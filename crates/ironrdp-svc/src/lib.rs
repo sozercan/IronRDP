@@ -453,12 +453,12 @@ impl ChunkProcessor {
     /// Returns `None` until complete, or when discarding an invalidated context.
     ///
     /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
-    fn dechunkify(
+    fn dechunkify<'a>(
         &mut self,
         context: Option<u64>,
-        payload: &[u8],
+        payload: &'a [u8],
         mut decompress: Option<&mut ChunkDecompressor<'_>>,
-    ) -> DecodeResult<Option<(u64, Vec<u8>)>> {
+    ) -> DecodeResult<Option<(u64, Cow<'a, [u8]>)>> {
         let mut cursor = ReadCursor::new(payload);
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
@@ -474,7 +474,6 @@ impl ChunkProcessor {
         } else {
             Cow::Borrowed(chunk)
         };
-        let chunk = chunk.as_ref();
         let expected_length = usize::try_from(header.length)
             .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
         let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
@@ -501,7 +500,7 @@ impl ChunkProcessor {
                 ));
             }
 
-            return Ok(context.map(|context| (context, chunk.to_vec())));
+            return Ok(context.map(|context| (context, chunk)));
         }
 
         if first {
@@ -512,6 +511,11 @@ impl ChunkProcessor {
                     "received an initial channel fragment before completing the previous sequence",
                     in: cursor
                 ));
+            }
+
+            // Leave length mismatches to the sequence checks, including compressed data without a decompressor.
+            if last && chunk.len() == expected_length {
+                return Ok(context.map(|context| (context, chunk)));
             }
 
             self.expected_length = Some(expected_length);
@@ -555,7 +559,7 @@ impl ChunkProcessor {
             self.discard_partial_message();
         }
         if self.message_context.is_some() {
-            self.chunked_pdu.extend_from_slice(chunk);
+            self.chunked_pdu.extend_from_slice(&chunk);
         }
 
         if !last {
@@ -584,7 +588,7 @@ impl ChunkProcessor {
         Ok(self
             .message_context
             .take()
-            .map(|context| (context, core::mem::take(&mut self.chunked_pdu))))
+            .map(|context| (context, Cow::Owned(core::mem::take(&mut self.chunked_pdu)))))
     }
 
     fn discard_partial_message(&mut self) {
