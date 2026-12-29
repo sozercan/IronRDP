@@ -247,7 +247,11 @@ impl ActiveStage {
             return Ok(None);
         };
 
-        // Graphics update is only sent when update is visually changed the framebuffer
+        // A reset can clear the desktop before the first replacement frame arrives.
+        if !self.graphics_output_needs_full_refresh && image.pointer_drawn_at(mouse_x, mouse_y) {
+            return Ok(None);
+        }
+
         let Some(rect) = image.move_pointer(mouse_x, mouse_y)? else {
             return Ok(None);
         };

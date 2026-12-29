@@ -460,6 +460,20 @@ impl DecodedImage {
         self.pointer_draw_y = draw_y;
     }
 
+    pub(crate) fn pointer_drawn_at(&self, x: u16, y: u16) -> bool {
+        if !self.show_pointer || !self.pointer_visible_on_screen || (self.pointer_x, self.pointer_y) != (x, y) {
+            return false;
+        }
+
+        // A hidden move changes the logical position but not the geometry reused by `show_pointer`.
+        // Compare unclipped origins because different positions can draw at the same screen edge.
+        let origin = |position: u16, offset: u16| i32::from(position) - i32::from(offset);
+        self.pointer.as_ref().is_some_and(|pointer| {
+            origin(self.pointer_draw_x, self.pointer_src_rect.left) == origin(x, pointer.hotspot_x)
+                && origin(self.pointer_draw_y, self.pointer_src_rect.top) == origin(y, pointer.hotspot_y)
+        })
+    }
+
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn move_pointer(&mut self, x: u16, y: u16) -> SessionResult<Option<InclusiveRectangle>> {
         self.pointer_x = x;

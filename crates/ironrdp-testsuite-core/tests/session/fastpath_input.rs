@@ -387,3 +387,58 @@ fn active_stage_sends_the_same_frames() {
         encode_fastpath_input(&events).expect("encode without the stage")
     );
 }
+
+// oracle: property idempotent
+// oracle: mutant dropping the input frame along with the redundant redraw.
+// oracle: mutant treating the logical position after a hidden move as the drawn position.
+#[test]
+fn stationary_wheel_sends_input_without_repainting_the_pointer() {
+    use std::sync::Arc;
+
+    use ironrdp_graphics::pointer::DecodedPointer;
+
+    let mut stage = ActiveStageBuilder {
+        static_channels: StaticChannelSet::new(),
+        user_channel_id: 1001,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: true,
+        pointer_software_rendering: true,
+    }
+    .build();
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 1);
+    image
+        .update_pointer(Arc::new(DecodedPointer {
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![0xff; 8],
+        }))
+        .unwrap();
+
+    // Both positions draw at the left edge, but only the first clips the pointer.
+    image.hide_pointer().unwrap();
+    stage.process_input_pointer(&mut image, &[mouse_move(1, 0)]).unwrap();
+    image.show_pointer().unwrap();
+    let wheel = [FastPathInputEvent::MouseEvent(MousePdu {
+        flags: PointerFlags::VERTICAL_WHEEL,
+        number_of_wheel_rotation_units: 120,
+        x_position: 1,
+        y_position: 0,
+    })];
+    assert!(matches!(
+        stage.process_input_pointer(&mut image, &wheel).unwrap(),
+        Some(ActiveStageOutput::GraphicsUpdate(_))
+    ));
+    assert_eq!(&image.data()[4..7], &[0xff; 3]);
+
+    let outputs = stage.process_fastpath_input(&mut image, &wheel).unwrap();
+    let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+        panic!("expected only the wheel input, got {outputs:?}");
+    };
+    assert_eq!(frame, &encode_fastpath_input(&wheel).unwrap()[0]);
+    assert!(stage.take_damage_regions().is_empty());
+}
