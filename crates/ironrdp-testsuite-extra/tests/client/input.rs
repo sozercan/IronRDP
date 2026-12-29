@@ -422,7 +422,7 @@ async fn desktop_damage_joins_tiles_but_keeps_distant_pixels_separate() {
     let mut live = fixture(1024, 1, channel, close);
     let mut cx = Context::from_waker(Waker::noop());
     let pixel = |x, y, blue| (x, y, [blue, 0, 0, 0]);
-    let initial = bitmap_frame(&[&[pixel(0, 0, 1)]]);
+    let initial = bitmap_frame(&[&[(0, 0, [0x56, 0x34, 0x12, 0])]]);
     let sparse = bitmap_frame(&[&[pixel(0, 0, 2), pixel(127, 95, 3)]]);
     let tiled = bitmap_frame(&[
         &[pixel(4, 4, 4)],
@@ -437,7 +437,10 @@ async fn desktop_damage_joins_tiles_but_keeps_distant_pixels_separate() {
         live.peer.write_all(&frame).await.unwrap();
         assert!(live.session.as_mut().poll(&mut cx).is_pending());
     }
-    assert_eq!(live.next_desktop().buffer().len(), 128 * 96);
+    let first = live.next_desktop();
+    assert_eq!(first.buffer().len(), 128 * 96);
+    // oracle: the BGR input pixel must arrive as 0x00RRGGBB, without the framebuffer alpha.
+    assert_eq!(first.buffer()[0], 0x0012_3456);
     for (x, y, pixels) in [
         (0, 0, &[2][..]),
         (127, 95, &[3]),

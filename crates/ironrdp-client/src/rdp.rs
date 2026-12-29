@@ -6087,11 +6087,11 @@ fn pack_desktop_update(
             .data()
             .get(byte_offset..byte_end)
             .ok_or_else(|| ironrdp_session::general_err!("desktop update source row is out of bounds"))?;
+        // UNTESTED: Loading whole RGBA pixels lets LLVM vectorize the conversion to 0x00RRGGBB.
+        // Compare release timings for full frames and small dirty regions when changing this loop.
         buffer.extend(row.chunks_exact(4).map(|pixel| {
-            let r = pixel[0];
-            let g = pixel[1];
-            let b = pixel[2];
-            u32::from_be_bytes([0, r, g, b])
+            let rgba = pixel.try_into().expect("chunks_exact yields four-byte pixels");
+            u32::from_be_bytes(rgba) >> 8
         }));
     }
 
