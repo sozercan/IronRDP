@@ -10,7 +10,7 @@ use ironrdp_session::{ActiveStageBuilder, x224::Processor};
 use ironrdp_svc::{
     CHANNEL_CHUNK_LENGTH, ChannelFlags, MAX_CHANNEL_CHUNK_LENGTH, MAX_STATIC_CHANNELS, StaticChannelKey,
     StaticChannelSet, StaticVirtualChannel, SvcClientProcessor, SvcMessage, SvcProcessor, SvcServerProcessor,
-    make_channel_options,
+    make_channel_options, server_encode_svc_messages,
 };
 use proptest::prelude::*;
 use rstest::rstest;
@@ -789,6 +789,24 @@ fn static_channel_chunks_show_protocol_header_only_when_requested() {
         let header = decode::<ChannelPduHeader>(chunk.filled()).expect("channel header should decode");
         assert!(header.flags.contains(ChannelControlFlags::FLAG_SHOW_PROTOCOL));
     }
+}
+
+// oracle: property round-trip
+#[test]
+fn server_preserves_message_and_fragment_order_in_a_batch() {
+    let mut full = vec![0xab; CHANNEL_CHUNK_LENGTH];
+    full.extend_from_slice(&[0xcd; CHANNEL_CHUNK_LENGTH]);
+    let payloads = [full, Vec::new(), vec![0xef; CHANNEL_CHUNK_LENGTH + 1], vec![1, 2, 3]];
+    let messages = payloads.iter().cloned().map(SvcMessage::from).collect();
+    let wire = server_encode_svc_messages(messages, 1004, 1001).expect("encode server messages");
+
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let mut cursor = ReadCursor::new(&wire);
+    while !cursor.is_empty() {
+        let frame: X224<mcs::SendDataIndication<'_>> = decode_cursor(&mut cursor).expect("decode indication");
+        channel.process(&frame.0.user_data).expect("reassemble message");
+    }
+    assert_eq!(delivered(&channel), payloads.map(|payload| (7, payload)));
 }
 
 #[test]

@@ -9,12 +9,13 @@ use alloc::collections::BTreeMap;
 use core::any::TypeId;
 use core::fmt;
 use core::marker::PhantomData;
+use core::ops::Range;
 use std::borrow::Cow;
 
 use bitflags::bitflags;
 use ironrdp_core::{
     AsAny, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf, WriteCursor, assert_obj_safe, decode_cursor,
-    encode_buf,
+    encode, encode_buf,
 };
 use ironrdp_pdu::gcc::{ChannelDef, ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::vc::ChannelControlFlags;
@@ -115,6 +116,30 @@ impl SvcMessage {
     /// (e.g. RDPEMT tunnel data for UDP transport).
     pub fn encode_unframed_pdu(&self) -> EncodeResult<Vec<u8>> {
         ironrdp_core::encode_vec(self.pdu.as_ref())
+    }
+
+    fn chunks(
+        &self,
+        size: usize,
+        max_chunk_len: usize,
+    ) -> EncodeResult<impl DoubleEndedIterator<Item = (ChannelPduHeader, Range<usize>)> + ExactSizeIterator> {
+        let length = ironrdp_core::cast_int!(ChannelPduHeader::NAME, "length", size)?;
+        // Even an empty PDU has a single header carrying FIRST and LAST.
+        let count = size.div_ceil(max_chunk_len).max(1);
+        Ok((0..count).map(move |index| {
+            // Only the message can request SHOW_PROTOCOL.
+            // Setting it for every fragmented PDU makes Windows drop multi-chunk RDPDR printer announcements.
+            let mut flags = self.flags;
+            if index == 0 {
+                flags |= ChannelFlags::FIRST;
+            }
+            if index + 1 == count {
+                flags |= ChannelFlags::LAST;
+            }
+            let start = index * max_chunk_len;
+            let end = (start + max_chunk_len).min(size);
+            (ChannelPduHeader { length, flags }, start..end)
+        }))
     }
 }
 
@@ -220,11 +245,17 @@ impl StaticVirtualChannel {
     }
 
     pub fn chunkify(messages: Vec<SvcMessage>) -> EncodeResult<Vec<WriteBuf>> {
-        ChunkProcessor::chunkify(messages, CHANNEL_CHUNK_LENGTH)
-    }
-
-    fn chunkify_with_max_chunk_len(messages: Vec<SvcMessage>, max_chunk_len: usize) -> EncodeResult<Vec<WriteBuf>> {
-        ChunkProcessor::chunkify(messages, max_chunk_len)
+        let mut chunks = Vec::new();
+        for message in messages {
+            let mut pdu = WriteBuf::new();
+            encode_buf(message.pdu.as_ref(), &mut pdu)?;
+            for (header, range) in message.chunks(pdu.filled_len(), CHANNEL_CHUNK_LENGTH)? {
+                let mut chunk = WriteBuf::new();
+                header.encode_chunk(&pdu[range], &mut chunk)?;
+                chunks.push(chunk);
+            }
+        }
+        Ok(chunks)
     }
 
     pub fn channel_processor_downcast_ref<T: SvcProcessor + 'static>(&self) -> Option<&T> {
@@ -243,40 +274,22 @@ fn encode_svc_messages(
     client: bool,
     max_chunk_len: usize,
 ) -> EncodeResult<Vec<u8>> {
-    let mut fully_encoded_responses = WriteBuf::new(); // TODO(perf): reuse this buffer using `clear` and `filled` as appropriate
-
-    // For each response PDU, chunkify it and add appropriate static channel headers.
-    let chunks = StaticVirtualChannel::chunkify_with_max_chunk_len(messages, max_chunk_len)?;
-
-    // SendData is [`McsPdu`], which is [`x224Pdu`], which is [`Encode`]. [`Encode`] for [`x224Pdu`]
-    // also takes care of adding the Tpkt header, so therefore we can just call `encode_buf` on each of these and
-    // we will create a buffer of fully encoded PDUs ready to send to the server.
-    //
-    // For example, if we had 2 chunks, our fully_encoded_responses buffer would look like:
-    //
-    // [ | tpkt | x224 | mcs::SendDataRequest | chunk 1 | tpkt | x224 | mcs::SendDataRequest | chunk 2 | ]
-    //   |<------------------- PDU 1 ------------------>|<------------------- PDU 2 ------------------>|
-    if client {
-        for chunk in chunks {
-            let pdu = mcs::SendDataRequest {
+    ChunkProcessor::chunkify(messages, max_chunk_len, |data| {
+        let user_data = Cow::Borrowed(data);
+        X224(if client {
+            mcs::McsMessage::SendDataRequest(mcs::SendDataRequest {
                 initiator_id,
                 channel_id,
-                user_data: Cow::Borrowed(chunk.filled()),
-            };
-            encode_buf(&X224(pdu), &mut fully_encoded_responses)?;
-        }
-    } else {
-        for chunk in chunks {
-            let pdu = mcs::SendDataIndication {
+                user_data,
+            })
+        } else {
+            mcs::McsMessage::SendDataIndication(mcs::SendDataIndication {
                 initiator_id,
                 channel_id,
-                user_data: Cow::Borrowed(chunk.filled()),
-            };
-            encode_buf(&X224(pdu), &mut fully_encoded_responses)?;
-        }
-    }
-
-    Ok(fully_encoded_responses.into_inner())
+                user_data,
+            })
+        })
+    })
 }
 
 /// Encode a vector of [`SvcMessage`] in preparation for sending them on the `channel_id` channel.
@@ -429,10 +442,11 @@ impl ChunkProcessor {
         }
     }
 
-    /// Takes a vector of PDUs and breaks them into chunks prefixed with a Channel PDU Header (`CHANNEL_PDU_HEADER`).
-    ///
-    /// Each chunk is at most `max_chunk_len` bytes long (not including the Channel PDU Header).
-    fn chunkify(messages: Vec<SvcMessage>, max_chunk_len: usize) -> EncodeResult<Vec<WriteBuf>> {
+    fn chunkify(
+        messages: Vec<SvcMessage>,
+        max_chunk_len: usize,
+        frame: impl Fn(&[u8]) -> X224<mcs::McsMessage<'_>>,
+    ) -> EncodeResult<Vec<u8>> {
         if !(CHANNEL_CHUNK_LENGTH..=MAX_CHANNEL_CHUNK_LENGTH).contains(&max_chunk_len) {
             return Err(ironrdp_core::invalid_field_err!(
                 "max_chunk_len",
@@ -440,11 +454,50 @@ impl ChunkProcessor {
             ));
         }
 
-        let mut results = Vec::new();
+        let mut output = Vec::new();
+        let mut chunk = WriteBuf::new();
+        let mut framing_error = None;
         for message in messages {
-            results.extend(Self::chunkify_one(message, max_chunk_len)?);
+            let size = message.unframed_pdu_size();
+            let first_len = size.min(max_chunk_len);
+            chunk.clear();
+            let first = chunk.unfilled_to(ChannelPduHeader::FIXED_PART_SIZE + first_len);
+            let overhead = frame(first).size() - first_len;
+
+            // Encode directly into the result, reserving room for the frame headers.
+            let start = output.len();
+            let count = size.div_ceil(max_chunk_len).max(1);
+            let end = start
+                .checked_add(size)
+                .and_then(|n| n.checked_add(count * overhead))
+                .ok_or_else(|| ironrdp_core::invalid_field_err!("length", "framed message size overflow"))?;
+            output.resize(end, 0);
+            let written = encode(message.pdu.as_ref(), &mut output[start..start + size])?;
+            debug_assert_eq!(written, size);
+
+            // Inner PDU errors take precedence over framing errors, even in later messages.
+            let chunks = message.chunks(written, max_chunk_len)?;
+            if framing_error.is_some() {
+                continue;
+            }
+
+            // Frame from right to left so each write replaces only payload already copied to scratch.
+            // All but the last frame have the same size. The last may use a shorter PER length field.
+            for (index, (header, range)) in chunks.enumerate().rev() {
+                let pos = start + range.start + index * overhead;
+                let last = range.end == written;
+                header.encode_chunk(&output[start..][range], &mut chunk)?;
+                match encode(&frame(chunk.filled()), &mut output[pos..]) {
+                    Ok(len) if last => output.truncate(pos + len),
+                    Ok(_) => {}
+                    Err(error) => {
+                        framing_error = Some(error);
+                        break;
+                    }
+                }
+            }
         }
-        Ok(results)
+        framing_error.map_or(Ok(output), Err)
     }
 
     /// [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data
@@ -598,77 +651,6 @@ impl ChunkProcessor {
         self.discard_partial_message();
         self.expected_length = None;
         self.received_length = 0;
-    }
-
-    /// Takes a single PDU and breaks it into chunks prefixed with a [`ChannelPduHeader`].
-    ///
-    /// Each chunk is at most `max_chunk_len` bytes long (not including the Channel PDU Header).
-    ///
-    /// For example, if the PDU is 4000 bytes long and `max_chunk_len` is 1600, this function will
-    /// return 3 chunks, each 1600 bytes long, and the last chunk will be 800 bytes long.
-    ///
-    /// [[ Channel PDU Header | 1600 bytes of PDU data ] [ Channel PDU Header | 1600 bytes of PDU data ] [ Channel PDU Header | 800 bytes of PDU data ]]
-    fn chunkify_one(message: SvcMessage, max_chunk_len: usize) -> EncodeResult<Vec<WriteBuf>> {
-        let mut encoded_pdu = WriteBuf::new(); // TODO(perf): reuse this buffer using `clear` and `filled` as appropriate
-        encode_buf(message.pdu.as_ref(), &mut encoded_pdu)?;
-
-        let mut chunks = Vec::new();
-
-        let total_len = encoded_pdu.filled_len();
-        let mut chunk_start_index: usize = 0;
-        let mut chunk_end_index = core::cmp::min(total_len, max_chunk_len);
-        loop {
-            // Create a buffer to hold this next chunk.
-            // TODO(perf): Reuse this buffer using `clear` and `filled` as appropriate.
-            //             This one will be a bit trickier because we'll need to grow
-            //             the number of chunk buffers if we run out.
-            let mut chunk = WriteBuf::new();
-
-            // Set the first and last flags if this is the first and/or last chunk for this PDU.
-            let first = chunk_start_index == 0;
-            let last = chunk_end_index == total_len;
-
-            // Create the header for this chunk.
-            let header = {
-                let mut flags = ChannelFlags::empty();
-                if first {
-                    flags |= ChannelFlags::FIRST;
-                }
-                if last {
-                    flags |= ChannelFlags::LAST;
-                }
-
-                // CHANNEL_FLAG_SHOW_PROTOCOL only comes from the message, which carries it when the
-                // channel was defined with CHANNEL_OPTION_SHOW_PROTOCOL, as FreeRDP does. MS-RDPBCGR
-                // 3.1.5.2.1 asks for it on every chunked PDU, but the flag also makes the server pass
-                // the Channel PDU Header to the endpoint, and Windows then drops multi-chunk RDPDR
-                // PDUs such as printer announcements with cached configuration.
-                flags |= message.flags;
-
-                ChannelPduHeader {
-                    length: ironrdp_core::cast_int!(ChannelPduHeader::NAME, "length", total_len)?,
-                    flags,
-                }
-            };
-
-            // Encode the header for this chunk.
-            encode_buf(&header, &mut chunk)?;
-            // Append the piece of the encoded_pdu that belongs in this chunk.
-            chunk.write_slice(&encoded_pdu[chunk_start_index..chunk_end_index]);
-            // Push the chunk onto the results.
-            chunks.push(chunk);
-
-            // If this was the last chunk, we're done, return the results.
-            if last {
-                break;
-            }
-
-            // Otherwise, update the chunk start and end indices for the next iteration.
-            chunk_start_index = chunk_end_index;
-            chunk_end_index = core::cmp::min(total_len, chunk_end_index.saturating_add(max_chunk_len));
-        }
-
-        Ok(chunks)
     }
 }
 
@@ -1113,6 +1095,14 @@ impl ChannelPduHeader {
     const NAME: &'static str = "CHANNEL_PDU_HEADER";
 
     const FIXED_PART_SIZE: usize = 4 /* len */ + 4 /* flags */;
+
+    fn encode_chunk(&self, data: &[u8], chunk: &mut WriteBuf) -> EncodeResult<()> {
+        chunk.clear();
+        chunk.initialize(Self::FIXED_PART_SIZE + data.len());
+        encode_buf(self, chunk)?;
+        chunk.write_slice(data);
+        Ok(())
+    }
 }
 
 impl Encode for ChannelPduHeader {
