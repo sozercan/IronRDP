@@ -191,6 +191,21 @@ fn ms_adpcm_blocks_with_spare_room_are_padded_to_block_align() {
     assert_eq!([decoded[0], decoded[1], decoded[4], decoded[5]], [100, -200, 500, -600]);
 }
 
+// oracle: reference Hand-scored Microsoft ADPCM predictors with a delta of 16.
+#[test]
+fn ms_adpcm_chooses_the_first_best_predictor_per_channel_after_silence() {
+    let format = codec::ms_adpcm_format(2, 22050, 16);
+    let mut encoder = AudioEncoder::new(&format).unwrap();
+    let mut blocks = Vec::new();
+    encoder.encode(&[0; 8], &mut blocks);
+    encoder.encode(&[0, 0, 0, 1, 0, 2, 17, 3], &mut blocks);
+
+    // All predictors tie on silence and on the left channel (17 rounds to 16, code 1).
+    // On the right, predictor 1 extrapolates 0, 1, 2, 3 exactly, beating predictor 0.
+    assert_eq!(&blocks[..16], &[0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&blocks[16..], &[0, 1, 16, 0, 16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x10]);
+}
+
 // oracle: mutant predictor index read past the coefficient table
 #[test]
 fn ms_adpcm_rejects_unknown_predictor() {

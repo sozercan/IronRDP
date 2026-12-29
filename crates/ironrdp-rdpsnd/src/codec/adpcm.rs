@@ -360,45 +360,40 @@ impl MsAdpcm {
         debug_assert_eq!(frames.len(), self.frames_per_block * channels);
         let block_start = out.len();
 
-        // Pick, per channel, the predictor that reconstructs this block with the least distortion.
-        let mut chosen = Vec::with_capacity(channels);
+        // Every predictor reproduces silence with zero codes, so keep just the header samples
+        // and let the block padding supply those codes.
+        let frames = if frames.iter().all(|&sample| sample == 0) {
+            &frames[..2 * channels]
+        } else {
+            frames
+        };
+
+        let mut state = Vec::with_capacity(channels);
         for channel in 0..channels {
             let samples = || frames.iter().skip(channel).step_by(channels).copied();
-            let (predictor, _) = self
-                .coefficients
-                .iter()
-                .enumerate()
-                .take(256)
-                .map(|(predictor, coefficients)| {
-                    let mut state = initial_ms_state(*coefficients, samples());
-                    let distortion: i64 = samples()
-                        .skip(2)
-                        .map(|sample| {
-                            let (_, error) = state.compress(sample);
-                            i64::from(error) * i64::from(error)
-                        })
-                        .sum();
-                    (predictor, distortion)
-                })
-                .min_by_key(|(_, distortion)| *distortion)
-                .expect("coefficient list is not empty");
-            chosen.push(predictor);
+            let mut predictor = 0;
+            let mut best_distortion = i64::MAX;
+            // The sum of squared errors cannot decrease, and the first predictor wins ties.
+            'predictors: for (index, &coefficients) in self.coefficients.iter().take(256).enumerate() {
+                let mut trial = initial_ms_state(coefficients, samples());
+                let mut distortion = 0;
+                for sample in samples().skip(2) {
+                    let (_, error) = trial.compress(sample);
+                    distortion += i64::from(error) * i64::from(error);
+                    if best_distortion <= distortion {
+                        continue 'predictors;
+                    }
+                }
+                predictor = index;
+                best_distortion = distortion;
+                if best_distortion == 0 {
+                    break;
+                }
+            }
+            out.push(u8::try_from(predictor).expect("at most 256 predictors are tried"));
+            state.push(initial_ms_state(self.coefficients[predictor], samples()));
         }
 
-        let mut state: Vec<MsChannel> = chosen
-            .iter()
-            .enumerate()
-            .map(|(channel, predictor)| {
-                initial_ms_state(
-                    self.coefficients[*predictor],
-                    frames.iter().skip(channel).step_by(channels).copied(),
-                )
-            })
-            .collect();
-
-        for predictor in &chosen {
-            out.push(u8::try_from(*predictor).expect("at most 256 predictors are tried"));
-        }
         let fields: [fn(&MsChannel) -> i32; 3] = [
             |channel| channel.delta,
             |channel| channel.sample1,
