@@ -68,6 +68,36 @@ fn a_clipped_subrectangle_keeps_the_surface_stride_but_no_final_padding() {
     assert_eq!(&update.data[20..], &data[16..24]);
 }
 
+// oracle: mutant using the clipped width as the source stride or requiring a fourth byte to copy RGB.
+#[test]
+fn a_clipped_argb_bitmap_writes_only_complete_rgb_triples() {
+    let mut c = Compositor::default();
+    c.create_surface(1, 4, 2, PixelFormat::ARgb);
+    c.map_surface_to_window(1, 7, (4, 2), (4, 2));
+    c.apply_alpha(
+        1,
+        &rect(0, 0, 4, 2),
+        &[0x4C, 0x41, 0, 0, 10, 20, 30, 40, 50, 60, 70, 80],
+    )
+    .unwrap();
+    let src: Vec<u8> = (1..=23).collect();
+    c.apply_bitmap(1, &rect(1, 0, 5, 2), &src);
+    c.apply_bitmap(1, &rect(3, 1, 4, 2), &[31, 32]);
+    c.end_frame();
+    let updates = c.drain_window_updates();
+    let expected = [
+        [0, 0, 0, 10],
+        [1, 2, 3, 20],
+        [5, 6, 7, 30],
+        [9, 10, 11, 40],
+        [0, 0, 0, 50],
+        [17, 18, 19, 60],
+        [21, 22, 23, 70],
+        [0, 0, 0, 80],
+    ];
+    assert_eq!(updates[0].data, expected.as_flattened());
+}
+
 // oracle: mutant using the translated right edge or the surface width as the packed row length.
 #[test]
 fn a_translated_snapshot_packs_adjacent_rows_before_the_next_write() {
@@ -214,6 +244,29 @@ fn scaled_views_sample_the_translated_surface_before_clipping() {
     assert!(views.next().is_none());
 }
 
+// oracle: mutant forcing repeated rows opaque or copying the surface stride instead of the clipped width.
+#[test]
+fn vertical_scaling_repeats_only_the_visible_part_of_each_dirty_row() {
+    let mut c = Compositor::default();
+    c.reset(12, 9);
+    c.create_surface(1, 12, 4, PixelFormat::XRgb);
+    c.map_surface_scaled(1, 2, 1, 12, 12);
+    c.end_frame();
+    let _ = c.drain_output();
+
+    let pixels: Vec<_> = (1..=18).map(|i| [i, 42, 99, 255 - i]).collect();
+    c.apply_bitmap(1, &rect(2, 1, 11, 3), pixels.as_flattened());
+    c.end_frame();
+
+    // Tripling the height leaves three copies of the first row and two of the second after clipping.
+    let first = &pixels[..8];
+    let second = &pixels[9..17];
+    let expected = [first, first, first, second, second].concat();
+    let view = c.drain_output_views().next().unwrap();
+    assert_eq!(view.region, rect(4, 4, 12, 9));
+    assert_eq!(view.data.as_ref(), expected.as_flattened());
+}
+
 fn assert_committed_pixels_survive(mutate: impl FnOnce(&mut Compositor)) {
     let mut c = Compositor::default();
     c.reset(3, 1);
@@ -229,6 +282,33 @@ fn assert_committed_pixels_survive(mutate: impl FnOnce(&mut Compositor)) {
     assert_eq!(view.region, rect(0, 0, 3, 1));
     assert_eq!(view.data.as_ref(), [1, 2, 3, 255].repeat(3));
     assert!(views.next().is_none());
+}
+
+// oracle: mutant letting a fill past the right edge overwrite the gap on the next row.
+#[test]
+fn solid_fills_preserve_pixels_between_a_vertical_line_and_a_clipped_rectangle() {
+    let mut c = Compositor::default();
+    c.reset(4, 3);
+    c.create_surface(1, 4, 3, PixelFormat::ARgb);
+    let background = [7, 8, 9, 255];
+    c.apply_bitmap(1, &rect(0, 0, 4, 3), [background; 12].as_flattened());
+    let color = Color {
+        r: 1,
+        g: 2,
+        b: 3,
+        xa: 128,
+    };
+    c.solid_fill(1, &color, &[rect(0, 0, 1, 3), rect(2, 1, 6, 4)]);
+    c.map_surface(1, 0, 0);
+    c.end_frame();
+
+    let fill = [1, 2, 3, 128];
+    let expected = [
+        [fill, background, background, background],
+        [fill, background, fill, fill],
+        [fill, background, fill, fill],
+    ];
+    assert_eq!(c.drain_output()[0].data, expected.as_flattened().as_flattened());
 }
 
 // oracle: spec MS-RDPEGFX §3.3.5.12 (the output receives the mapped pixels at EndFrame).

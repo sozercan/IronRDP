@@ -105,6 +105,30 @@ fn dibv5_to_png_conversion_1() {
     assert_eq!(converted, input);
 }
 
+// oracle: reference FFmpeg 9.1 BMP decoder with this DIB wrapped in a file header and converted to RGBA.
+#[test]
+fn dibv5_top_down_bgr_skips_padding_and_adds_opaque_alpha() {
+    let mut input = include_bytes!("../../test_data/pdu/clipboard/cf_dibv5.pdu")[..124].to_vec();
+    input[4..8].copy_from_slice(&3i32.to_le_bytes()); // Width.
+    input[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // Top-down height.
+    input[14..16].copy_from_slice(&24u16.to_le_bytes()); // Bits per pixel.
+    input[20..24].copy_from_slice(&24u32.to_le_bytes()); // Image size.
+    input.extend_from_slice(&[3, 2, 1, 6, 5, 4, 9, 8, 7, 211, 212, 213]);
+    input.extend_from_slice(&[12, 11, 10, 15, 14, 13, 18, 17, 16, 214, 215, 216]);
+
+    let png = dibv5_to_png(&input).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut pixels = [0; 24];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height, info.color_type), (3, 2, ColorType::Rgba));
+    assert_eq!(
+        pixels,
+        [
+            1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255
+        ]
+    );
+}
+
 /// `CF_DIBV5` that Windows 11 synthesized after `Clipboard.SetImage` of `WINDOWS_DIBV5_IMAGE`: a 124-byte
 /// `BI_BITFIELDS` header with the standard masks, the three masks again, then 32 bytes of bottom-up pixels.
 const WINDOWS_DIBV5: &[u8] = include_bytes!("../../test_data/pdu/clipboard/cf_dibv5_bitfields_windows.pdu");

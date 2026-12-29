@@ -75,6 +75,32 @@ fn bitmap_size_overflowing_usize_is_rejected(#[case] stream: &[u8], #[case] widt
     assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
 }
 
+// oracle: mutant dropping an unpaired pixel or carrying its chroma into the next row.
+#[test]
+fn subsampled_chroma_stops_at_odd_image_edges() {
+    let stream = [
+        0x29, // No alpha, raw, subsampled, color loss level 1.
+        10, 10, 10, 20, 20, 20, 30, 30, 30, // Y.
+        1, 2, 3, 4, // Co.
+        0, 0, 0, 0, // Cg.
+        0, // Padding.
+    ];
+    let mut output = Vec::new();
+    BitmapStreamDecoder::default()
+        .decode_bitmap_stream_to_rgb24(&stream, &mut output, 3, 3)
+        .unwrap();
+
+    // With zero Cg and the no-alpha swap, each pixel is [Y - Co, Y, Y + Co].
+    assert_eq!(
+        output,
+        [
+            9, 10, 11, 9, 10, 11, 8, 10, 12, // First row.
+            19, 20, 21, 19, 20, 21, 18, 20, 22, // Same chroma as the first row.
+            27, 30, 33, 27, 30, 33, 26, 30, 34, // Unpaired last row.
+        ]
+    );
+}
+
 // The shortest body each bitmap can have: every scan line of every plane is a single segment
 // repeating zero, either 47 times (controlByte 0xF2) or 24 times (controlByte 0x81).
 const RLE_ARGB_47X2: &[u8] = &[0x30, 0xF2, 0xF2, 0xF2, 0xF2, 0xF2, 0xF2];

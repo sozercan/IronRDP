@@ -1840,14 +1840,14 @@ fn copy_scaled_region(
     };
     let target_left = u32::from(output_rect.left).saturating_sub(mapping.origin.0);
     let target_top = u32::from(output_rect.top).saturating_sub(mapping.origin.1);
-    let source_column_offsets = (0..width)
+    let source_columns = (0..width)
         .map(|x| {
             usize::from(
                 u16::try_from(
                     (u64::from(target_left) + u64::from(x)) * u64::from(src_width) / u64::from(mapping.target_width),
                 )
                 .unwrap_or(u16::MAX),
-            ) * BYTES_PER_PIXEL
+            )
         })
         .collect::<Vec<_>>();
 
@@ -1857,52 +1857,59 @@ fn copy_scaled_region(
     let mut runs: Vec<core::ops::Range<usize>> = Vec::new();
     let max_runs = usize::from(width) / 8;
     if max_runs > 0 {
-        for &offset in &source_column_offsets {
-            if let Some(last) = runs.last_mut().filter(|r| r.end == offset) {
-                last.end += BYTES_PER_PIXEL;
+        for &column in &source_columns {
+            if let Some(last) = runs.last_mut().filter(|r| r.end == column) {
+                last.end += 1;
             } else if runs.len() == max_runs {
                 runs.clear();
                 break;
             } else {
-                runs.push(offset..offset + BYTES_PER_PIXEL);
+                runs.push(column..column + 1);
             }
         }
     }
 
-    let mut out = Vec::with_capacity(len);
+    // A truncated final pixel counts as missing, just like a pixel past the end.
+    #[expect(
+        clippy::incompatible_msrv,
+        reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+    )]
+    let (pixels, _) = src.as_chunks::<BYTES_PER_PIXEL>();
+    let mut out = Vec::with_capacity(len / BYTES_PER_PIXEL);
+    let mut previous_source_y = None;
+    // INVARIANT: Each completed row appends exactly `width` pixels, including any zero padding.
     for y in 0..height {
         let source_y = u16::try_from(
             (u64::from(target_top) + u64::from(y)) * u64::from(src_height) / u64::from(mapping.target_height),
         )
         .unwrap_or(u16::MAX);
-        let source_row_offset = usize::from(source_y) * usize::from(stride_width) * BYTES_PER_PIXEL;
+        if previous_source_y == Some(source_y) {
+            out.extend_from_within(out.len() - usize::from(width)..);
+            continue;
+        }
+        previous_source_y = Some(source_y);
+
+        let source_row_offset = usize::from(source_y) * usize::from(stride_width);
         if !runs.is_empty() {
             for range in &runs {
                 let start = source_row_offset + range.start;
                 let end = source_row_offset + range.end;
-                if let Some(bytes) = src.get(start..end) {
-                    out.extend_from_slice(bytes);
+                if let Some(run) = pixels.get(start..end) {
+                    out.extend_from_slice(run);
                 } else {
-                    for offset in (start..end).step_by(BYTES_PER_PIXEL) {
-                        out.extend_from_slice(
-                            src.get(offset..offset + BYTES_PER_PIXEL)
-                                .unwrap_or(&[0; BYTES_PER_PIXEL]),
-                        );
-                    }
+                    out.extend((start..end).map(|offset| pixels.get(offset).copied().unwrap_or_default()));
                 }
             }
         } else {
-            for &column in &source_column_offsets {
-                let offset = source_row_offset + column;
-                out.extend_from_slice(
-                    src.get(offset..offset + BYTES_PER_PIXEL)
-                        .unwrap_or(&[0; BYTES_PER_PIXEL]),
-                );
-            }
+            out.extend(
+                source_columns
+                    .iter()
+                    .map(|&column| pixels.get(source_row_offset + column).copied().unwrap_or_default()),
+            );
         }
     }
 
-    out
+    out.into_flattened()
 }
 
 /// Write a tightly-packed RGBA8888 buffer into a sub-rectangle of a canvas,
@@ -1928,41 +1935,50 @@ fn blit_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[u8]) {
 
 /// Write one alpha run of a `w`-pixel-wide rectangle at `(x, y)` into the alpha bytes of a canvas,
 /// clipping to the canvas. `first_pixel` is the run's row-major index within the rectangle.
+#[inline]
 fn write_alpha_run(dst: &mut CanvasMut<'_>, (x, y, w): (u16, u16, u16), first_pixel: usize, run: AlphaRun<'_>) {
     let width = usize::from(w);
     if width == 0 {
         return;
     }
     let stride = usize::from(dst.width) * BYTES_PER_PIXEL;
-    let visible_cols = width.min(usize::from(dst.width).saturating_sub(usize::from(x)));
-    let visible_rows = usize::from(dst.height).saturating_sub(usize::from(y));
+    let visible_cols = usize::from(dst.width.saturating_sub(x));
+    let visible_rows = usize::from(dst.height.saturating_sub(y));
     if visible_cols == 0 || visible_rows == 0 {
         return;
     }
 
-    let mut pixel = first_pixel;
+    let mut row = first_pixel / width;
+    let mut col = first_pixel % width;
     let mut offset = 0usize;
     let len = run.len();
-    while offset < len {
-        let row = pixel / width;
-        let col = pixel % width;
-        // Rows only grow, so once one falls below the canvas the rest of the run does too.
-        if visible_rows <= row {
-            break;
-        }
+    while offset < len && row < visible_rows {
         let count = (width - col).min(len - offset);
-        let row_base = (usize::from(y) + row) * stride + usize::from(x) * BYTES_PER_PIXEL;
-        for i in 0..count.min(visible_cols.saturating_sub(col)) {
-            let value = match run {
-                AlphaRun::Values(values) => values[offset + i],
-                AlphaRun::Fill { value, .. } => value,
+        if col < visible_cols {
+            let visible = count.min(visible_cols - col);
+            let start = (usize::from(y) + row) * stride + (usize::from(x) + col) * BYTES_PER_PIXEL;
+            let end = (start + visible * BYTES_PER_PIXEL).min(dst.data.len());
+            let Some(bytes) = dst.data.get_mut(start..end) else {
+                break;
             };
-            if let Some(byte) = dst.data.get_mut(row_base + (col + i) * BYTES_PER_PIXEL + 3) {
-                *byte = value;
+            let pixels = bytes.chunks_exact_mut(BYTES_PER_PIXEL);
+            match run {
+                AlphaRun::Values(values) => {
+                    for (pixel, &value) in pixels.zip(&values[offset..]) {
+                        pixel[3] = value;
+                    }
+                }
+                AlphaRun::Fill { value, .. } => {
+                    for pixel in pixels {
+                        pixel[3] = value;
+                    }
+                }
             }
         }
-        pixel += count;
+        // Clipped pixels still consume their positions in the run.
         offset += count;
+        row += 1;
+        col = 0;
     }
 }
 
@@ -1973,15 +1989,28 @@ fn blit_color_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[
     let src_stride = usize::from(w) * BYTES_PER_PIXEL;
     let copy_cols = usize::from(w).min(usize::from(dst.width).saturating_sub(usize::from(x)));
     let copy_rows = usize::from(h).min(usize::from(dst.height).saturating_sub(usize::from(y)));
-    for row in 0..copy_rows {
+    let copy_bytes = copy_cols * BYTES_PER_PIXEL;
+    if copy_bytes == 0 {
+        return;
+    }
+
+    for (row, src_row) in src.chunks(src_stride).take(copy_rows).enumerate() {
         let dst_start = (usize::from(y) + row) * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
-        let src_start = row * src_stride;
-        for col in 0..copy_cols {
-            let d = dst_start + col * BYTES_PER_PIXEL;
-            let s = src_start + col * BYTES_PER_PIXEL;
-            if let (Some(dst_pixel), Some(src_pixel)) = (dst.data.get_mut(d..d + 3), src.get(s..s + 3)) {
-                dst_pixel.copy_from_slice(src_pixel);
-            }
+        let Some(dst_row) = dst.data.get_mut(dst_start..) else {
+            break;
+        };
+        let len = copy_bytes.min(src_row.len()).min(dst_row.len());
+        let dst_pixels = dst_row[..len].chunks_exact_mut(BYTES_PER_PIXEL);
+        let src_pixels = src_row[..len].chunks_exact(BYTES_PER_PIXEL);
+        // Merge whole RGBA words so the compiler can vectorize adjacent pixels.
+        for (dst_pixel, src_pixel) in dst_pixels.zip(src_pixels) {
+            let rgb = u32::from_le_bytes(*src_pixel.first_chunk().expect("four-byte pixel")) & 0x00FF_FFFF;
+            let alpha = u32::from_le_bytes(*dst_pixel.first_chunk().expect("four-byte pixel")) & 0xFF00_0000;
+            dst_pixel.copy_from_slice(&(rgb | alpha).to_le_bytes());
+        }
+        // A short buffer may still contain all three color bytes of the last pixel.
+        if len % BYTES_PER_PIXEL == 3 {
+            dst_row[len - 3..len].copy_from_slice(&src_row[len - 3..len]);
         }
     }
 }
@@ -1989,17 +2018,33 @@ fn blit_color_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, src: &[
 /// Fill a sub-rectangle of a canvas with a single RGBA8888 pixel, clipping to the
 /// canvas bounds.
 fn fill_region(dst: CanvasMut<'_>, x: u16, y: u16, w: u16, h: u16, px: [u8; 4]) {
-    let dst_stride = usize::from(dst.width) * BYTES_PER_PIXEL;
-    let copy_cols = usize::from(w).min(usize::from(dst.width).saturating_sub(usize::from(x)));
-    let copy_rows = usize::from(h).min(usize::from(dst.height).saturating_sub(usize::from(y)));
-    for row in 0..copy_rows {
-        let dst_y = usize::from(y) + row;
-        let base = dst_y * dst_stride + usize::from(x) * BYTES_PER_PIXEL;
-        for col in 0..copy_cols {
-            let offset = base + col * BYTES_PER_PIXEL;
-            if offset + BYTES_PER_PIXEL <= dst.data.len() {
-                dst.data[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&px);
-            }
+    let stride_pixels = usize::from(dst.width);
+    let copy_cols = usize::from(w.min(dst.width.saturating_sub(x)));
+    let copy_rows = usize::from(h.min(dst.height.saturating_sub(y)));
+    if copy_cols == 0 || copy_rows == 0 {
+        return;
+    }
+
+    let start = (usize::from(y) * stride_pixels + usize::from(x)) * BYTES_PER_PIXEL;
+    let Some(data) = dst.data.get_mut(start..) else {
+        return;
+    };
+
+    // A vertical line needs only one store per stride, without a separate fill loop for each row.
+    if copy_cols == 1 {
+        for pixel in data
+            .chunks_exact_mut(BYTES_PER_PIXEL)
+            .step_by(stride_pixels)
+            .take(copy_rows)
+        {
+            pixel.copy_from_slice(&px);
+        }
+        return;
+    }
+
+    for row in data.chunks_mut(stride_pixels * BYTES_PER_PIXEL).take(copy_rows) {
+        for pixel in row.chunks_exact_mut(BYTES_PER_PIXEL).take(copy_cols) {
+            pixel.copy_from_slice(&px);
         }
     }
 }
