@@ -84,7 +84,27 @@ impl RawPicture<'_> {
         if data.len() < needed {
             return None;
         }
-        let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+        let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+        // Each NV12 chroma pair covers two adjacent pixels on each of two rows.
+        // Keep odd widths on the scalar path so the last pixel is not dropped.
+        if layout == PixelLayout::Nv12 && width.is_multiple_of(2) && rgba_len != 0 {
+            let mut rgba = vec![0; rgba_len];
+            let (luma, chroma) = data.split_at(luma_size);
+            for (y, out) in rgba.chunks_exact_mut(width * 4).enumerate() {
+                let row = &luma[y * stride..][..width];
+                let chroma_row = &chroma[(y / 2) * stride..][..width];
+                for ((dst, pair), uv) in out
+                    .chunks_exact_mut(8)
+                    .zip(row.chunks_exact(2))
+                    .zip(chroma_row.chunks_exact(2))
+                {
+                    dst[..4].copy_from_slice(&yuv_to_rgba(pair[0], uv[0], uv[1]));
+                    dst[4..].copy_from_slice(&yuv_to_rgba(pair[1], uv[0], uv[1]));
+                }
+            }
+            return Some(rgba);
+        }
+        let mut rgba = Vec::with_capacity(rgba_len);
         for y in 0..height {
             let row = &data[y * stride..][..row_bytes];
             for x in 0..width {

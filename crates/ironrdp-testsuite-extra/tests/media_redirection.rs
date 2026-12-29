@@ -53,6 +53,33 @@ fn limited_range_luma_maps_to_black_and_white() {
     );
 }
 
+// oracle: reference Microsoft Learn "Recommended 8-Bit YUV Formats for Video Rendering" (NV12 and BT.601 conversion)
+#[test]
+fn nv12_shares_chroma_across_two_rows_and_skips_padding() {
+    let data = [
+        16, 16, 16, 235, 0, 0, 0, 0, // Luma row 0.
+        16, 16, 235, 16, 0, 0, 0, 0, // Luma row 1.
+        235, 235, 128, 128, 0, 0, 0, 0, // Luma row 2.
+        235, 235, 128, 128, 0, 0, 0, 0, // Luma row 3.
+        255, 128, 128, 128, 0, 0, 0, 0, // High U on the left, neutral on the right.
+        0, 128, 0, 0, 0, 0, 0, 0, // Low U on the left, low U and V on the right.
+    ];
+    let picture = RawPicture {
+        layout: PixelLayout::Nv12,
+        width: 4,
+        height: 4,
+        stride: 8,
+        data: &data,
+    };
+    let black = [0, 0, 0, 0xFF];
+    let yellow = [0xFF, 0xFF, 0, 0xFF];
+    let expected = [
+        BLUE, BLUE, black, WHITE, BLUE, BLUE, WHITE, black, // First chroma row.
+        yellow, yellow, GREEN, GREEN, yellow, yellow, GREEN, GREEN, // Second chroma row.
+    ];
+    assert_eq!(picture.to_rgba().expect("complete picture"), expected.concat());
+}
+
 // oracle: reference Microsoft Learn "Uncompressed RGB Video Subtypes" (RGB32 stores blue, green, red, unused)
 #[test]
 fn bgrx_pictures_are_swizzled_to_rgba() {
