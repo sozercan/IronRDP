@@ -185,6 +185,7 @@ fn stale_response_from_previous_offer_does_not_complete_new_download() {
 
 const CHUNK: usize = 1024 * 1024;
 
+#[expect(clippy::panic, reason = "the test helper reports an unexpected clipboard message")]
 fn file_request(messages: &Receiver<ClipboardMessage>) -> FileContentsRequest {
     match messages.try_recv().expect("file request") {
         ClipboardMessage::SendFileContentsRequest(request) => request,
