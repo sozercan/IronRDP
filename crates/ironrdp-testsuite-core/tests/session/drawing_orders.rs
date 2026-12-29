@@ -846,6 +846,21 @@ fn raster_operations_combine_pattern_and_destination() {
     assert_eq!(pixel(&image, 2, 0), [0xFF, 0xC3, 0xA5, 0xFF]);
 }
 
+// oracle: mutant guard against inverting or preserving the leading padding byte instead of setting it to 0xFF.
+#[test]
+fn dst_invert_sets_leading_padding_within_bounds() {
+    let (mut stage, _) = stage(Some(32));
+    let mut image = DecodedImage::new(PixelFormat::XRgb32, 3, 1);
+    draw(&mut stage, &mut image, 1, &opaque_rect(0, 0, 2, 1, [0x12, 0x34, 0x56]));
+    // Invert one painted pixel and one with all bytes initially zero.
+    let invert = with_bounds(vec![0x09, 0x00, 0x1f, 0, 0, 0, 0, 3, 0, 1, 0, 0x55], 1, [1, 0, 2, 0]);
+    draw(&mut stage, &mut image, 1, &invert);
+    assert_eq!(
+        image.data(),
+        [[0xFF, 0x12, 0x34, 0x56], [0xFF, 0xED, 0xCB, 0xA9], WHITE].as_flattened()
+    );
+}
+
 /// The destination rectangle (2, 2, 11, 11) of a multi-rectangle order, followed by its other fields.
 const MULTI_DESTINATION: [u8; 8] = [2, 0, 2, 0, 11, 0, 11, 0];
 
