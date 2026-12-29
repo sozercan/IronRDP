@@ -7591,6 +7591,13 @@ async fn active_session(
                         continue;
                     }
 
+                    // The stage has already drawn every region, so consecutive full snapshots are identical.
+                    // UNTESTED: Keep one image per run and never skip the last image before a control event.
+                    // The latest-only slot hides duplicate sends, so check the pack count when changing this loop.
+                    if matches!(outputs.as_slice().first(), Some(ActiveStageOutput::GraphicsUpdate(_))) {
+                        continue;
+                    }
+
                     let buffer = pack_desktop_update(
                         &image,
                         width,
