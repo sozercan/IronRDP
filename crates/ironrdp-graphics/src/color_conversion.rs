@@ -84,6 +84,7 @@ pub fn to_64x64_ycbcr_tile(
 /// little-endian format.
 ///
 /// Layout: `[0, R4:R0, G4:G0, B4:B0]` -- MSB unused, 5 bits per channel.
+#[inline]
 pub fn rdp_15bit_to_rgb(color: u16) -> [u8; 3] {
     #[expect(clippy::missing_panics_doc, reason = "unreachable panic (checked integer underflow)")]
     let out = {
@@ -98,6 +99,7 @@ pub fn rdp_15bit_to_rgb(color: u16) -> [u8; 3] {
 
 /// Convert a 16-bit RDP color (RGB565) to RGB. Input value should be represented in
 /// little-endian format.
+#[inline]
 pub fn rdp_16bit_to_rgb(color: u16) -> [u8; 3] {
     #[expect(clippy::missing_panics_doc, reason = "unreachable panic (checked integer underflow)")]
     let out = {
