@@ -377,11 +377,11 @@ impl NixRdpdrBackend {
                 Err(error) => warn!(%error, "Delete on close check error"),
             }
         }
-        let still_open = self
-            .open_files
-            .values()
-            .any(|other| other.identity == open_file.identity);
-        if !still_open
+        if self.pending_deletes.contains_key(&open_file.identity)
+            && !self
+                .open_files
+                .values()
+                .any(|other| other.identity == open_file.identity)
             && let Some(path) = self.pending_deletes.remove(&open_file.identity)
             && let Err(error) = remove_file(&self.file_base, &path, open_file.identity)
         {
