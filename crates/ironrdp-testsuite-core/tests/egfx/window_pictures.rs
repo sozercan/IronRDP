@@ -879,8 +879,10 @@ impl Desktop {
             }
         }
         for update in self.session.client.drain_window_updates() {
-            assert!(self.has_window && update.window_id == WINDOW_ID);
-            self.session.apply(&update);
+            if update.window_id == WINDOW_ID {
+                assert!(self.has_window);
+                self.session.apply(&update);
+            }
         }
         // The output has no alpha.
         self.session.canvas.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
@@ -1072,8 +1074,14 @@ fn a_desktop_leaves_its_window_only_for_what_the_output_shows() {
 
 // oracle: mutant only the surface that was deleted last leaves something behind
 #[test]
-fn a_desktop_keeps_what_deleted_surfaces_left_behind() {
-    let play = |has_window: bool| {
+fn a_desktop_keeps_what_other_surfaces_left_behind() {
+    let delete = |surface_id| GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id });
+    let mut to_window = map(WIDTH, HEIGHT);
+    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut to_window {
+        map.surface_id = 3;
+        map.window_id = WINDOW_ID + 1;
+    }
+    let play = |has_window: bool, leave: &GfxPdu| {
         let mut desktop = Desktop::new(has_window, [PixelFormat::XRgb; 2]);
         desktop.session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 3,
@@ -1088,13 +1096,12 @@ fn a_desktop_keeps_what_deleted_surfaces_left_behind() {
             }
             pdu => pdu,
         };
-        let delete = |surface_id| GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id });
         let full = |id| to_output(id, (0, 0), (WIDTH, HEIGHT));
         for commands in [
             vec![on(1, 1), full(1)],
             vec![on(2, 2), full(2)],
             vec![on(3, 3), to_output(3, (30, 20), (WIDTH, HEIGHT))],
-            vec![delete(3)],
+            vec![leave.clone()],
             vec![delete(1)],
         ] {
             desktop.frame(&commands);
@@ -1103,7 +1110,9 @@ fn a_desktop_keeps_what_deleted_surfaces_left_behind() {
         desktop.session.canvas
     };
 
-    assert!(play(true) == play(false));
+    for leave in [delete(3), to_window] {
+        assert!(play(true, &leave) == play(false, &leave));
+    }
 }
 
 proptest! {

@@ -624,7 +624,7 @@ pub(crate) struct Compositor {
     output_window: Option<u64>,
     /// Counts how often a surface was mapped to the output or drawn there.
     output_steps: u64,
-    /// When a surface that is gone was drawn last on the output, which can still show that.
+    /// When a surface that left the output was drawn there last. The output can still show that.
     leftover_at: u64,
     /// Whether the client paints pictures itself.
     window_pictures: bool,
@@ -1374,7 +1374,10 @@ impl Compositor {
             self.owners.remove(&previous.window_id);
         }
         self.scrolls.remove(&window_id);
-        surface.mapping = None;
+        if let Some(mapping) = surface.mapping.take() {
+            // The output can still show it.
+            self.leftover_at = self.leftover_at.max(mapping.drawn_at);
+        }
         surface.window = Some(window);
         surface.foreign.clear();
         // The window is painted as a whole, and never late from the surface that it had before.
