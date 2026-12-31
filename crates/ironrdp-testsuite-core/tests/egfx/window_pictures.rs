@@ -1035,6 +1035,77 @@ fn a_desktop_is_a_window_while_one_surface_covers_it() {
     assert_eq!(kinds(&[fill(&rect(0, 0, 50, 50), 2)]), (false, true));
 }
 
+// oracle: mutant switching between the window and the output shows a frame before its end, or loses the window
+#[test]
+fn a_desktop_leaves_its_window_only_for_what_the_output_shows() {
+    let everything = rect(0, 0, WIDTH, HEIGHT);
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT)), fill(&everything, 1)]);
+    desktop.paint();
+
+    // A window that cannot be shown changes nothing.
+    let mut unpresentable = map(WIDTH, HEIGHT);
+    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut unpresentable {
+        map.window_id = WINDOW_ID + 1;
+        map.target_width = 0;
+    }
+    desktop.frame(&[unpresentable, fill(&rect(0, 0, 9, 9), 2)]);
+    assert!(desktop.session.client.drain_output().is_empty());
+    assert_eq!(desktop.session.client.drain_window_updates().len(), 1);
+
+    // The frame of the second surface is still open.
+    for command in [fill(&everything, 3), to_output(2, (30, 20), (WIDTH, HEIGHT))] {
+        let bytes = wrap_uncompressed(&encode_vec(&command).expect("the PDU encodes"));
+        desktop
+            .session
+            .client
+            .process(0, &bytes)
+            .expect("the client processes the PDU");
+    }
+    assert!(desktop.session.client.drain_output().is_empty());
+    assert!(desktop.session.client.drain_window_updates().is_empty());
+    desktop.frame(&[]);
+    let shown = desktop.session.client.drain_output();
+    assert_eq!(shown[0].region, everything);
+    assert_eq!(shown[0].data[0], 200, "the red of the fill");
+}
+
+// oracle: mutant only the surface that was deleted last leaves something behind
+#[test]
+fn a_desktop_keeps_what_deleted_surfaces_left_behind() {
+    let play = |has_window: bool| {
+        let mut desktop = Desktop::new(has_window, [PixelFormat::XRgb; 2]);
+        desktop.session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 3,
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format: PixelFormat::XRgb,
+        }));
+        let on = |id, value| match fill(&rect(0, 0, WIDTH, HEIGHT), value) {
+            GfxPdu::SolidFill(mut pdu) => {
+                pdu.surface_id = id;
+                GfxPdu::SolidFill(pdu)
+            }
+            pdu => pdu,
+        };
+        let delete = |surface_id| GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id });
+        let full = |id| to_output(id, (0, 0), (WIDTH, HEIGHT));
+        for commands in [
+            vec![on(1, 1), full(1)],
+            vec![on(2, 2), full(2)],
+            vec![on(3, 3), to_output(3, (30, 20), (WIDTH, HEIGHT))],
+            vec![delete(3)],
+            vec![delete(1)],
+        ] {
+            desktop.frame(&commands);
+            desktop.paint();
+        }
+        desktop.session.canvas
+    };
+
+    assert!(play(true) == play(false));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 

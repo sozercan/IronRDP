@@ -360,6 +360,17 @@ struct OutputMapping {
     drawn_at: u64,
 }
 
+/// Why the output takes its surface back from [`Compositor::output_window`].
+#[derive(Debug, Clone, Copy)]
+enum ReleaseOutput {
+    /// The output starts empty.
+    Reset,
+    /// Another surface comes over it.
+    Other,
+    /// The surface itself goes away or moves, so this is the last chance to show it.
+    Leaves,
+}
+
 impl Surface {
     /// Whether the output shows this surface, also through the window that stands for it.
     fn is_on_output(&self) -> bool {
@@ -613,6 +624,8 @@ pub(crate) struct Compositor {
     output_window: Option<u64>,
     /// Counts how often a surface was mapped to the output or drawn there.
     output_steps: u64,
+    /// When a surface that is gone was drawn last on the output, which can still show that.
+    leftover_at: u64,
     /// Whether the client paints pictures itself.
     window_pictures: bool,
     /// Pictures that a surface, an update or the client may still hold, with their size in bytes.
@@ -951,7 +964,7 @@ impl Compositor {
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
         if previous != (self.output_width, self.output_height) {
             // Its surface does not cover the new output, and its updates have the previous size.
-            self.release_output_window(false);
+            self.release_output_window(ReleaseOutput::Reset);
         }
         // Retire only committed desktop deltas clipped to the previous output.
         // Pending draws belong to their surfaces and window updates have independent bounds.
@@ -1140,7 +1153,8 @@ impl Compositor {
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
             if let Some(mapping) = surface.mapping {
-                self.restore_output_window(mapping);
+                self.leftover_at = self.leftover_at.max(mapping.drawn_at);
+                self.restore_output_window();
             }
         }
     }
@@ -1170,7 +1184,8 @@ impl Compositor {
         if self.map_surface_to_output_window(id, (origin_x, origin_y), (target_width, target_height)) {
             return;
         }
-        self.release_output_window(true);
+        self.leave_output_window(id);
+        self.release_output_window(ReleaseOutput::Other);
         self.output_steps += 1;
         // Only windows have pictures.
         self.settle_undelivered(id);
@@ -1212,9 +1227,10 @@ impl Compositor {
         self.map_surface_to(id, window_id, mapped, target, true)
     }
 
-    /// Returns to the output window after a surface with `mapping` is gone, if one that was mapped later hid
-    /// it. Windows maps the new surface of a desktop that changes its size before it deletes the previous one.
-    fn restore_output_window(&mut self, mapping: OutputMapping) {
+    /// Returns to the output window once a single surface covers the output, and all others that drew there did so
+    /// before it was mapped. Windows can map the new surface of a desktop that changes its size before it deletes
+    /// the previous one.
+    fn restore_output_window(&mut self) {
         if self.output_window.is_none() {
             return;
         }
@@ -1223,7 +1239,7 @@ impl Compositor {
             .iter()
             .filter_map(|(id, surface)| Some((*id, surface.mapping?)));
         if let (Some((id, last)), None) = (mapped.next(), mapped.next())
-            && mapping.drawn_at < last.mapped_at
+            && self.leftover_at < last.mapped_at
         {
             let target = (last.target_width, last.target_height);
             self.map_surface_to_output_window(id, last.origin, target);
@@ -1237,12 +1253,12 @@ impl Compositor {
             .get(&id)
             .is_some_and(|surface| surface.window.is_some_and(|window| window.is_output))
         {
-            self.release_output_window(true);
+            self.release_output_window(ReleaseOutput::Leaves);
         }
     }
 
-    /// Returns the surface of the output window to the output, with what the window shows if `is_shown`.
-    fn release_output_window(&mut self, is_shown: bool) {
+    /// Returns the surface of the output window to the output, with what the window shows.
+    fn release_output_window(&mut self, why: ReleaseOutput) {
         let Some(window_id) = self.output_window else {
             return;
         };
@@ -1281,8 +1297,11 @@ impl Compositor {
             is_kept
         });
         self.release(dropped);
-        if is_shown {
-            self.materialize_desktop(vec![DirtyRegion { surface_id: id, rect }], 0);
+        match why {
+            ReleaseOutput::Reset => {}
+            // The frame that is open can still draw to it, and must not show before its end.
+            ReleaseOutput::Other => self.record_dirty(id, rect.left, rect.top, rect.right, rect.bottom),
+            ReleaseOutput::Leaves => self.materialize_desktop(vec![DirtyRegion { surface_id: id, rect }], 0),
         }
     }
 
@@ -1302,7 +1321,12 @@ impl Compositor {
             debug!(id, window_id, "Ignoring a window with the ID of the output");
             return;
         }
-        self.leave_output_window(id);
+        let is_presentable = self.surfaces.get(&id).is_some_and(|surface| {
+            WindowMapping::new(window_id, (surface.width, surface.height), mapped, target).is_some()
+        });
+        if is_presentable {
+            self.leave_output_window(id);
+        }
         self.map_surface_to(id, window_id, mapped, target, false);
     }
 
