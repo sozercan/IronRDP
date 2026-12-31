@@ -1,0 +1,137 @@
+namespace kernels
+
+// Signed averages without overflowing a 16-bit lane.
+@overflow(wrap)
+priv fn even(low: simd<i16, 8>, left: simd<i16, 8>, high: simd<i16, 8>) -> simd<i16, 8> {
+    low - ((left | high) - ((left ^ high) >> 1))
+}
+
+@overflow(wrap)
+priv fn odd(high: simd<i16, 8>, a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    (high << 1) + ((a & b) + ((a ^ b) >> 1))
+}
+
+@overflow(wrap)
+priv fn band(src: [i16], low: u64, high: u64, mut dst: [i16], start: u64, n: u64) {
+    // Duplicate the first high and last even samples at the boundaries.
+    let ev: [i16; 33] = [0i16; 33]
+    for k in 0..(n / 8) {
+        let i = k * 8
+        let h = std.simd.i16x8.load_slice(src, high + i)
+        let left = if i == 0 {
+            let a = std.simd.i16x8.to_array(h)
+            std.simd.i16x8.from_array([a[0], a[0], a[1], a[2], a[3], a[4], a[5], a[6]])
+        } else { std.simd.i16x8.load_slice(src, high + i - 1) }
+        let e = even(std.simd.i16x8.load_slice(src, low + i), left, h)
+        std.simd.i16x8.store_slice(e, mut ev, i)
+    }
+    ev[n] = ev[n - 1]
+    for k in 0..(n / 8) {
+        let i = k * 8
+        let h = std.simd.i16x8.load_slice(src, high + i)
+        let a = std.simd.i16x8.load_slice(ev, i)
+        let b = std.simd.i16x8.load_slice(ev, i + 1)
+        let e = std.simd.i16x8.to_array(a)
+        let o = std.simd.i16x8.to_array(odd(h, a, b))
+        let pair = std.simd.i16x16.from_array([
+            e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3],
+            e[4], o[4], e[5], o[5], e[6], o[6], e[7], o[7]])
+        std.simd.i16x16.store_slice(pair, mut dst, start + 2 * i)
+    }
+}
+
+@overflow(wrap)
+priv fn block(mut data: [i16], mut tmp: [i16], base: u64, n: u64) {
+    let area = n * n
+    let width = 2 * n
+    for row in 0..n {
+        let pos = base + row * n
+        band(data, pos + 3 * area, pos, mut tmp, row * width, n)
+        band(data, pos + area, pos + 2 * area, mut tmp, (row + n) * width, n)
+    }
+    for k in 0..(width / 8) {
+        let col = k * 8
+        let h = std.simd.i16x8.load_slice(tmp, col + 2 * area)
+        let e = std.simd.i16x8.load_slice(tmp, col) - h
+        std.simd.i16x8.store_slice(e, mut data, base + col)
+        for row in 1..n {
+            let pos = col + row * width
+            let next = std.simd.i16x8.load_slice(tmp, pos + 2 * area)
+            let v = even(std.simd.i16x8.load_slice(tmp, pos), h, next)
+            std.simd.i16x8.store_slice(odd(h, e, v), mut data, base + pos + (row - 1) * width)
+            std.simd.i16x8.store_slice(v, mut data, base + pos + row * width)
+            h = next
+            e = v
+        }
+        std.simd.i16x8.store_slice((h << 1) + e, mut data, base + col + (2 * n - 1) * width)
+    }
+}
+
+@export("rfx_inverse")
+pub fn inverse(mut data: [i16], mut tmp: [i16]) -> i32 {
+    block(mut data, mut tmp, 3840, 8)
+    block(mut data, mut tmp, 3072, 16)
+    block(mut data, mut tmp, 0, 32)
+    1
+}
+
+priv fn channel(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.splat(255), std.simd.i16x16.max(std.simd.i16x16.splat(0), v))
+}
+
+// Input is expanded chroma, shared by AVC420 and AVC444. Pack RG and BA as little-endian words.
+@overflow(wrap)
+@export("avc_row")
+pub fn convert(y: [u8], u: [u8], v: [u8], mut dst: [u8]) -> i32 {
+    let bias = std.simd.i16x16.splat(128)
+    for k in 0..(y.len() / 16) {
+        let i = k * 16
+        let l = std.simd.i16x16.widen_u8(std.simd.u8x16.load(y, i))
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(u, i)) - bias
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load(v, i)) - bias
+        let red = channel(l + (b << 1) + ((b * std.simd.i16x16.splat(-109)) >> 8))
+        let green = channel(l + ((a * std.simd.i16x16.splat(-48) - b * std.simd.i16x16.splat(120)) >> 8))
+        let blue = channel(l + (a << 1) + ((a * std.simd.i16x16.splat(-37)) >> 8))
+        let p = std.simd.i16x16.to_array(red | (green << 8))
+        let q = std.simd.i16x16.to_array(blue | std.simd.i16x16.splat(-256))
+        let first = std.simd.i16x16.from_array([
+            p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3],
+            p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7]])
+        let last = std.simd.i16x16.from_array([
+            p[8], q[8], p[9], q[9], p[10], q[10], p[11], q[11],
+            p[12], q[12], p[13], q[13], p[14], q[14], p[15], q[15]])
+        std.simd.i16x16.store(first, mut dst, i * 4)
+        std.simd.i16x16.store(last, mut dst, i * 4 + 32)
+    }
+    for i in (y.len() / 16 * 16)..y.len() {
+        let l = y[i].to_i32()
+        let a = u[i].to_i32() - 128
+        let b = v[i].to_i32() - 128
+        dst[4 * i] = std.num.clamp(l + ((403 * b) >> 8), 0, 255).to_u8()
+        dst[4 * i + 1] = std.num.clamp(l + ((-48 * a - 120 * b) >> 8), 0, 255).to_u8()
+        dst[4 * i + 2] = std.num.clamp(l + ((475 * a) >> 8), 0, 255).to_u8()
+        dst[4 * i + 3] = 255
+    }
+    1
+}
+
+test "constant LL3 reconstructs a constant plane" {
+    let data = [0i16; 4096]
+    let tmp = [0i16; 4096]
+    for i in 4032..4096 { data[i] = -17 }
+    assert inverse(mut data, mut tmp) == 1
+    for i in 0..4096 { assert data[i] == -17 }
+}
+
+test "neutral chroma keeps luma in vector and tail pixels" {
+    let y = [99u8; 17]
+    let uv = [128u8; 17]
+    let dst = [0u8; 68]
+    assert convert(y, uv, uv, mut dst) == 1
+    for i in 0..17 {
+        assert dst[4 * i] == 99
+        assert dst[4 * i + 1] == 99
+        assert dst[4 * i + 2] == 99
+        assert dst[4 * i + 3] == 255
+    }
+}

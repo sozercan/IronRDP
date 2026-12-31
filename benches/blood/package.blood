@@ -1,0 +1,5 @@
+Package {
+    name: "kernels"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["rfx_inverse", "avc_row"] }
+}
