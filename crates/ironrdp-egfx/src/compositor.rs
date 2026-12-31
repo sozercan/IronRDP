@@ -25,12 +25,24 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use tracing::debug;
 
 use crate::cache::{CACHE_BYTES, CachedBitmap};
-use crate::decode::Yuv420View;
+use crate::decode::{SharedPicture, Yuv420View};
 use crate::pdu::{Color, PixelFormat, Point};
 
 const BYTES_PER_PIXEL: usize = 4;
 /// Bound the search for independent paints before a scroll.
 const MAX_SCROLL_PREFIX: usize = 64;
+
+/// Smallest number of pixels to deliver as a picture. Converting fewer costs less than another pass of a GPU.
+const MIN_PICTURE_PIXELS: usize = 128 * 1024;
+
+/// Most pictures to keep for a surface. Each holds memory of the decoder.
+const MAX_SURFACE_PICTURES: usize = 4;
+
+/// Upper bound on the memory of the pictures that surfaces, updates and the client hold together.
+const MAX_PICTURE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Most rectangles that the pictures of a surface can still cover, which bounds the work for each paint over them.
+const MAX_PICTURE_RECTANGLES: usize = 128;
 
 /// Upper bound on a surface edge, in pixels.
 ///
@@ -100,14 +112,40 @@ pub enum WindowPixelFormat {
     PremultipliedBgra,
 }
 
+/// A decoded picture to paint in place of [`WindowUpdate::data`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WindowPicture {
+    /// The picture, whose color transform is the one of [`Yuv420Frame::to_rgba`].
+    ///
+    /// [`Yuv420Frame::to_rgba`]: crate::decode::Yuv420Frame::to_rgba
+    pub picture: Arc<dyn SharedPicture>,
+    /// The parts of the window to paint, in window coordinates. They do not overlap.
+    pub regions: Vec<ExclusiveRectangle>,
+    /// The width and height of the picture's top-left part that fills the window, sampled at the nearest neighbor:
+    /// column `x` of the window shows column `x * mapped.0 / width` of the picture, rounded down, and rows alike.
+    pub mapped: (u16, u16),
+    /// Whether the painted pixels are opaque. Otherwise they keep the alpha that the window has there,
+    /// which a client with premultiplied pixels ([`WindowUpdate::format`]) multiplies the new colors by.
+    pub opaque: bool,
+}
+
 /// A rectangular region of a RemoteApp window whose pixels changed within a frame.
 ///
 /// Produced for surfaces the server mapped to a RAIL window with
 /// [2.2.2.20] RDPGFX_MAP_SURFACE_TO_WINDOW_PDU or
 /// [2.2.2.23] RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU instead of to the graphics
 /// output. `region` is in window coordinates, relative to the window's top-left
-/// corner. Unless the consumer opted into [row copies](Self::track_scrolls),
-/// `data` is tightly packed for it in [`format`](Self::format). The alpha channel is opaque
+/// corner.
+///
+/// An update has one of three forms:
+/// - pixels, with `data` tightly packed for `region` in [`format`](Self::format);
+/// - a row copy, with `scroll_rows`, for a consumer that opted into [them](Self::track_scrolls);
+/// - a [picture](Self::picture), for a client that asked for those.
+///
+/// Apply the updates of a window in order. Row copies and pictures use what earlier ones left there.
+///
+/// The alpha channel is opaque
 /// unless the server set the surface's alpha with the Alpha codec, because [3.3.5.1]
 /// ignores the alpha of every other codec for window-mapped surfaces.
 ///
@@ -129,13 +167,15 @@ pub struct WindowUpdate {
     pub height: u16,
     /// Changed region, in window coordinates.
     pub region: ExclusiveRectangle,
-    /// Pixels for `region`, row-major. Empty for a row copy.
+    /// Pixels for `region`, row-major. Empty for a row copy or a picture.
     pub data: Vec<u8>,
-    /// The format of `data`.
+    /// The format of `data`, and of the bitmap that `picture` is painted into.
     pub format: WindowPixelFormat,
+    /// What to paint instead of `data`, for a client that asked for pictures. `region` then bounds what changes.
+    pub picture: Option<WindowPicture>,
     /// For a vertical scroll, the absolute source row for each destination row,
     /// in order from top to bottom. Read from the previous bitmap at the same X.
-    /// Empty for a pixel update.
+    /// Empty for pixels or a picture.
     pub scroll_rows: Vec<u16>,
     offer: Weak<()>,
 }
@@ -160,6 +200,7 @@ impl WindowUpdate {
             region,
             data,
             format: WindowPixelFormat::Rgba,
+            picture: None,
             scroll_rows: Vec::new(),
             offer: Weak::new(),
         }
@@ -174,9 +215,13 @@ impl WindowUpdate {
         })
     }
 
-    // Charge row copies as the equivalent paint to keep queued work bounded.
+    // Charge row copies and pictures as the equivalent paint to keep queued work bounded.
     fn charge(&self) -> usize {
-        if self.scroll_rows.is_empty() {
+        if let Some(picture) = &self.picture {
+            // A large picture can shrink to a few pixels, but the update stays.
+            let paint = picture.regions.iter().map(area).sum::<usize>() * BYTES_PER_PIXEL;
+            paint.max(size_of::<Self>() + picture.regions.len() * size_of::<ExclusiveRectangle>())
+        } else if self.scroll_rows.is_empty() {
             self.data.len()
         } else {
             usize::from(self.region.right - self.region.left) * self.scroll_rows.len() * BYTES_PER_PIXEL
@@ -212,6 +257,10 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
+    /// Where a surface that had the window before drew over this one, in window coordinates.
+    ///
+    /// The window has the alpha of that surface there until this one paints over it.
+    foreign: Vec<ExclusiveRectangle>,
     /// What the budget refused to paint of that window, from completed frames. The server does
     /// not send it again.
     missed: Option<ExclusiveRectangle>,
@@ -226,6 +275,21 @@ struct Surface {
     /// INVARIANT: until it is set, window updates are opaque; once set, every pixel's
     /// alpha byte holds the surface's alpha.
     has_alpha: bool,
+    /// Pictures that `data` lacks, from the oldest to the newest.
+    ///
+    /// INVARIANT: `data` is outdated exactly within their rectangles, which do not overlap.
+    /// Whoever reads or keeps old pixels there calls [`Self::settle`] first, and whoever replaces them [`Self::discard`].
+    pictures: Vec<DeferredPicture>,
+}
+
+/// A picture whose pixels are not in its surface yet.
+#[derive(Debug)]
+struct DeferredPicture {
+    picture: Arc<dyn SharedPicture>,
+    /// What it still shows of the surface.
+    rects: Vec<ExclusiveRectangle>,
+    /// Whether the client has it, or gets it with the end of this frame.
+    delivered: bool,
 }
 
 /// A surface-to-window mapping: the surface's top-left `mapped_width` by
@@ -326,6 +390,63 @@ impl Surface {
                 finish_row,
             )
         }
+    }
+
+    /// Forgets what the pictures show within `rect`, before other pixels replace it.
+    fn discard(&mut self, rect: &ExclusiveRectangle) {
+        for picture in &mut self.pictures {
+            subtract(&mut picture.rects, rect);
+        }
+        self.pictures.retain(|picture| !picture.rects.is_empty());
+    }
+
+    /// Converts what the pictures show within `rect` into `data`. Leaves pictures of the open frame with `delivered`.
+    fn settle(&mut self, rect: &ExclusiveRectangle, delivered: bool) {
+        let stride = usize::from(self.width) * BYTES_PER_PIXEL;
+        // MS-RDPEGFX 3.3.5.1: see `Compositor::apply_bitmap`.
+        let keep_alpha = self.has_alpha && self.window.is_some();
+        for picture in self
+            .pictures
+            .iter_mut()
+            .filter(|picture| picture.delivered || !delivered)
+        {
+            let parts: Vec<_> = picture
+                .rects
+                .iter()
+                .filter_map(|part| intersection(part, rect))
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            picture.picture.read(&mut |view| {
+                for part in &parts {
+                    let start = usize::from(part.top) * stride + usize::from(part.left) * BYTES_PER_PIXEL;
+                    if let Some(out) = self.data.get_mut(start..) {
+                        view.region_to_rgba_rows(part, out, stride, keep_alpha);
+                    }
+                }
+            });
+            subtract(&mut picture.rects, rect);
+        }
+        self.pictures.retain(|picture| !picture.rects.is_empty());
+    }
+
+    /// Keeps the work for each paint bounded.
+    fn bound_foreign(&mut self) {
+        if MAX_PICTURE_RECTANGLES < self.foreign.len() {
+            let mut bounds = None;
+            self.foreign.drain(..).for_each(|rect| extend(&mut bounds, &rect));
+            self.foreign.extend(bounds);
+        }
+    }
+
+    /// Whether paints cut the pictures into more parts than are worth keeping.
+    fn is_fragmented(&self) -> bool {
+        MAX_PICTURE_RECTANGLES < self.pictures.iter().map(|picture| picture.rects.len()).sum::<usize>()
+    }
+
+    fn settle_all(&mut self) {
+        self.settle(&whole(self.width, self.height), false);
     }
 
     /// Project one clipped surface rectangle into the output.
@@ -469,6 +590,10 @@ pub(crate) struct Compositor {
     /// full paint holds another. Undelivered updates have weak references.
     scrolls: BTreeMap<u64, (u16, Arc<()>)>,
     window_format: WindowPixelFormat,
+    /// Whether the client paints pictures itself.
+    window_pictures: bool,
+    /// Pictures that a surface, an update or the client may still hold, with their size in bytes.
+    live_pictures: Vec<(Weak<dyn SharedPicture>, usize)>,
 }
 
 impl Compositor {
@@ -477,12 +602,270 @@ impl Compositor {
         self.window_format = format;
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn set_window_pictures(&mut self, enabled: bool) {
+        self.window_pictures = enabled;
+    }
+
+    /// Whether [`Self::defer_picture`] can take a picture for these regions of a surface.
+    pub(crate) fn takes_pictures(&self, surface_id: u16, regions: &[ExclusiveRectangle]) -> bool {
+        if !self.window_pictures
+            || MAX_PICTURE_RECTANGLES < regions.len()
+            || regions.iter().map(area).fold(0, usize::saturating_add) < MIN_PICTURE_PIXELS
+        {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return false;
+        };
+        let Some(window) = surface.window else {
+            return false;
+        };
+        // A picture keeps the alpha of the window, so that has to be the one of the surface. An opaque
+        // surface can still get an alpha before the picture is delivered.
+        let has_other_alpha = regions.iter().any(|region| {
+            let painted = window.target_rect(region);
+            surface
+                .foreign
+                .iter()
+                .any(|foreign| intersection(&painted, foreign).is_some())
+        });
+        self.owners.get(&window.window_id) == Some(&surface_id)
+            && !has_other_alpha
+            && surface.missed.is_none()
+            && surface.unrecorded.is_none()
+    }
+
+    /// Keep `regions` of a picture for the client to paint, in place of converting them.
+    ///
+    /// Returns `false` for a picture that is not worth it, without a change.
+    pub(crate) fn defer_picture(
+        &mut self,
+        surface_id: u16,
+        regions: &[ExclusiveRectangle],
+        picture: &Arc<dyn SharedPicture>,
+    ) -> bool {
+        if !self.takes_pictures(surface_id, regions) {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return false;
+        };
+        let bounds = whole(surface.width.min(picture.width()), surface.height.min(picture.height()));
+        let mut rects = Vec::with_capacity(regions.len());
+        for region in regions.iter().filter_map(|region| intersection(region, &bounds)) {
+            // The server can name a pixel twice.
+            subtract(&mut rects, &region);
+            rects.push(region);
+            if MAX_PICTURE_RECTANGLES < rects.len() {
+                return false;
+            }
+        }
+        if rects.iter().map(area).sum::<usize>() < MIN_PICTURE_PIXELS {
+            return false;
+        }
+        self.live_pictures.retain(|(picture, _)| 0 < picture.strong_count());
+        let shared = Arc::downgrade(picture);
+        // A decoder can return the same picture again.
+        if !self.live_pictures.iter().any(|(live, _)| live.ptr_eq(&shared)) {
+            let size = picture.allocated_bytes();
+            let live = self.live_pictures.iter().map(|(_, size)| size).sum::<usize>();
+            if MAX_PICTURE_BYTES.saturating_sub(live) < size {
+                return false;
+            }
+            self.live_pictures.push((shared, size));
+        }
+        for rect in &rects {
+            self.discard(
+                surface_id,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return false;
+        };
+        surface.pictures.push(DeferredPicture {
+            picture: Arc::clone(picture),
+            rects,
+            delivered: false,
+        });
+        if surface.is_fragmented() {
+            self.settle_undelivered(surface_id);
+        } else if MAX_SURFACE_PICTURES < surface.pictures.len() {
+            // A client already has the oldest, unless this frame has them all.
+            if surface.pictures[0].delivered {
+                let oldest = surface.pictures.remove(0);
+                let newer = core::mem::replace(&mut surface.pictures, vec![oldest]);
+                surface.settle_all();
+                surface.pictures = newer;
+            } else {
+                self.settle_undelivered(surface_id);
+            }
+        }
+        self.drawing = true;
+        true
+    }
+
+    /// Converts all pictures of a surface, and paints those that the client does not have yet.
+    fn settle_undelivered(&mut self, surface_id: u16) {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
+        let missing: Vec<_> = surface
+            .pictures
+            .iter()
+            .filter(|picture| !picture.delivered)
+            .flat_map(|picture| picture.rects.iter().cloned())
+            .collect();
+        surface.settle_all();
+        for rect in missing {
+            self.record_dirty(
+                surface_id,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+    }
+
+    /// Converts what pictures show within `rect` of a surface, before something reads it.
+    ///
+    /// The client gets what it still lacks of them as pixels.
+    fn settle(&mut self, surface_id: u16, rect: &ExclusiveRectangle) {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
+        if surface.pictures.is_empty() {
+            return;
+        }
+        let missing: Vec<_> = surface
+            .pictures
+            .iter()
+            .filter(|picture| !picture.delivered)
+            .flat_map(|picture| picture.rects.iter().filter_map(|part| intersection(part, rect)))
+            .collect();
+        surface.settle(rect, false);
+        let is_fragmented = surface.is_fragmented();
+        for rect in missing {
+            self.record_dirty(
+                surface_id,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+        if is_fragmented {
+            self.settle_undelivered(surface_id);
+        }
+    }
+
+    /// Forgets what pictures show in an area of a surface, before other pixels replace it.
+    fn discard(&mut self, surface_id: u16, x: u16, y: u16, w: u16, h: u16) {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
+        if surface.pictures.is_empty() {
+            return;
+        }
+        surface.discard(&ExclusiveRectangle {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        });
+        if surface.is_fragmented() {
+            self.settle_undelivered(surface_id);
+        }
+    }
+
+    /// Queue the pictures of the frame that ends, over its paints.
+    fn deliver_pictures(&mut self) {
+        let waiting: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter(|(_, surface)| surface.pictures.iter().any(|picture| !picture.delivered))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in waiting {
+            self.deliver_surface_pictures(id);
+        }
+    }
+
+    fn deliver_surface_pictures(&mut self, id: u16) {
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        let Some(window) = surface.window else {
+            return;
+        };
+        let opaque = !surface.has_alpha;
+        // The budget refused a paint of this frame, which can have the alpha that a picture is to keep.
+        let mut is_refused = surface.missed.is_some();
+        let mut updates = Vec::new();
+        for deferred in surface.pictures.iter_mut().filter(|picture| !picture.delivered) {
+            deferred.delivered = true;
+            let mut source = None;
+            let mut bounds = None;
+            let mut regions = Vec::with_capacity(deferred.rects.len());
+            for rect in &deferred.rects {
+                let target = window.target_rect(rect);
+                if target.left < target.right && target.top < target.bottom {
+                    extend(&mut source, rect);
+                    extend(&mut bounds, &target);
+                    regions.push(target);
+                }
+            }
+            let (Some(source), Some(region)) = (source, bounds) else {
+                continue;
+            };
+            let mut update = WindowUpdate::new(
+                window.window_id,
+                window.target_width,
+                window.target_height,
+                region,
+                Vec::new(),
+            );
+            update.format = self.window_format;
+            update.picture = Some(WindowPicture {
+                picture: Arc::clone(&deferred.picture),
+                regions,
+                mapped: (window.mapped_width, window.mapped_height),
+                opaque,
+            });
+            updates.push((source, update));
+        }
+        let mapped = whole(window.mapped_width, window.mapped_height);
+        for (source, update) in updates {
+            // Painting a picture is work for the client like any other paint of its size.
+            if !is_refused && self.charge(update.charge()) {
+                self.ready_windows.push(update);
+                continue;
+            }
+            is_refused = true;
+            self.scrolls.remove(&window.window_id);
+            if let Some(surface) = self.surfaces.get_mut(&id) {
+                surface.settle_all();
+                if let Some(rect) = intersection(&source, &mapped) {
+                    extend(&mut surface.missed, &rect);
+                }
+            }
+        }
+    }
+
     /// Discard channel pixels while retaining the last announced output extent.
     pub(crate) fn reset_protocol(&mut self) {
         *self = Self {
             output_width: self.output_width,
             output_height: self.output_height,
             window_format: self.window_format,
+            window_pictures: self.window_pictures,
+            // The client can still hold these.
+            live_pictures: core::mem::take(&mut self.live_pictures),
             ..Self::default()
         };
     }
@@ -678,10 +1061,12 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
+                foreign: Vec::new(),
                 missed: None,
                 unrecorded: None,
                 pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
+                pictures: Vec::new(),
             },
         );
     }
@@ -745,6 +1130,8 @@ impl Compositor {
         target_width: u32,
         target_height: u32,
     ) {
+        // Only windows have pictures.
+        self.settle_undelivered(id);
         self.forget_scrolls(id);
         self.release_window(id);
         self.snapshot_committed();
@@ -777,6 +1164,12 @@ impl Compositor {
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn map_surface_to_window(&mut self, id: u16, window_id: u64, mapped: (u32, u32), target: (u32, u32)) {
         self.snapshot_committed();
+        // What the previous surface drew comes before the whole window is painted from this one.
+        if let Some(previous) = self.owners.get(&window_id).copied()
+            && previous != id
+        {
+            self.settle_undelivered(previous);
+        }
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
@@ -806,6 +1199,7 @@ impl Compositor {
         self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
+        surface.foreign.clear();
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
         self.owners.insert(window_id, id);
@@ -825,6 +1219,12 @@ impl Compositor {
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
         let h = dest.bottom.saturating_sub(dest.top);
+        if pixel_data_len(w, h).is_some_and(|len| len <= rgba.len()) {
+            self.discard(surface_id, x, y, w, h);
+        } else {
+            // The missing rows keep their pixels.
+            self.settle(surface_id, dest);
+        }
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             if surface.has_alpha && surface.window.is_some() {
                 // MS-RDPEGFX 3.3.5.1: a non-Alpha codec copies only the color channels into a
@@ -848,6 +1248,7 @@ impl Compositor {
         self.snapshot_committed();
         let w = source.right.min(picture.width()).saturating_sub(source.left);
         let h = source.bottom.min(picture.height()).saturating_sub(source.top);
+        self.discard(surface_id, x, y, w, h);
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             let visible = ExclusiveRectangle {
                 left: source.left,
@@ -883,6 +1284,8 @@ impl Compositor {
         stream: &[u8],
     ) -> Result<Option<(ExclusiveRectangle, Vec<u8>)>, AlphaDecodeError> {
         self.snapshot_committed();
+        // The pixels to return need their colors too.
+        self.settle(surface_id, dest);
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -935,6 +1338,7 @@ impl Compositor {
             let y = rect.top;
             let w = rect.right.saturating_sub(rect.left);
             let h = rect.bottom.saturating_sub(rect.top);
+            self.discard(surface_id, x, y, w, h);
             if let Some(surface) = self.surfaces.get_mut(&surface_id) {
                 fill_region(surface.canvas_mut(), x, y, w, h, px);
             }
@@ -955,6 +1359,7 @@ impl Compositor {
         dst_points: &[Point],
     ) {
         self.snapshot_committed();
+        self.settle(src_id, src_rect);
         let Some(src) = self.surfaces.get_mut(&src_id) else {
             return;
         };
@@ -981,6 +1386,10 @@ impl Compositor {
             if w == 0 || h == 0 {
                 return;
             }
+            self.discard(src_id, point.x, point.y, w, h);
+            let Some(src) = self.surfaces.get_mut(&src_id) else {
+                return;
+            };
             let stride = usize::from(src.width) * BYTES_PER_PIXEL;
             let bytes = usize::from(w) * BYTES_PER_PIXEL;
             for i in 0..h {
@@ -1021,6 +1430,9 @@ impl Compositor {
         // Multiple destinations must all see the original source.
         let mut tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
         let tile_has_alpha = src.has_alpha;
+        for point in dst_points {
+            self.discard(dst_id, point.x, point.y, w, h);
+        }
 
         if let Some(dst) = self.surfaces.get_mut(&dst_id) {
             // A pixel without valid alpha (2.2.1.4) lands opaque, whatever its alpha byte holds.
@@ -1079,6 +1491,16 @@ impl Compositor {
         if !self.claim_slot(cache_slot, len) {
             return;
         }
+
+        self.settle(
+            surface_id,
+            &ExclusiveRectangle {
+                left: src_rect.left,
+                top: src_rect.top,
+                right: src_rect.left + w,
+                bottom: src_rect.top + h,
+            },
+        );
 
         // Nothing above removes a surface, so this lookup cannot fail. Handle it by
         // releasing rather than unwrapping: a charge without a matching insert would
@@ -1181,12 +1603,17 @@ impl Compositor {
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn cache_to_surface(&mut self, cache_slot: u16, surface_id: u16, dst_points: &[Point]) {
         self.snapshot_committed();
+        let Some((w, h)) = self.cache.get(&cache_slot).map(|tile| (tile.width, tile.height)) else {
+            return;
+        };
+        for point in dst_points {
+            self.discard(surface_id, point.x, point.y, w, h);
+        }
         let now = self.tick();
         let Some(tile) = self.cache.get_mut(&cache_slot) else {
             return;
         };
         tile.last_used = now;
-        let (w, h) = (tile.width, tile.height);
 
         // `cache` and `surfaces` are disjoint fields, so the tile stays borrowed
         // across the blits rather than being copied to satisfy the borrow checker.
@@ -1243,6 +1670,7 @@ impl Compositor {
             }
         }
         if self.frame.is_empty() {
+            self.deliver_pictures();
             return;
         }
         self.snapshot_committed();
@@ -1338,13 +1766,16 @@ impl Compositor {
             && let Some(update) = self.ready_windows.get_mut(start)
             && !update.scroll_rows.is_empty()
             && !self.scrolls.contains_key(&update.window_id)
-            && let Some(surface) = self.surfaces.get(&id)
+            && let Some(surface) = self.surfaces.get_mut(&id)
             && let Some(window) = surface.window
         {
+            surface.settle(&whole(surface.width, surface.height), true);
             update.scroll_rows = Vec::new();
             update.data = surface.window_pixels(window, &update.region, update.format);
         }
         frame.truncate(kept);
+        // A paint can have older pixels beneath a picture of the same frame, never newer ones.
+        self.deliver_pictures();
 
         // Prefer the cheaper representation for tiny updates.
         // Borrowing can save a repaint that would be too large to copy.
@@ -1541,6 +1972,7 @@ impl Compositor {
                 rows = rows.div_ceil(2);
                 continue;
             }
+            self.note_window_paint(surface_id, window, &rect);
             self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
             missed.top += rows;
         }
@@ -1665,14 +2097,20 @@ impl Compositor {
                 scroll_rows: rows,
                 data: Vec::new(),
                 format: self.window_format,
+                picture: None,
                 offer: Weak::new(),
             });
             return;
         }
-        let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+        let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) else {
             self.release(len);
             return;
         };
+        // Merged tiles and late paints can reach beyond what was drawn.
+        surface.settle(&dirty.rect, true);
+        if surface.is_fragmented() {
+            surface.settle(&whole(surface.width, surface.height), true);
+        }
         let data = surface.window_pixels(window, &region, self.window_format);
         let mut update = WindowUpdate::new(
             window.window_id,
@@ -1692,6 +2130,49 @@ impl Compositor {
         self.ready_windows.push(update);
     }
 
+    /// Keeps [`Surface::foreign`] for a paint of `source`, before it is recorded.
+    fn note_window_paint(&mut self, surface_id: u16, window: WindowMapping, source: &ExclusiveRectangle) {
+        let Some(&owner) = self.owners.get(&window.window_id) else {
+            return;
+        };
+        let painted = window.target_rect(source);
+        // Outside of the mapped area, nothing reaches the window.
+        if area(&painted) == 0 {
+            return;
+        }
+        let Some(surface) = self.surfaces.get_mut(&owner) else {
+            return;
+        };
+        if owner == surface_id {
+            subtract(&mut surface.foreign, &painted);
+            surface.bound_foreign();
+            return;
+        }
+        // A surface that had the window before can still draw there, over a picture of the next one.
+        let target = |window: WindowMapping| (window.target_width, window.target_height);
+        let painted = match surface.window {
+            Some(own) if target(own) != target(window) => whole(own.target_width, own.target_height),
+            _ => painted,
+        };
+        let is_over_picture = surface.window.is_some_and(|own| {
+            surface
+                .pictures
+                .iter()
+                .filter(|picture| !picture.delivered)
+                .flat_map(|picture| &picture.rects)
+                .any(|rect| intersection(&own.target_rect(rect), &painted).is_some())
+        });
+        if is_over_picture {
+            // This paints for the owner, which can clear the mark, so the mark comes after it.
+            self.settle_undelivered(owner);
+        }
+        if let Some(surface) = self.surfaces.get_mut(&owner) {
+            subtract(&mut surface.foreign, &painted);
+            surface.foreign.push(painted);
+            surface.bound_foreign();
+        }
+    }
+
     /// Record that a surface-space rectangle changed, for materialization at
     /// `EndFrame`.
     ///
@@ -1699,9 +2180,27 @@ impl Compositor {
     /// while the surface is already in hand, so a malformed server rectangle can
     /// shrink the update to empty but never reads out of range.
     fn record_dirty(&mut self, surface_id: u16, sx: u16, sy: u16, sw: u16, sh: u16) {
-        let Some(surface) = self.surfaces.get(&surface_id) else {
+        let Some(mut surface) = self.surfaces.get(&surface_id) else {
             return;
         };
+        if self.window_pictures
+            && let Some(window) = surface.window
+        {
+            self.note_window_paint(
+                surface_id,
+                window,
+                &ExclusiveRectangle {
+                    left: sx,
+                    top: sy,
+                    right: sx.saturating_add(sw),
+                    bottom: sy.saturating_add(sh),
+                },
+            );
+            let Some(same) = self.surfaces.get(&surface_id) else {
+                return;
+            };
+            surface = same;
+        }
         let first_dirty = surface.first_dirty;
         let left = sx.min(surface.width);
         let top = sy.min(surface.height);
@@ -1824,6 +2323,63 @@ fn extend(area: &mut Option<ExclusiveRectangle>, rect: &ExclusiveRectangle) {
         },
         None => rect.clone(),
     });
+}
+
+fn whole(width: u16, height: u16) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    }
+}
+
+/// The pixels in `rect`, which is not inverted.
+fn area(rect: &ExclusiveRectangle) -> usize {
+    usize::from(rect.right.saturating_sub(rect.left)) * usize::from(rect.bottom.saturating_sub(rect.top))
+}
+
+/// What two rectangles have in common, or `None` if that is nothing.
+fn intersection(a: &ExclusiveRectangle, b: &ExclusiveRectangle) -> Option<ExclusiveRectangle> {
+    let common = ExclusiveRectangle {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (common.left < common.right && common.top < common.bottom).then_some(common)
+}
+
+/// Cuts `hole` out of rectangles that do not overlap, and leaves up to four parts of each.
+fn subtract(rects: &mut Vec<ExclusiveRectangle>, hole: &ExclusiveRectangle) {
+    if rects.iter().all(|rect| intersection(rect, hole).is_none()) {
+        return;
+    }
+    let mut rest = Vec::with_capacity(rects.len() + 3);
+    for rect in rects.drain(..) {
+        let Some(common) = intersection(&rect, hole) else {
+            rest.push(rect);
+            continue;
+        };
+        let parts = [
+            (rect.left, rect.top, rect.right, common.top),
+            (rect.left, common.top, common.left, common.bottom),
+            (common.right, common.top, rect.right, common.bottom),
+            (rect.left, common.bottom, rect.right, rect.bottom),
+        ];
+        rest.extend(
+            parts
+                .into_iter()
+                .filter(|(left, top, right, bottom)| left < right && top < bottom)
+                .map(|(left, top, right, bottom)| ExclusiveRectangle {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                }),
+        );
+    }
+    *rects = rest;
 }
 
 /// Whether `outer` fully contains `inner`, both in the exclusive convention.
@@ -3183,6 +3739,147 @@ mod tests {
         c.end_frame();
         assert!(c.drain_window_updates().is_empty());
         (c, filler)
+    }
+
+    /// A gray picture, 512 pixels wide.
+    #[derive(Debug)]
+    struct Gray(u16);
+
+    impl SharedPicture for Gray {
+        fn width(&self) -> u16 {
+            512
+        }
+
+        fn height(&self) -> u16 {
+            self.0
+        }
+
+        fn allocated_bytes(&self) -> usize {
+            512 * usize::from(self.0) * 3 / 2
+        }
+
+        fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>)) {
+            let pixels = 512 * usize::from(self.0);
+            let (luma, chroma) = (vec![0x80; pixels], vec![0x80; pixels / 4]);
+            let picture = crate::decode::Yuv420Frame::new(512, self.0, luma, 512, chroma.clone(), chroma, 256);
+            read(picture.expect("the planes fit").view());
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    // oracle: mutant a picture keeps the alpha of a window that waits for a new one
+    #[test]
+    fn a_picture_does_not_pass_a_missed_paint() {
+        const PART: usize = 512 * 256 * BYTES_PER_PIXEL;
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        c.create_surface(1, 512, 512, PixelFormat::ARgb);
+        c.map_surface_to_window(1, 7, (512, 512), (512, 512));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        // Enough for the picture, but not for the paint before it.
+        let filler = MAX_COMPOSITOR_BYTES - c.allocated_bytes - PART - 4 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, filler));
+        let part = [rect(0, 0, 512, 256)];
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray(512));
+
+        let opaque = Color { xa: 0xFF, ..GRAY };
+        c.solid_fill(1, &opaque, &[rect(0, 0, 512, 512)]);
+        assert!(c.defer_picture(1, &part, &picture));
+        c.end_frame();
+
+        assert!(!c.takes_pictures(1, &part), "until the window has its paint");
+        c.release_reservation(filler);
+        let updates = c.drain_window_updates();
+        assert!(updates.iter().all(|update| update.picture.is_none()));
+        let mut shown = vec![0; 512 * 512 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 512, &updates);
+        let (top, bottom) = shown.split_at(PART);
+        assert!(top.chunks_exact(4).all(|pixel| pixel == [0x80, 0x80, 0x80, 0xFF]));
+        assert!(bottom.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+        assert!(c.takes_pictures(1, &part));
+    }
+
+    // oracle: mutant what a surface draws outside of its mapped area marks the window
+    #[test]
+    fn a_hidden_paint_of_the_previous_surface_leaves_pictures_alone() {
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        for id in [1, 2] {
+            c.create_surface(id, 512, 512, PixelFormat::XRgb);
+        }
+        // Another size than the next mapping, where a visible paint would mark the whole window.
+        c.map_surface_to_window(1, 7, (500, 500), (400, 400));
+        c.map_surface_to_window(2, 7, (512, 512), (512, 512));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let everything = [rect(0, 0, 512, 512)];
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray(512));
+
+        assert!(c.defer_picture(2, &everything, &picture));
+        c.solid_fill(1, &GRAY, &[rect(500, 0, 512, 512)]);
+        c.end_frame();
+
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.iter().filter(|update| update.picture.is_some()).count(), 1);
+        assert!(c.takes_pictures(2, &everything));
+        c.solid_fill(1, &GRAY, &[rect(490, 0, 512, 512)]);
+        assert!(!c.takes_pictures(2, &everything), "a part of it is visible");
+    }
+
+    // oracle: mutant one picture that does not fit holds back those before it
+    #[test]
+    fn a_refused_picture_leaves_the_ones_before_it_alone() {
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        c.create_surface(1, 512, 1024, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (512, 1024), (512, 1024));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let (small, large) = (rect(0, 0, 512, 256), rect(0, 256, 512, 1024));
+        let first: Arc<dyn SharedPicture> = Arc::new(Gray(512));
+        let second: Arc<dyn SharedPicture> = Arc::new(Gray(1024));
+        let filler = MAX_COMPOSITOR_BYTES - c.allocated_bytes - 512 * 512 * BYTES_PER_PIXEL;
+        assert!(c.reserve_for_surface(1, filler));
+
+        assert!(c.defer_picture(1, core::slice::from_ref(&small), &first));
+        assert!(c.defer_picture(1, &[large], &second));
+        c.end_frame();
+        let updates = c.take_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].picture.is_some() && updates[0].region == small);
+
+        c.release_reservation(filler);
+        let late = c.drain_window_updates();
+        assert!(
+            late.iter()
+                .all(|update| update.picture.is_none() && 256 <= update.region.top)
+        );
+        let bytes = late.iter().map(|update| update.data.len()).sum::<usize>();
+        assert_eq!(bytes, 512 * 768 * BYTES_PER_PIXEL);
+    }
+
+    // oracle: mutant a queue of pictures for a tiny window is free
+    #[test]
+    fn a_picture_that_shrinks_to_a_pixel_still_costs_its_update() {
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        c.create_surface(1, 512, 512, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (512, 512), (1, 1));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let before = c.allocated_bytes;
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray(512));
+
+        assert!(c.defer_picture(1, &[rect(0, 0, 512, 512)], &picture));
+        c.end_frame();
+
+        assert!(before + size_of::<WindowUpdate>() < c.allocated_bytes);
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, before);
     }
 
     // oracle: mutant retrying only the whole window, which never fits

@@ -14,4 +14,5 @@ mod encode;
 mod persistent_cache;
 mod server;
 mod short_path;
+mod window_pictures;
 mod wire_to_surface_real_world;

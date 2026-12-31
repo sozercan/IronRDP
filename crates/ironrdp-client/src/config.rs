@@ -175,6 +175,7 @@ pub struct Config {
     pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
     pub(crate) background_graphics: bool,
     pub(crate) window_pixel_format: WindowPixelFormat,
+    pub(crate) window_pictures: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -1355,6 +1356,7 @@ pub struct ConfigBuilder {
     graphics_pipeline: Option<bool>,
     background_graphics: bool,
     window_pixel_format: WindowPixelFormat,
+    window_pictures: bool,
     #[cfg(feature = "parallel-graphics")]
     parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
@@ -2183,6 +2185,19 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_window_pixel_format(mut self, format: WindowPixelFormat) -> Self {
         self.window_pixel_format = format;
+        self
+    }
+
+    /// Receive large H.264 pictures of RemoteApp windows as [`WindowUpdate::picture`], to paint them on a GPU.
+    ///
+    /// This has no effect unless the H.264 decoder shares its pictures ([`H264Decoder::shares_pictures`]).
+    /// The default is `false`, which delivers their pixels.
+    ///
+    /// [`WindowUpdate::picture`]: ironrdp_egfx::compositor::WindowUpdate::picture
+    /// [`H264Decoder::shares_pictures`]: ironrdp_egfx::decode::H264Decoder::shares_pictures
+    #[must_use]
+    pub fn with_window_pictures(mut self, enabled: bool) -> Self {
+        self.window_pictures = enabled;
         self
     }
 
@@ -3760,6 +3775,7 @@ impl ConfigBuilder {
             restricted_admin: self.restricted_admin,
             background_graphics: self.background_graphics,
             window_pixel_format: self.window_pixel_format,
+            window_pictures: self.window_pictures,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
