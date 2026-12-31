@@ -648,6 +648,10 @@ fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
         ]],
         vec![vec![remap.clone(), old(3), next(6, &everything)]],
         vec![vec![remap.clone(), next(6, &part), old(3)], vec![next(7, &everything)]],
+        vec![
+            vec![remap.clone(), next(6, &everything), old(3)],
+            vec![next(7, &everything)],
+        ],
         vec![vec![remap.clone(), old(3)], vec![remap.clone(), next(7, &everything)]],
         // The window keeps what a surface drew there until the next one paints over it.
         vec![vec![remap.clone(), old(3)], vec![delete.clone()]],

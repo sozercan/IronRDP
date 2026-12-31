@@ -2127,8 +2127,11 @@ impl Compositor {
             Some(own) if target(own) != target(window) => whole(own.target_width, own.target_height),
             _ => painted,
         };
-        extend(&mut surface.foreign, &painted);
+        // This paints for the owner, which can clear the mark, so the mark comes after it.
         self.settle_undelivered(owner);
+        if let Some(surface) = self.surfaces.get_mut(&owner) {
+            extend(&mut surface.foreign, &painted);
+        }
     }
 
     /// Record that a surface-space rectangle changed, for materialization at
