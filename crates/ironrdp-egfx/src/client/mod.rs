@@ -83,9 +83,10 @@ use crate::cache::{
     CACHE_BYTES, CACHE_SLOTS, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheStore,
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
-use crate::compositor::{Compositor, OutputUpdate, OutputView};
+use crate::compositor::{Compositor, OutputUpdate, OutputView, WindowPixelFormat};
 use crate::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
+    Yuv420View,
 };
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
@@ -349,6 +350,15 @@ pub trait GraphicsPipelineHandler: Send {
     /// surface ID, destination rectangle, and RGBA pixel data.
     fn on_bitmap_updated(&mut self, _update: &BitmapUpdate) {}
 
+    /// Whether [`Self::on_bitmap_updated`] does anything.
+    ///
+    /// A client that only drains the composited output can return `false`.
+    /// AVC420 pictures then reach their surface without a call for each region, and YUV planes without a copy.
+    /// Updates of other codecs still make the call.
+    fn wants_bitmaps(&self) -> bool {
+        true
+    }
+
     /// Called when a logical frame is complete
     ///
     /// All bitmap updates between the corresponding `StartFrame`
@@ -597,6 +607,15 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_persistent_cache(mut self, store: Box<dyn PersistentCacheStore>) -> Self {
         self.persistent_cache = Some(store);
+        self
+    }
+
+    /// Deliver the pixels of RemoteApp windows ([`Self::drain_window_updates`]) in `format`.
+    ///
+    /// The default is [`WindowPixelFormat::Rgba`].
+    #[must_use]
+    pub fn with_window_pixel_format(mut self, format: WindowPixelFormat) -> Self {
+        self.compositor.set_window_pixel_format(format);
         self
     }
 
@@ -1665,18 +1684,30 @@ impl GraphicsPipelineClient {
         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
         // specifies, whatever matrix it would convert with itself.
         let status = if decoder.supports_yuv420() {
+            if !behind_held_commands {
+                let key = self.decoder_key(surface_id);
+                let decoder = decoder_for(&mut self.h264_decoder, &mut self.surface_h264_decoders, key)
+                    .ok_or_else(|| pdu_other_err!("no H.264 decoder for this surface"))?;
+                let mut painter = Avc420Painter {
+                    surfaces: &self.surfaces,
+                    compositor: &mut self.compositor,
+                    handler: self.handler.as_mut(),
+                    scratch: &mut self.rgba_scratch,
+                };
+                let mut result = None;
+                decoder
+                    .decode_yuv420_with(stream.data, &mut picture, &mut |view| {
+                        let source = Avc420Source::Yuv420(view);
+                        result = Some(painter.paint(surface_id, dest_rect, &stream.rectangles, source));
+                    })
+                    .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                // Keep the planes for the next decode.
+                self.yuv420_scratch[0] = picture;
+                return result.unwrap_or_else(|| Err(pdu_other_err!("H.264 decoder lent no picture")));
+            }
             decoder
                 .decode_yuv420_into(stream.data, &mut picture)
                 .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-            if !behind_held_commands {
-                // Paint straight from the scratch picture, then keep its planes for the next decode.
-                let frame = DecodedPicture::Yuv420(picture);
-                let result = self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
-                if let DecodedPicture::Yuv420(picture) = frame {
-                    self.yuv420_scratch[0] = picture;
-                }
-                return result;
-            }
             // The held picture owns its planes, so the next decode allocates fresh ones.
             DecodeStatus::Ready(picture.into())
         } else {
@@ -1723,139 +1754,17 @@ impl GraphicsPipelineClient {
         region_rectangles: &[ExclusiveRectangle],
         frame: &DecodedPicture,
     ) -> PduResult<()> {
-        // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
-        // so dimensions are right-left / bottom-top despite the parsed type's name.
-        let dest_width = dest_rect.right - dest_rect.left;
-        let dest_height = dest_rect.bottom - dest_rect.top;
-
-        // Decoded frame must be at least as large as the destination rectangle.
-        // Larger is expected (macroblock alignment) and handled by cropping.
-        // Smaller means the server sent mismatched dimensions.
-        if frame.width() < u32::from(dest_width) || frame.height() < u32::from(dest_height) {
-            return Err(pdu_other_err!(
-                "decoded frame smaller than destination rectangle",
-                source: DecoderError::msg(format!(
-                    "frame_width={}, frame_height={}, dest_width={dest_width}, dest_height={dest_height}",
-                    frame.width(),
-                    frame.height(),
-                )),
-            ));
-        }
-
-        // MS-RDPEGFX 2.2.4.4 (RFX_AVC420_METABLOCK): `regionRects` lists the
-        // sub-regions of the frame that actually changed. Each rectangle is in
-        // the same coordinate space as the destination rectangle, and its pixels
-        // come from the MATCHING (x, y) in the decoded frame -- source equals
-        // destination. The destination rectangle on the PDU is only the bounding
-        // box of these rects, not a copy source.
-        //
-        // Emitting one surface update per region rectangle (copying each from its
-        // own coordinate) is what fixes issue #2042: previously the code ignored
-        // `regionRects` and blitted a single bounding-box block copied from the
-        // frame origin (0, 0), so partial updates drew pixels from the top-left
-        // corner and overwrote the gaps between regions.
-        let surface_bounds = self
-            .surfaces
-            .get(&surface_id)
-            .map(|s| (s.width, s.height))
-            .unwrap_or((dest_rect.right, dest_rect.bottom));
-
-        // Build and emit one AVC420 surface update from a destination rectangle
-        // and its pixel data. Shared by the no-regionRects fallback and the
-        // per-region loop so the BitmapUpdate shape lives in one place (mirrors
-        // the `emit_update` closure on the uncompressed path).
-        let mut scratch = core::mem::take(&mut self.rgba_scratch);
-        let compositor = &mut self.compositor;
-        let handler = &mut self.handler;
-        let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
-            let width = destination_rectangle.right - destination_rectangle.left;
-            let height = destination_rectangle.bottom - destination_rectangle.top;
-            let update = BitmapUpdate {
-                surface_id,
-                destination_rectangle,
-                codec_id: Codec1Type::Avc420,
-                data,
-                width,
-                height,
-            };
-            compositor.apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
-            handler.on_bitmap_updated(&update);
-            update.data
+        let source = match frame {
+            DecodedPicture::Rgba(frame) => Avc420Source::Rgba(frame),
+            DecodedPicture::Yuv420(picture) => Avc420Source::Yuv420(picture.view()),
         };
-        let convert = |picture: &Yuv420Frame, region: &ExclusiveRectangle, mut pixels: Vec<u8>| {
-            picture.region_to_rgba_into(region, &mut pixels);
-            pixels
-        };
-
-        if region_rectangles.is_empty() {
-            // No region metadata: fall back to the single bounding-box update,
-            // copying from the frame origin. This matches the pre-#2042 behavior
-            // for streams that legitimately omit regionRects.
-            let cropped_data = match frame {
-                DecodedPicture::Rgba(frame) => {
-                    crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height)
-                }
-                DecodedPicture::Yuv420(picture) => {
-                    let shown = ExclusiveRectangle {
-                        left: 0,
-                        top: 0,
-                        right: dest_width,
-                        bottom: dest_height,
-                    };
-                    convert(picture, &shown, scratch)
-                }
-            };
-            self.rgba_scratch = emit_avc420(dest_rect.clone(), cropped_data);
-            return Ok(());
+        Avc420Painter {
+            surfaces: &self.surfaces,
+            compositor: &mut self.compositor,
+            handler: self.handler.as_mut(),
+            scratch: &mut self.rgba_scratch,
         }
-
-        for region in region_rectangles {
-            // Clip the region to the surface and the decoded frame so a
-            // malformed or over-large rect cannot read out of bounds or paint
-            // outside the surface.
-            let frame_w = u16::try_from(frame.width()).unwrap_or(u16::MAX);
-            let frame_h = u16::try_from(frame.height()).unwrap_or(u16::MAX);
-            let clip_right = region.right.min(surface_bounds.0).min(frame_w);
-            let clip_bottom = region.bottom.min(surface_bounds.1).min(frame_h);
-            if region.left >= clip_right || region.top >= clip_bottom {
-                // A region that clips away to nothing is dropped here. Log it:
-                // a silent skip would leave a permanently stale screen area with
-                // no trace if a server's coordinate convention ever disagreed
-                // with the surface/frame bounds -- the same undebuggable class of
-                // rendering defect this change fixes.
-                warn!(
-                    surface_id,
-                    region_left = region.left,
-                    region_top = region.top,
-                    region_right = region.right,
-                    region_bottom = region.bottom,
-                    clip_right,
-                    clip_bottom,
-                    surface_width = surface_bounds.0,
-                    surface_height = surface_bounds.1,
-                    frame_width = frame_w,
-                    frame_height = frame_h,
-                    "AVC420 regionRect empty after clipping to surface/frame bounds -- skipped"
-                );
-                continue;
-            }
-            let clipped = ExclusiveRectangle {
-                left: region.left,
-                top: region.top,
-                right: clip_right,
-                bottom: clip_bottom,
-            };
-
-            // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
-            // region's own top-left, not the frame origin.
-            let data = match frame {
-                DecodedPicture::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), &clipped),
-                DecodedPicture::Yuv420(picture) => convert(picture, &clipped, scratch),
-            };
-            scratch = emit_avc420(clipped, data);
-        }
-        self.rgba_scratch = scratch;
-        Ok(())
+        .paint(surface_id, dest_rect, region_rectangles, source)
     }
 
     /// Decode an AVC444 or AVC444v2 update ([MS-RDPEGFX] 2.2.4.5 and 2.2.4.6).
@@ -2741,6 +2650,166 @@ fn submit_view(decoder: &mut Box<dyn H264Decoder>, data: &[u8]) -> Option<Decode
         Ok(DecodeStatus::Ready(picture)) => Some(Ok(picture)),
         Ok(DecodeStatus::Pending) => None,
         Err(error) => Some(Err(error)),
+    }
+}
+
+/// A decoded AVC420 picture, as its decoder returned or lent it.
+#[derive(Clone, Copy)]
+enum Avc420Source<'a> {
+    Rgba(&'a DecodedFrame),
+    Yuv420(Yuv420View<'a>),
+}
+
+/// Paints AVC420 pictures with the parts of the client that a decoder does not borrow.
+struct Avc420Painter<'a> {
+    surfaces: &'a BTreeMap<u16, Surface>,
+    compositor: &'a mut Compositor,
+    handler: &'a mut dyn GraphicsPipelineHandler,
+    /// Holds converted regions, and keeps its allocation for the next one.
+    scratch: &'a mut Vec<u8>,
+}
+
+impl Avc420Painter<'_> {
+    /// Paints a picture within its region rectangles.
+    fn paint(
+        &mut self,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        region_rectangles: &[ExclusiveRectangle],
+        source: Avc420Source<'_>,
+    ) -> PduResult<()> {
+        // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
+        // so dimensions are right-left / bottom-top despite the parsed type's name.
+        let dest_width = dest_rect.right - dest_rect.left;
+        let dest_height = dest_rect.bottom - dest_rect.top;
+
+        // Decoded frame must be at least as large as the destination rectangle.
+        // Larger is expected (macroblock alignment) and handled by cropping.
+        // Smaller means the server sent mismatched dimensions.
+        let (frame_width, frame_height) = match source {
+            Avc420Source::Rgba(frame) => (frame.width(), frame.height()),
+            Avc420Source::Yuv420(picture) => (u32::from(picture.width()), u32::from(picture.height())),
+        };
+        if frame_width < u32::from(dest_width) || frame_height < u32::from(dest_height) {
+            return Err(pdu_other_err!(
+                "decoded frame smaller than destination rectangle",
+                source: DecoderError::msg(format!(
+                    "frame_width={frame_width}, frame_height={frame_height}, dest_width={dest_width}, dest_height={dest_height}",
+                )),
+            ));
+        }
+
+        // MS-RDPEGFX 2.2.4.4 (RFX_AVC420_METABLOCK): `regionRects` lists the
+        // sub-regions of the frame that actually changed. Each rectangle is in
+        // the same coordinate space as the destination rectangle, and its pixels
+        // come from the MATCHING (x, y) in the decoded frame -- source equals
+        // destination. The destination rectangle on the PDU is only the bounding
+        // box of these rects, not a copy source.
+        //
+        // Emitting one surface update per region rectangle (copying each from its
+        // own coordinate) is what fixes issue #2042: previously the code ignored
+        // `regionRects` and blitted a single bounding-box block copied from the
+        // frame origin (0, 0), so partial updates drew pixels from the top-left
+        // corner and overwrote the gaps between regions.
+        let surface_bounds = self
+            .surfaces
+            .get(&surface_id)
+            .map(|s| (s.width, s.height))
+            .unwrap_or((dest_rect.right, dest_rect.bottom));
+
+        if region_rectangles.is_empty() {
+            // No region metadata: fall back to the single bounding-box update,
+            // copying from the frame origin. This matches the pre-#2042 behavior
+            // for streams that legitimately omit regionRects.
+            let shown = ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: dest_width,
+                bottom: dest_height,
+            };
+            self.paint_region(surface_id, dest_rect.clone(), &shown, source);
+            return Ok(());
+        }
+
+        for region in region_rectangles {
+            // Clip the region to the surface and the decoded frame so a
+            // malformed or over-large rect cannot read out of bounds or paint
+            // outside the surface.
+            let frame_w = u16::try_from(frame_width).unwrap_or(u16::MAX);
+            let frame_h = u16::try_from(frame_height).unwrap_or(u16::MAX);
+            let clip_right = region.right.min(surface_bounds.0).min(frame_w);
+            let clip_bottom = region.bottom.min(surface_bounds.1).min(frame_h);
+            if region.left >= clip_right || region.top >= clip_bottom {
+                // A region that clips away to nothing is dropped here. Log it:
+                // a silent skip would leave a permanently stale screen area with
+                // no trace if a server's coordinate convention ever disagreed
+                // with the surface/frame bounds -- the same undebuggable class of
+                // rendering defect this change fixes.
+                warn!(
+                    surface_id,
+                    region_left = region.left,
+                    region_top = region.top,
+                    region_right = region.right,
+                    region_bottom = region.bottom,
+                    clip_right,
+                    clip_bottom,
+                    surface_width = surface_bounds.0,
+                    surface_height = surface_bounds.1,
+                    frame_width = frame_w,
+                    frame_height = frame_h,
+                    "AVC420 regionRect empty after clipping to surface/frame bounds -- skipped"
+                );
+                continue;
+            }
+            let clipped = ExclusiveRectangle {
+                left: region.left,
+                top: region.top,
+                right: clip_right,
+                bottom: clip_bottom,
+            };
+
+            // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
+            // region's own top-left, not the frame origin.
+            self.paint_region(surface_id, clipped.clone(), &clipped, source);
+        }
+        Ok(())
+    }
+
+    /// Paints `region` of the picture at `destination_rectangle`, which has its size.
+    fn paint_region(
+        &mut self,
+        surface_id: u16,
+        destination_rectangle: ExclusiveRectangle,
+        region: &ExclusiveRectangle,
+        source: Avc420Source<'_>,
+    ) {
+        let data = match source {
+            Avc420Source::Yuv420(picture) if !self.handler.wants_bitmaps() => {
+                let origin = (destination_rectangle.left, destination_rectangle.top);
+                self.compositor.apply_yuv420(surface_id, origin, region, picture);
+                return;
+            }
+            Avc420Source::Yuv420(picture) => {
+                let mut pixels = core::mem::take(self.scratch);
+                picture.region_to_rgba_into(region, &mut pixels);
+                pixels
+            }
+            Avc420Source::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), region),
+        };
+        let update = BitmapUpdate {
+            surface_id,
+            width: destination_rectangle.right - destination_rectangle.left,
+            height: destination_rectangle.bottom - destination_rectangle.top,
+            destination_rectangle,
+            codec_id: Codec1Type::Avc420,
+            data,
+        };
+        self.compositor
+            .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+        if self.handler.wants_bitmaps() {
+            self.handler.on_bitmap_updated(&update);
+        }
+        *self.scratch = update.data;
     }
 }
 

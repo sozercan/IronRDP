@@ -13,4 +13,5 @@ mod decoded_frame;
 mod encode;
 mod persistent_cache;
 mod server;
+mod short_path;
 mod wire_to_surface_real_world;

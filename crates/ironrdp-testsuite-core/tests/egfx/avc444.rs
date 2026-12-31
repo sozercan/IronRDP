@@ -11,7 +11,7 @@ use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_egfx::decode::{
-    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
+    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, Yuv420View,
 };
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Encoding, GfxPdu, ResetGraphicsPdu};
 use ironrdp_egfx::server::GraphicsPipelineServer;
@@ -684,7 +684,14 @@ proptest! {
                 expected.push(255);
             }
         }
-        prop_assert_eq!(view.region_to_rgba(&rect), expected);
+        prop_assert_eq!(&view.region_to_rgba(&rect), &expected);
+
+        let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(&u, &v)| [u, v]).collect();
+        let view = Yuv420View::interleaved(width, height, &y, stride, &uv, half * 2).expect("valid strides");
+        // The pixels of the last picture must not show through.
+        let mut converted = vec![0x55; 7];
+        view.region_to_rgba_into(&rect, &mut converted);
+        prop_assert_eq!(&converted, &expected);
     }
 }
 
