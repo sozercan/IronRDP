@@ -25,6 +25,7 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use tracing::debug;
 
 use crate::cache::{CACHE_BYTES, CachedBitmap};
+use crate::decode::Yuv420View;
 use crate::pdu::{Color, PixelFormat, Point};
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -88,6 +89,17 @@ pub struct OutputView<'a> {
     pub data: Cow<'a, [u8]>,
 }
 
+/// How [`WindowUpdate::data`] stores each pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum WindowPixelFormat {
+    /// Red, green, blue and straight alpha bytes.
+    #[default]
+    Rgba,
+    /// Blue, green, red and alpha bytes, with the colors multiplied by alpha, as window systems compose them.
+    PremultipliedBgra,
+}
+
 /// A rectangular region of a RemoteApp window whose pixels changed within a frame.
 ///
 /// Produced for surfaces the server mapped to a RAIL window with
@@ -95,7 +107,7 @@ pub struct OutputView<'a> {
 /// [2.2.2.23] RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU instead of to the graphics
 /// output. `region` is in window coordinates, relative to the window's top-left
 /// corner. Unless the consumer opted into [row copies](Self::track_scrolls),
-/// `data` is tightly-packed RGBA8888 for it. The alpha channel is opaque
+/// `data` is tightly packed for it in [`format`](Self::format). The alpha channel is opaque
 /// unless the server set the surface's alpha with the Alpha codec, because [3.3.5.1]
 /// ignores the alpha of every other codec for window-mapped surfaces.
 ///
@@ -117,8 +129,10 @@ pub struct WindowUpdate {
     pub height: u16,
     /// Changed region, in window coordinates.
     pub region: ExclusiveRectangle,
-    /// RGBA8888 pixels for `region`, row-major. Empty for a row copy.
+    /// Pixels for `region`, row-major. Empty for a row copy.
     pub data: Vec<u8>,
+    /// The format of `data`.
+    pub format: WindowPixelFormat,
     /// For a vertical scroll, the absolute source row for each destination row,
     /// in order from top to bottom. Read from the previous bitmap at the same X.
     /// Empty for a pixel update.
@@ -136,6 +150,8 @@ pub struct WindowScrollSubscription {
 impl WindowUpdate {
     /// Window content that reaches the client by another path than a graphics pipeline surface,
     /// such as a shared memory buffer, so that it is presented the same way.
+    ///
+    /// `data` is [`WindowPixelFormat::Rgba`].
     pub fn new(window_id: u64, width: u16, height: u16, region: ExclusiveRectangle, data: Vec<u8>) -> Self {
         Self {
             window_id,
@@ -143,6 +159,7 @@ impl WindowUpdate {
             height,
             region,
             data,
+            format: WindowPixelFormat::Rgba,
             scroll_rows: Vec::new(),
             offer: Weak::new(),
         }
@@ -275,20 +292,28 @@ struct OutputMapping {
 
 impl Surface {
     /// Read a target-space window region from the final surface.
-    fn window_pixels(&self, window: WindowMapping, region: &ExclusiveRectangle) -> Vec<u8> {
+    fn window_pixels(&self, window: WindowMapping, region: &ExclusiveRectangle, format: WindowPixelFormat) -> Vec<u8> {
+        // MS-RDPEGFX 3.3.5.1: only the Alpha codec gives a window-mapped surface its alpha.
+        let finish_row = match (format, self.has_alpha) {
+            (WindowPixelFormat::Rgba, true) => |_: &mut [u8]| {},
+            (WindowPixelFormat::Rgba, false) => make_opaque,
+            (WindowPixelFormat::PremultipliedBgra, true) => premultiply_bgra,
+            (WindowPixelFormat::PremultipliedBgra, false) => make_opaque_bgra,
+        };
         let target_width = u32::from(window.target_width);
         let target_height = u32::from(window.target_height);
-        let mut data = if window.target_width == window.mapped_width && window.target_height == window.mapped_height {
-            copy_region(
+        if window.target_width == window.mapped_width && window.target_height == window.mapped_height {
+            copy_region_rows(
                 &self.data,
                 self.width,
                 region.left,
                 region.top,
                 region.right - region.left,
                 region.bottom - region.top,
+                finish_row,
             )
         } else {
-            copy_scaled_region(
+            copy_scaled_region_rows(
                 &self.data,
                 self.width,
                 (window.mapped_width, window.mapped_height),
@@ -298,15 +323,9 @@ impl Surface {
                     target_height,
                 },
                 region,
+                finish_row,
             )
-        };
-        // MS-RDPEGFX 3.3.5.1: only the Alpha codec gives a window-mapped surface its alpha.
-        if !self.has_alpha {
-            for pixel in data.chunks_exact_mut(BYTES_PER_PIXEL) {
-                pixel[3] = 0xFF;
-            }
         }
-        data
     }
 
     /// Project one clipped surface rectangle into the output.
@@ -449,14 +468,21 @@ pub(crate) struct Compositor {
     /// The mapping holds one strong reference. Only a consumer retaining a
     /// full paint holds another. Undelivered updates have weak references.
     scrolls: BTreeMap<u64, (u16, Arc<()>)>,
+    window_format: WindowPixelFormat,
 }
 
 impl Compositor {
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn set_window_pixel_format(&mut self, format: WindowPixelFormat) {
+        self.window_format = format;
+    }
+
     /// Discard channel pixels while retaining the last announced output extent.
     pub(crate) fn reset_protocol(&mut self) {
         *self = Self {
             output_width: self.output_width,
             output_height: self.output_height,
+            window_format: self.window_format,
             ..Self::default()
         };
     }
@@ -806,6 +832,35 @@ impl Compositor {
                 blit_color_region(surface.canvas_mut(), x, y, w, h, rgba);
             } else {
                 blit_region(surface.canvas_mut(), x, y, w, h, rgba);
+            }
+        }
+        self.record_dirty(surface_id, x, y, w, h);
+    }
+
+    /// Convert `source` of a decoded picture into a surface at `(x, y)`, like [`Self::apply_bitmap`] with its RGBA pixels.
+    pub(crate) fn apply_yuv420(
+        &mut self,
+        surface_id: u16,
+        (x, y): (u16, u16),
+        source: &ExclusiveRectangle,
+        picture: Yuv420View<'_>,
+    ) {
+        self.snapshot_committed();
+        let w = source.right.min(picture.width()).saturating_sub(source.left);
+        let h = source.bottom.min(picture.height()).saturating_sub(source.top);
+        if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+            let visible = ExclusiveRectangle {
+                left: source.left,
+                top: source.top,
+                right: source.left + w.min(surface.width.saturating_sub(x)),
+                bottom: source.top + h.min(surface.height.saturating_sub(y)),
+            };
+            let stride = usize::from(surface.width) * BYTES_PER_PIXEL;
+            let start = usize::from(y) * stride + usize::from(x) * BYTES_PER_PIXEL;
+            // MS-RDPEGFX 3.3.5.1: see `apply_bitmap`.
+            let keep_alpha = surface.has_alpha && surface.window.is_some();
+            if let Some(out) = surface.data.get_mut(start..) {
+                picture.region_to_rgba_rows(&visible, out, stride, keep_alpha);
             }
         }
         self.record_dirty(surface_id, x, y, w, h);
@@ -1287,7 +1342,7 @@ impl Compositor {
             && let Some(window) = surface.window
         {
             update.scroll_rows = Vec::new();
-            update.data = surface.window_pixels(window, &update.region);
+            update.data = surface.window_pixels(window, &update.region, update.format);
         }
         frame.truncate(kept);
 
@@ -1609,6 +1664,7 @@ impl Compositor {
                 region,
                 scroll_rows: rows,
                 data: Vec::new(),
+                format: self.window_format,
                 offer: Weak::new(),
             });
             return;
@@ -1617,7 +1673,7 @@ impl Compositor {
             self.release(len);
             return;
         };
-        let data = surface.window_pixels(window, &region);
+        let data = surface.window_pixels(window, &region, self.window_format);
         let mut update = WindowUpdate::new(
             window.window_id,
             window.target_width,
@@ -1625,6 +1681,7 @@ impl Compositor {
             region,
             data,
         );
+        update.format = self.window_format;
         if w == window.target_width && h == window.target_height && len >= 256 * 1024 {
             let (_, offer) = self
                 .scrolls
@@ -1800,6 +1857,38 @@ fn make_opaque(pixels: &mut [u8]) {
     }
 }
 
+fn make_opaque_bgra(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(BYTES_PER_PIXEL) {
+        // Reverse RGBA to ABGR, then move the alpha byte back to the end.
+        let rgba = u32::from_le_bytes(*pixel.first_chunk().expect("four-byte pixel"));
+        let bgra = rgba.swap_bytes().rotate_right(8) | 0xFF00_0000;
+        pixel.copy_from_slice(&bgra.to_le_bytes());
+    }
+}
+
+fn premultiply_bgra(pixels: &mut [u8]) {
+    // Most of a window with rounded corners or a shadow is opaque.
+    for run in pixels.chunks_mut(64 * BYTES_PER_PIXEL) {
+        // Whole pixels let the compiler vectorize the check.
+        let common = run.chunks_exact(BYTES_PER_PIXEL).fold(u32::MAX, |bits, pixel| {
+            bits & u32::from_le_bytes(*pixel.first_chunk().expect("four-byte pixel"))
+        });
+        if 0xFF00_0000 <= common {
+            make_opaque_bgra(run);
+            continue;
+        }
+        for pixel in run.chunks_exact_mut(BYTES_PER_PIXEL) {
+            let [r, g, b, a] = *pixel.first_chunk().expect("four-byte pixel");
+            // Rounded division by 255, as shifts so that the compiler can vectorize the loop.
+            let premultiply = |color: u8| {
+                let product = u16::from(color) * u16::from(a) + 128;
+                ((product + (product >> 8)) >> 8).to_le_bytes()[0]
+            };
+            pixel.copy_from_slice(&[premultiply(b), premultiply(g), premultiply(r), a]);
+        }
+    }
+}
+
 /// Copy a sub-rectangle out of an RGBA8888 canvas into a tightly-packed buffer.
 ///
 /// Rows that fall outside the source (short buffer, out-of-range rect) are padded
@@ -1807,6 +1896,11 @@ fn make_opaque(pixels: &mut [u8]) {
 /// `w`/`h` to the source surface, since the returned buffer is allocated at that
 /// size regardless of how much source actually exists.
 fn copy_region(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+    copy_region_rows(src, src_width, x, y, w, h, |_| {})
+}
+
+/// Like [`copy_region`], and passes each row to `finish_row` while it is still in the cache.
+fn copy_region_rows(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16, finish_row: fn(&mut [u8])) -> Vec<u8> {
     let src_stride = usize::from(src_width) * BYTES_PER_PIXEL;
     let row_bytes = usize::from(w) * BYTES_PER_PIXEL;
     let mut out = Vec::with_capacity(row_bytes * usize::from(h));
@@ -1819,6 +1913,8 @@ fn copy_region(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16) -> Ve
         } else {
             out.resize(out.len() + row_bytes, 0);
         }
+        let copied = out.len() - row_bytes;
+        finish_row(&mut out[copied..]);
     }
     out
 }
@@ -1829,9 +1925,21 @@ fn copy_region(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16) -> Ve
 fn copy_scaled_region(
     src: &[u8],
     stride_width: u16,
+    src_size: (u16, u16),
+    mapping: OutputMapping,
+    output_rect: &ExclusiveRectangle,
+) -> Vec<u8> {
+    copy_scaled_region_rows(src, stride_width, src_size, mapping, output_rect, |_| {})
+}
+
+/// Like [`copy_scaled_region`], and passes each row to `finish_row` while it is still in the cache.
+fn copy_scaled_region_rows(
+    src: &[u8],
+    stride_width: u16,
     (src_width, src_height): (u16, u16),
     mapping: OutputMapping,
     output_rect: &ExclusiveRectangle,
+    finish_row: fn(&mut [u8]),
 ) -> Vec<u8> {
     let width = output_rect.right.saturating_sub(output_rect.left);
     let height = output_rect.bottom.saturating_sub(output_rect.top);
@@ -1907,6 +2015,8 @@ fn copy_scaled_region(
                     .map(|&column| pixels.get(source_row_offset + column).copied().unwrap_or_default()),
             );
         }
+        let copied = out.len() - usize::from(width);
+        finish_row(out[copied..].as_flattened_mut());
     }
 
     out.into_flattened()

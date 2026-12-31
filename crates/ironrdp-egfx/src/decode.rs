@@ -272,31 +272,18 @@ impl Yuv420Frame {
 
     /// Converts like [`Yuv420Frame::region_to_rgba`], into `rgba` so that its allocation can serve the next picture.
     pub fn region_to_rgba_into(&self, region: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
-        let right = usize::from(region.right.min(self.width));
-        let bottom = usize::from(region.bottom.min(self.height));
-        let (left, top) = (usize::from(region.left), usize::from(region.top));
-        if !(left < right && top < bottom) {
-            rgba.clear();
-            return;
-        }
-        let width = right - left;
-        rgba.resize(width * (bottom - top) * 4, 0);
-        // Expand chroma once for each pair of rows, then convert three contiguous planes.
-        // An odd left edge starts on the second pixel sharing the first sample.
-        let offset = left % 2;
-        let span = width + offset;
-        let mut chroma = vec![0; span * 2];
-        let (cb, cr) = chroma.split_at_mut(span);
-        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(width * 4)) {
-            if row == top || row.is_multiple_of(2) {
-                let (Some(u), Some(v)) = (self.u_row(row / 2), self.v_row(row / 2)) else {
-                    break;
-                };
-                crate::avc444::repeat_chroma(cb, &u[left / 2..]);
-                crate::avc444::repeat_chroma(cr, &v[left / 2..]);
-            }
-            let line = row * self.luma_stride;
-            crate::avc444::convert_row(&self.y[line + left..line + right], &cb[offset..], &cr[offset..], out);
+        self.view().region_to_rgba_into(region, rgba);
+    }
+
+    /// Borrows the picture.
+    pub fn view(&self) -> Yuv420View<'_> {
+        Yuv420View {
+            y: &self.y,
+            luma_stride: self.luma_stride,
+            chroma: Chroma::Planar { u: &self.u, v: &self.v },
+            chroma_stride: self.chroma_stride,
+            width: self.width,
+            height: self.height,
         }
     }
 
@@ -309,6 +296,147 @@ impl Yuv420Frame {
 impl fmt::Debug for Yuv420Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Yuv420Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A YUV 4:2:0 picture that a decoder lends for as long as it is painted.
+///
+/// Unlike a [`Yuv420Frame`], it can have its U and V samples interleaved in one plane, as hardware decoders output them.
+#[derive(Clone, Copy)]
+pub struct Yuv420View<'a> {
+    /// INVARIANT: at least `luma_stride * height` bytes, and `width <= luma_stride`.
+    y: &'a [u8],
+    luma_stride: usize,
+    /// INVARIANT: each plane has at least `chroma_stride * height.div_ceil(2)` bytes, and its rows fit in `chroma_stride`.
+    chroma: Chroma<'a>,
+    chroma_stride: usize,
+    width: u16,
+    height: u16,
+}
+
+#[derive(Clone, Copy)]
+enum Chroma<'a> {
+    Planar {
+        u: &'a [u8],
+        v: &'a [u8],
+    },
+    /// U and V samples in turn.
+    Interleaved(&'a [u8]),
+}
+
+impl<'a> Yuv420View<'a> {
+    /// Borrows a luma plane, and a plane with a U and a V sample in turn (NV12).
+    ///
+    /// Fails when a stride is narrower than its plane or a plane is shorter than its rows.
+    pub fn interleaved(
+        width: u16,
+        height: u16,
+        y: &'a [u8],
+        luma_stride: usize,
+        uv: &'a [u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<Self> {
+        let fits = |plane: &[u8], row: usize, stride: usize, rows: u16| {
+            row <= stride
+                && stride
+                    .checked_mul(usize::from(rows))
+                    .is_some_and(|size| size <= plane.len())
+        };
+        if !(fits(y, usize::from(width), luma_stride, height)
+            && fits(
+                uv,
+                2 * usize::from(width.div_ceil(2)),
+                chroma_stride,
+                height.div_ceil(2),
+            ))
+        {
+            return Err(DecoderError::msg("YUV 4:2:0 plane smaller than its picture"));
+        }
+        Ok(Self {
+            y,
+            luma_stride,
+            chroma: Chroma::Interleaved(uv),
+            chroma_stride,
+            width,
+            height,
+        })
+    }
+
+    /// Picture width in pixels.
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Picture height in pixels.
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// Converts like [`Yuv420Frame::region_to_rgba_into`].
+    pub fn region_to_rgba_into(&self, region: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
+        let width = usize::from(region.right.min(self.width).saturating_sub(region.left));
+        let height = usize::from(region.bottom.min(self.height).saturating_sub(region.top));
+        rgba.resize(width * height * 4, 0);
+        self.region_to_rgba_rows(region, rgba, width * 4, false);
+    }
+
+    /// Converts `region`, clipped to the picture, to RGBA rows that start `stride` bytes apart in `out`.
+    ///
+    /// Bytes between the rows keep their value, and rows past the end of `out` are left out.
+    /// With `keep_alpha`, so do the alpha bytes, which are opaque otherwise.
+    pub(crate) fn region_to_rgba_rows(
+        &self,
+        region: &ExclusiveRectangle,
+        out: &mut [u8],
+        stride: usize,
+        keep_alpha: bool,
+    ) {
+        let convert_row = if keep_alpha {
+            crate::avc444::convert_row_colors
+        } else {
+            crate::avc444::convert_row
+        };
+        let right = usize::from(region.right.min(self.width));
+        let bottom = usize::from(region.bottom.min(self.height));
+        let (left, top) = (usize::from(region.left), usize::from(region.top));
+        if !(left < right && top < bottom) {
+            return;
+        }
+        let width = right - left;
+        // Expand chroma once for each pair of rows, then convert three contiguous planes.
+        // An odd left edge starts on the second pixel sharing the first sample.
+        let offset = left % 2;
+        let span = width + offset;
+        let mut chroma = vec![0; span * 2];
+        let (cb, cr) = chroma.split_at_mut(span);
+        for (row, out) in (top..bottom).zip(out.chunks_mut(stride)) {
+            let Some(out) = out.get_mut(..width * 4) else {
+                break;
+            };
+            if row == top || row.is_multiple_of(2) {
+                let line = row / 2 * self.chroma_stride;
+                match self.chroma {
+                    Chroma::Planar { u, v } => {
+                        crate::avc444::repeat_chroma(cb, &u[line + left / 2..]);
+                        crate::avc444::repeat_chroma(cr, &v[line + left / 2..]);
+                    }
+                    Chroma::Interleaved(uv) => {
+                        crate::avc444::repeat_interleaved_chroma(cb, cr, &uv[line + left / 2 * 2..]);
+                    }
+                }
+            }
+            let line = row * self.luma_stride;
+            convert_row(&self.y[line + left..line + right], &cb[offset..], &cr[offset..], out);
+        }
+    }
+}
+
+impl fmt::Debug for Yuv420View<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Yuv420View")
             .field("width", &self.width)
             .field("height", &self.height)
             .finish_non_exhaustive()
@@ -524,6 +652,23 @@ pub trait H264Decoder: Send {
     /// The default replaces `out` with [`H264Decoder::decode_yuv420`]'s picture.
     fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         *out = self.decode_yuv420(data)?;
+        Ok(())
+    }
+
+    /// Decodes like [`H264Decoder::decode_yuv420`], and lends the picture to `paint` before it returns.
+    ///
+    /// A decoder that overrides this can lend its own output, so nobody copies the parts of the picture that did not
+    /// change.
+    /// It must call `paint` once on success, and not at all on error.
+    /// The default decodes into `scratch` with [`H264Decoder::decode_yuv420_into`].
+    fn decode_yuv420_with(
+        &mut self,
+        data: &[u8],
+        scratch: &mut Yuv420Frame,
+        paint: &mut dyn FnMut(Yuv420View<'_>),
+    ) -> DecoderResult<()> {
+        self.decode_yuv420_into(data, scratch)?;
+        paint(scratch.view());
         Ok(())
     }
 

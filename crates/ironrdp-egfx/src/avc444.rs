@@ -403,6 +403,28 @@ pub(crate) fn convert_row(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Like [`convert_row`], but writes only the red, green and blue channels, and keeps the alpha in `out`.
+pub(crate) fn convert_row_colors(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+    const RUN: usize = 256;
+    let samples = y.chunks(RUN).zip(u.chunks(RUN)).zip(v.chunks(RUN));
+    for (out, ((y, u), v)) in out.chunks_mut(4 * RUN).zip(samples) {
+        // Most runs of a translucent window are opaque, and `convert_row` leaves those opaque in half the time.
+        let common = out.chunks_exact(4).fold(u32::MAX, |bits, pixel| {
+            bits & u32::from_le_bytes(*pixel.first_chunk().expect("four-byte pixel"))
+        });
+        if 0xFF00_0000 <= common {
+            convert_row(y, u, v, out);
+            continue;
+        }
+        for ((pixel, &luma), (&cb, &cr)) in out.chunks_exact_mut(4).zip(y).zip(u.iter().zip(v)) {
+            // Whole words let the compiler vectorize the merge.
+            let color = u32::from_le_bytes(yuv_to_rgba(luma, cb, cr)) & 0x00FF_FFFF;
+            let alpha = u32::from_le_bytes(*pixel.first_chunk().expect("four-byte pixel")) & 0xFF00_0000;
+            pixel.copy_from_slice(&(color | alpha).to_le_bytes());
+        }
+    }
+}
+
 fn filter_row(dest: &mut [u8], plane: &[u8], stride: usize) {
     let (row, below) = plane.split_at(stride);
     let samples = row.chunks_exact(2).zip(below.chunks_exact(2));
@@ -422,6 +444,21 @@ pub(crate) fn repeat_chroma(dest: &mut [u8], source: &[u8]) {
     }
     if let [pixel] = pairs.into_remainder() {
         *pixel = source[count];
+    }
+}
+
+/// Like [`repeat_chroma`] for both planes, from `source` with a U and a V sample in turn.
+pub(crate) fn repeat_interleaved_chroma(cb: &mut [u8], cr: &mut [u8], source: &[u8]) {
+    let planes = cb.chunks_exact_mut(2).zip(cr.chunks_exact_mut(2));
+    for ((cb, cr), sample) in planes.zip(source.chunks_exact(2)) {
+        cb.copy_from_slice(&(u16::from(sample[0]) * 0x0101).to_le_bytes());
+        cr.copy_from_slice(&(u16::from(sample[1]) * 0x0101).to_le_bytes());
+    }
+    if cb.len() % 2 == 1 {
+        // The last pixel is alone with its sample, which starts at the same index.
+        let last = cb.len() - 1;
+        cb[last] = source[last];
+        cr[last] = source[last + 1];
     }
 }
 

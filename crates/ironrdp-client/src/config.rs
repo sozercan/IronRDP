@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use ironrdp_cfg::PropertySetExt as _;
 pub use ironrdp_cfg::RemoteGuardMode;
 use ironrdp_connector::credssp::KdcResolution;
+use ironrdp_egfx::compositor::WindowPixelFormat;
 use ironrdp_propertyset::PropertySet;
 use ironrdp_rail::pdu::ExecutePdu;
 use url::Url;
@@ -173,6 +174,7 @@ pub struct Config {
     #[cfg(feature = "w365")]
     pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
     pub(crate) background_graphics: bool,
+    pub(crate) window_pixel_format: WindowPixelFormat,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -1352,6 +1354,7 @@ pub struct ConfigBuilder {
     direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
     background_graphics: bool,
+    window_pixel_format: WindowPixelFormat,
     #[cfg(feature = "parallel-graphics")]
     parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
@@ -2168,6 +2171,18 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_background_graphics(mut self, enabled: bool) -> Self {
         self.background_graphics = enabled;
+        self
+    }
+
+    /// Receive the pixels of RemoteApp windows ([`RdpOutputEvent::WindowSurfaceUpdates`]) in `format`.
+    ///
+    /// Each update names its format, because updates from other channels are always RGBA.
+    /// The default is [`WindowPixelFormat::Rgba`].
+    ///
+    /// [`RdpOutputEvent::WindowSurfaceUpdates`]: crate::rdp::RdpOutputEvent::WindowSurfaceUpdates
+    #[must_use]
+    pub fn with_window_pixel_format(mut self, format: WindowPixelFormat) -> Self {
+        self.window_pixel_format = format;
         self
     }
 
@@ -3744,6 +3759,7 @@ impl ConfigBuilder {
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
             background_graphics: self.background_graphics,
+            window_pixel_format: self.window_pixel_format,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
