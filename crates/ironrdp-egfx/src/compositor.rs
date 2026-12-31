@@ -251,9 +251,8 @@ struct Surface {
     window: Option<WindowMapping>,
     /// Where a surface that had the window before drew over this one, in window coordinates.
     ///
-    /// The window has the alpha of that surface there until this one paints all of it. This bounds
-    /// the parts, so it can cover more than they do.
-    foreign: Option<ExclusiveRectangle>,
+    /// The window has the alpha of that surface there until this one paints over it.
+    foreign: Vec<ExclusiveRectangle>,
     /// What the budget refused to paint of that window, from completed frames. The server does
     /// not send it again.
     missed: Option<ExclusiveRectangle>,
@@ -422,6 +421,15 @@ impl Surface {
             subtract(&mut picture.rects, rect);
         }
         self.pictures.retain(|picture| !picture.rects.is_empty());
+    }
+
+    /// Keeps the work for each paint bounded.
+    fn bound_foreign(&mut self) {
+        if MAX_PICTURE_RECTANGLES < self.foreign.len() {
+            let mut bounds = None;
+            self.foreign.drain(..).for_each(|rect| extend(&mut bounds, &rect));
+            self.foreign.extend(bounds);
+        }
     }
 
     /// Whether paints cut the pictures into more parts than are worth keeping.
@@ -607,10 +615,12 @@ impl Compositor {
         };
         // A picture keeps the alpha of the window, so that has to be the one of the surface. An opaque
         // surface can still get an alpha before the picture is delivered.
-        let has_other_alpha = surface.foreign.as_ref().is_some_and(|foreign| {
-            regions
+        let has_other_alpha = regions.iter().any(|region| {
+            let painted = window.target_rect(region);
+            surface
+                .foreign
                 .iter()
-                .any(|region| intersection(&window.target_rect(region), foreign).is_some())
+                .any(|foreign| intersection(&painted, foreign).is_some())
         });
         self.owners.get(&window.window_id) == Some(&surface_id)
             && !has_other_alpha
@@ -1040,7 +1050,7 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
-                foreign: None,
+                foreign: Vec::new(),
                 missed: None,
                 unrecorded: None,
                 pixel_format,
@@ -1178,7 +1188,7 @@ impl Compositor {
         self.scrolls.remove(&window_id);
         surface.mapping = None;
         surface.window = Some(window);
-        surface.foreign = None;
+        surface.foreign.clear();
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
         self.owners.insert(window_id, id);
@@ -1951,6 +1961,7 @@ impl Compositor {
                 rows = rows.div_ceil(2);
                 continue;
             }
+            self.note_window_paint(surface_id, window, &rect);
             self.materialize_window(&DirtyRegion { surface_id, rect }, window, None);
             missed.top += rows;
         }
@@ -2118,7 +2129,8 @@ impl Compositor {
             return;
         };
         if owner == surface_id {
-            surface.foreign.take_if(|foreign| covers(&painted, foreign));
+            subtract(&mut surface.foreign, &painted);
+            surface.bound_foreign();
             return;
         }
         // A surface that had the window before can still draw there, over a picture of the next one.
@@ -2130,7 +2142,9 @@ impl Compositor {
         // This paints for the owner, which can clear the mark, so the mark comes after it.
         self.settle_undelivered(owner);
         if let Some(surface) = self.surfaces.get_mut(&owner) {
-            extend(&mut surface.foreign, &painted);
+            subtract(&mut surface.foreign, &painted);
+            surface.foreign.push(painted);
+            surface.bound_foreign();
         }
     }
 

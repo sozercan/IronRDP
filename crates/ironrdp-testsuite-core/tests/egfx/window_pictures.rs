@@ -694,7 +694,7 @@ fn a_window_gets_pictures_again_once_it_paints_over_its_previous_surface() {
     };
     next.surface_id = 2;
     let next = GfxPdu::WireToSurface1(next);
-    let pictures = |late: &ExclusiveRectangle| {
+    let pictures = |late: &ExclusiveRectangle, then: &dyn Fn(&mut Session)| {
         let mut session = Session::new(true, PixelFormat::XRgb);
         session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 2,
@@ -703,14 +703,21 @@ fn a_window_gets_pictures_again_once_it_paints_over_its_previous_surface() {
             pixel_format: PixelFormat::ARgb,
         }));
         session.frame(&[GfxPdu::MapSurfaceToScaledWindow(remap.clone()), fill(late, 3)]);
+        then(&mut session);
         [(); 3].map(|()| {
             session.frame(core::slice::from_ref(&next));
             session.pictures
         })
     };
 
-    assert_eq!(pictures(&rect(20, 20, 90, 90)), [0, 1, 2]);
-    assert_eq!(pictures(&rect(20, 285, 90, 295)), [1, 2, 3], "it is elsewhere");
+    let inside = rect(20, 20, 90, 90);
+    let tiles = [rect(0, 0, 60, 100), rect(60, 0, 100, 100)].map(|tile| on_second_surface(fill(&tile, 9)));
+
+    assert_eq!(pictures(&inside, &|_| ()), [0, 1, 2]);
+    assert_eq!(pictures(&rect(20, 285, 90, 295), &|_| ()), [1, 2, 3], "it is elsewhere");
+    assert_eq!(pictures(&inside, &|session| session.frame(&tiles)), [1, 2, 3]);
+    assert_eq!(pictures(&inside, &|session| session.frame(&tiles[..1])), [0, 1, 2]);
+    assert_eq!(pictures(&inside, &Session::repaint), [1, 2, 3]);
 }
 
 // oracle: mutant queued pictures cost nothing
