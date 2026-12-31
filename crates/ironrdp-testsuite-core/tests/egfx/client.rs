@@ -2230,6 +2230,48 @@ fn retained_scroll_falls_back_after_same_frame_writes_and_remaps() {
     assert_eq!(updates.last().expect("repaint").data.len(), 256 * 256 * 4);
 }
 
+// oracle: capture Windows 11 on a slow connection replaces the surface of a window by one of half the
+// size, and still gives the mapped area in pixels of the target
+#[rstest]
+#[case::video((3278, 2089), (3328, 2112), (1639, 1045))]
+#[case::taskbar_edge((3426, 4), (3456, 64), (1713, 2))]
+#[case::no_padding((1280, 768), (1280, 768), (640, 384))]
+fn a_window_of_half_the_resolution_shows_its_mapped_area(
+    #[case] (mapped_width, mapped_height): (u32, u32),
+    #[case] target: (u16, u16),
+    #[case] shown: (u16, u16),
+) {
+    let mut client = setup_active_client_with_surface(None, 1, target.0 / 2, target.1 / 2);
+    map_and_settle(
+        &mut client,
+        GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+            surface_id: 1,
+            window_id: 7,
+            mapped_width,
+            mapped_height,
+            target_width: u32::from(target.0),
+            target_height: u32::from(target.1),
+        }),
+    );
+
+    let mut painted = |area| {
+        fill_frame(&mut client, 1, area);
+        let updates = client.drain_window_updates();
+        updates
+            .into_iter()
+            .map(|update| ((update.width, update.height), update.region))
+            .collect::<Vec<_>>()
+    };
+
+    let whole = rect(0, 0, target.0, target.1);
+    assert_eq!(painted(rect(0, 0, shown.0, shown.1)), [(target, whole)]);
+    // The last column and row of the area are the last of the window, and what is past it is not shown.
+    let corner = painted(rect(shown.0 - 1, shown.1 - 1, target.0 / 2, target.1 / 2));
+    assert_eq!((corner[0].1.right, corner[0].1.bottom), target);
+    assert!(target.0 - 3 <= corner[0].1.left);
+    assert!(painted(rect(shown.0, 0, target.0 / 2, target.1 / 2)).is_empty());
+}
+
 // oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/gdi/gfx.c (gdi_MapSurfaceToWindow refuses a mapped area larger than the surface)
 #[test]
 fn window_mapping_larger_than_the_surface_is_ignored() {
