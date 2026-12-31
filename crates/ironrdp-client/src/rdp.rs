@@ -3284,7 +3284,8 @@ fn build_connector(
         ));
     let graphics = {
         let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder)
-            .with_window_pixel_format(config.window_pixel_format);
+            .with_window_pixel_format(config.window_pixel_format)
+            .with_window_pictures(config.window_pictures);
         #[cfg(feature = "parallel-graphics")]
         if config.parallel_graphics_enabled() {
             egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));

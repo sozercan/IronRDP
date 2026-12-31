@@ -1,0 +1,631 @@
+//! AVC420 pictures that the client of a RemoteApp window paints itself, between everything else that draws there.
+
+use core::any::Any;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use ironrdp_core::encode_vec;
+use ironrdp_dvc::DvcProcessor as _;
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::compositor::{WindowPicture, WindowScrollSubscription, WindowUpdate};
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecoderError, DecoderResult, H264Decoder, SharedPicture, Yuv420Frame, Yuv420View,
+};
+use ironrdp_egfx::pdu::{
+    Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV81Flags, CapabilitySet, Codec1Type,
+    Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu, PixelFormat,
+    Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
+    Timestamp, WireToSurface1Pdu,
+};
+use ironrdp_graphics::zgfx::wrap_uncompressed;
+use ironrdp_pdu::geometry::ExclusiveRectangle;
+use proptest::prelude::*;
+
+const WIDTH: u16 = 520;
+const HEIGHT: u16 = 300;
+/// Pictures are padded to whole macroblocks.
+const PICTURE: (u16, u16) = (528, 304);
+const WINDOW_ID: u64 = 7;
+
+/// How often anything read the planes of a picture, which its client does not need.
+type Reads = Arc<AtomicUsize>;
+
+#[derive(Debug)]
+struct Picture {
+    frame: Yuv420Frame,
+    reads: Reads,
+}
+
+impl SharedPicture for Picture {
+    fn width(&self) -> u16 {
+        self.frame.width()
+    }
+
+    fn height(&self) -> u16 {
+        self.frame.height()
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.frame.allocated_bytes()
+    }
+
+    fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>)) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        read(self.frame.view());
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Returns a picture made from the first byte of the data.
+struct Decoder(Reads);
+
+impl H264Decoder for Decoder {
+    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+        Err(DecoderError::msg("only returns planes"))
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let seed = usize::from(*data.first().ok_or_else(|| DecoderError::msg("no picture"))?);
+        let (width, height) = (usize::from(PICTURE.0), usize::from(PICTURE.1));
+        let plane = |count: usize, step: usize| -> Vec<u8> {
+            (0..count)
+                .map(|index| ((index * step + index / width + seed * 29) % 253).to_le_bytes()[0])
+                .collect()
+        };
+        let chroma = width / 2 * (height / 2);
+        Yuv420Frame::new(
+            PICTURE.0,
+            PICTURE.1,
+            plane(width * height, 3),
+            width,
+            plane(chroma, 5),
+            plane(chroma, 7),
+            width / 2,
+        )
+    }
+
+    fn shares_pictures(&self) -> bool {
+        true
+    }
+
+    fn decode_shared(&mut self, data: &[u8]) -> DecoderResult<Arc<dyn SharedPicture>> {
+        Ok(Arc::new(Picture {
+            frame: self.decode_yuv420(data)?,
+            reads: Arc::clone(&self.0),
+        }))
+    }
+}
+
+struct Handler;
+impl GraphicsPipelineHandler for Handler {
+    fn wants_bitmaps(&self) -> bool {
+        false
+    }
+}
+
+fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// A client with one RemoteApp window, and the bitmap that its application keeps from the updates.
+struct Session {
+    client: GraphicsPipelineClient,
+    size: (u16, u16),
+    canvas: Vec<u8>,
+    scrolls: Option<WindowScrollSubscription>,
+    reads: Reads,
+    pictures: usize,
+}
+
+impl Session {
+    fn new(pictures: bool, pixel_format: PixelFormat) -> Self {
+        let reads = Reads::default();
+        let client = GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(Decoder(Arc::clone(&reads)))))
+            .with_window_pictures(pictures);
+        let mut session = Self {
+            client,
+            size: (0, 0),
+            canvas: Vec::new(),
+            scrolls: None,
+            reads,
+            pictures: 0,
+        };
+        session.open(pixel_format);
+        session
+    }
+
+    /// Creates the surface and maps it to the window.
+    fn open(&mut self, pixel_format: PixelFormat) {
+        let confirm = CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED,
+        });
+        self.send(&GfxPdu::CapabilitiesConfirm(confirm));
+        self.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format,
+        }));
+        self.frame(&[map(WIDTH, HEIGHT)]);
+    }
+
+    fn send(&mut self, pdu: &GfxPdu) {
+        self.client
+            .process(0, &wrap_uncompressed(&encode_vec(pdu).expect("the PDU encodes")))
+            .expect("the client processes the PDU");
+        for update in self.client.drain_window_updates() {
+            self.apply(&update);
+        }
+    }
+
+    fn frame(&mut self, commands: &[GfxPdu]) {
+        let timestamp = Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        };
+        self.send(&GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id: 1 }));
+        for command in commands {
+            self.send(command);
+        }
+        self.send(&GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }));
+    }
+
+    fn repaint(&mut self) {
+        assert!(self.client.repaint_window(WINDOW_ID));
+        for update in self.client.drain_window_updates() {
+            self.apply(&update);
+        }
+    }
+
+    fn apply(&mut self, update: &WindowUpdate) {
+        let stride = usize::from(update.width) * 4;
+        if self.size != (update.width, update.height) {
+            self.size = (update.width, update.height);
+            self.canvas = vec![0; stride * usize::from(update.height)];
+        }
+        let region = &update.region;
+        let row = |y: u16, left: u16| usize::from(y) * stride + usize::from(left) * 4;
+        let bytes = usize::from(region.right - region.left) * 4;
+        if let Some(picture) = &update.picture {
+            assert!(update.data.is_empty() && update.scroll_rows.is_empty());
+            self.pictures += 1;
+            self.paint(picture, region);
+        } else if !update.scroll_rows.is_empty() {
+            let old = self.canvas.clone();
+            for (y, &source) in (region.top..region.bottom).zip(&update.scroll_rows) {
+                let (to, from) = (row(y, region.left), row(source, region.left));
+                self.canvas[to..to + bytes].copy_from_slice(&old[from..from + bytes]);
+            }
+        } else {
+            for (y, pixels) in (region.top..region.bottom).zip(update.data.chunks_exact(bytes)) {
+                let to = row(y, region.left);
+                self.canvas[to..to + bytes].copy_from_slice(pixels);
+            }
+            if let Some(scrolls) = update.track_scrolls() {
+                self.scrolls = Some(scrolls);
+            }
+        }
+    }
+
+    /// Paints a picture as `WindowPicture` documents.
+    fn paint(&mut self, picture: &WindowPicture, bounds: &ExclusiveRectangle) {
+        let source = picture
+            .picture
+            .as_any()
+            .downcast_ref::<Picture>()
+            .expect("a picture of the decoder");
+        let rgba = source.frame.to_rgba();
+        let (width, height) = (usize::from(self.size.0), usize::from(self.size.1));
+        let mut painted = vec![false; width * height];
+        for region in &picture.regions {
+            assert!(bounds.left <= region.left && bounds.top <= region.top);
+            assert!(region.right <= bounds.right && region.bottom <= bounds.bottom);
+            for y in usize::from(region.top)..usize::from(region.bottom) {
+                for x in usize::from(region.left)..usize::from(region.right) {
+                    assert!(
+                        !core::mem::replace(&mut painted[y * width + x], true),
+                        "regions overlap"
+                    );
+                    let column = x * usize::from(picture.mapped.0) / width;
+                    let line = y * usize::from(picture.mapped.1) / height;
+                    let from = (line * usize::from(PICTURE.0) + column) * 4;
+                    let to = (y * width + x) * 4;
+                    self.canvas[to..to + 3].copy_from_slice(&rgba.data()[from..from + 3]);
+                    if picture.opaque {
+                        self.canvas[to + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wire(codec_id: Codec1Type, destination_rectangle: ExclusiveRectangle, bitmap_data: Vec<u8>) -> GfxPdu {
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle,
+        bitmap_data,
+    })
+}
+
+fn picture(seed: u8, regions: &[ExclusiveRectangle]) -> GfxPdu {
+    let quality = QuantQuality {
+        quantization_parameter: 22,
+        progressive: false,
+        quality: 100,
+    };
+    let stream = Avc420BitmapStream {
+        rectangles: regions.to_vec(),
+        quant_qual_vals: vec![quality; regions.len()],
+        data: &[seed],
+    };
+    wire(
+        Codec1Type::Avc420,
+        rect(0, 0, WIDTH, HEIGHT),
+        encode_vec(&stream).expect("the stream encodes"),
+    )
+}
+
+fn tile(area: &ExclusiveRectangle, seed: u8) -> GfxPdu {
+    let pixels = usize::from(area.right - area.left) * usize::from(area.bottom - area.top);
+    let data = (0..pixels * 4)
+        .map(|index| (index * 7 + usize::from(seed)).to_le_bytes()[0])
+        .collect();
+    wire(Codec1Type::Uncompressed, area.clone(), data)
+}
+
+/// MS-RDPEGFX 2.2.4.3: one run of `value` over the whole rectangle.
+fn alpha(area: &ExclusiveRectangle, value: u8) -> GfxPdu {
+    let pixels = u32::from(area.right - area.left) * u32::from(area.bottom - area.top);
+    let mut data = vec![0x4C, 0x41, 0x01, 0x00, value, 0xFF, 0xFF, 0xFF];
+    data.extend(pixels.to_le_bytes());
+    wire(Codec1Type::Alpha, area.clone(), data)
+}
+
+fn fill(area: &ExclusiveRectangle, value: u8) -> GfxPdu {
+    GfxPdu::SolidFill(SolidFillPdu {
+        surface_id: 1,
+        fill_pixel: Color {
+            b: value,
+            g: 20,
+            r: 200,
+            xa: 255,
+        },
+        rectangles: vec![area.clone()],
+    })
+}
+
+fn copy(source: &ExclusiveRectangle, to: (u16, u16)) -> GfxPdu {
+    GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+        source_surface_id: 1,
+        destination_surface_id: 1,
+        source_rectangle: source.clone(),
+        destination_points: vec![Point { x: to.0, y: to.1 }],
+    })
+}
+
+fn store(area: &ExclusiveRectangle) -> GfxPdu {
+    GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+        surface_id: 1,
+        cache_key: 1,
+        cache_slot: 1,
+        source_rectangle: area.clone(),
+    })
+}
+
+fn paste(to: (u16, u16)) -> GfxPdu {
+    GfxPdu::CacheToSurface(CacheToSurfacePdu {
+        cache_slot: 1,
+        surface_id: 1,
+        destination_points: vec![Point { x: to.0, y: to.1 }],
+    })
+}
+
+fn map(target_width: u16, target_height: u16) -> GfxPdu {
+    GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+        surface_id: 1,
+        window_id: WINDOW_ID,
+        mapped_width: u32::from(WIDTH - 6),
+        mapped_height: u32::from(HEIGHT - 4),
+        target_width: u32::from(target_width),
+        target_height: u32::from(target_height),
+    })
+}
+
+fn any_rect() -> impl Strategy<Value = ExclusiveRectangle> {
+    (0..WIDTH, 0..HEIGHT).prop_flat_map(|(left, top)| {
+        (left + 1..=WIDTH, top + 1..=HEIGHT).prop_map(move |(right, bottom)| rect(left, top, right, bottom))
+    })
+}
+
+/// Large enough to be worth a picture alone.
+fn large_rect() -> impl Strategy<Value = ExclusiveRectangle> {
+    (0..12u16, 0..12u16, 0..12u16, 0..12u16)
+        .prop_map(|(left, top, right, bottom)| rect(left, top, WIDTH - right, HEIGHT - bottom))
+}
+
+fn any_point() -> impl Strategy<Value = (u16, u16)> {
+    (0..WIDTH, 0..HEIGHT)
+}
+
+fn command() -> impl Strategy<Value = GfxPdu> {
+    let regions = (large_rect(), prop::collection::vec(any_rect(), 0..3)).prop_map(|(large, mut others)| {
+        others.push(large);
+        others
+    });
+    prop_oneof![
+        4 => (any::<u8>(), regions).prop_map(|(seed, regions)| picture(seed, &regions)),
+        2 => (any::<u8>(), prop::collection::vec(any_rect(), 1..4)).prop_map(|(seed, regions)| picture(seed, &regions)),
+        2 => (any_rect(), any::<u8>()).prop_map(|(area, seed)| tile(&area, seed)),
+        1 => (any_rect(), any::<u8>()).prop_map(|(area, value)| alpha(&area, value)),
+        1 => (any_rect(), any::<u8>()).prop_map(|(area, value)| fill(&area, value)),
+        2 => (any_rect(), any_point()).prop_map(|(area, to)| copy(&area, to)),
+        // The shape of a scroll, which can reach the client as a move of rows.
+        2 => (1u16..60, any::<bool>()).prop_map(|(rows, up)| {
+            let (from, to) = if up { (rows, 0) } else { (0, rows) };
+            copy(&rect(0, from, WIDTH - 6, from + HEIGHT - 4 - rows), (0, to))
+        }),
+        1 => any_rect().prop_map(|area| store(&area)),
+        1 => any_point().prop_map(paste),
+        1 => (0u16..9, 0u16..9).prop_map(|(width, height)| map(WIDTH + width, HEIGHT + height)),
+    ]
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Frame(Vec<GfxPdu>),
+    Repaint,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        9 => prop::collection::vec(command(), 1..5).prop_map(Step::Frame),
+        1 => Just(Step::Repaint),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// A client that paints pictures ends each frame with the pixels of one that receives them.
+    // oracle: property both windows show the same after every frame
+    #[test]
+    fn painting_pictures_shows_what_receiving_their_pixels_does(
+        steps in prop::collection::vec(step(), 1..8),
+        format in prop::sample::select(vec![PixelFormat::XRgb, PixelFormat::ARgb]),
+    ) {
+        let mut pixels = Session::new(false, format);
+        let mut pictures = Session::new(true, format);
+        for (index, step) in steps.iter().enumerate() {
+            for session in [&mut pixels, &mut pictures] {
+                match step {
+                    Step::Frame(commands) => session.frame(commands),
+                    Step::Repaint => session.repaint(),
+                }
+            }
+            prop_assert_eq!(pixels.size, pictures.size);
+            let wrong = pixels.canvas.chunks_exact(4).zip(pictures.canvas.chunks_exact(4)).position(|(a, b)| a != b);
+            let width = usize::from(pixels.size.0);
+            prop_assert_eq!(wrong.map(|at| (index, at % width, at / width)), None);
+        }
+        prop_assert_eq!(pixels.pictures, 0);
+    }
+}
+
+// oracle: mutant pictures are converted although nothing needs their pixels
+#[test]
+fn a_video_with_other_paints_around_and_over_it_is_never_converted() {
+    let mut session = Session::new(true, PixelFormat::ARgb);
+    for seed in 0..20 {
+        session.frame(&[
+            tile(&rect(0, 0, WIDTH, 8), seed),
+            picture(seed, &[rect(0, 8, 256, HEIGHT), rect(264, 8, WIDTH, HEIGHT)]),
+            tile(&rect(100, 250, 300, 270), seed),
+        ]);
+    }
+
+    assert_eq!(session.pictures, 20);
+    assert_eq!(session.reads.load(Ordering::Relaxed), 0);
+}
+
+// oracle: mutant a small picture costs a pass of the GPU
+#[test]
+fn a_small_picture_arrives_as_pixels() {
+    let mut session = Session::new(true, PixelFormat::XRgb);
+
+    session.frame(&[picture(3, &[rect(10, 10, 74, 74)])]);
+
+    // Naming the same few pixels again does not make it a large one.
+    session.frame(&[picture(4, &vec![rect(10, 10, 74, 74); 100])]);
+
+    assert_eq!(session.pictures, 0);
+    assert_eq!(session.reads.load(Ordering::Relaxed), 2);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.15 (the surface becomes visible on the output with what it shows)
+#[test]
+fn a_surface_that_moves_to_the_output_takes_its_pictures_along() {
+    let output = |pictures: bool| {
+        let mut session = Session::new(pictures, PixelFormat::XRgb);
+        session.send(&GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: u32::from(WIDTH),
+            height: u32::from(HEIGHT),
+            monitors: vec![],
+        }));
+        session.frame(&[picture(4, &[rect(0, 0, WIDTH, HEIGHT)])]);
+        let map = MapSurfaceToOutputPdu {
+            surface_id: 1,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        };
+        // The second picture never reaches the window.
+        session.frame(&[picture(9, &[rect(0, 0, WIDTH, 280)]), GfxPdu::MapSurfaceToOutput(map)]);
+        let updates = session.client.drain_output();
+        updates
+            .into_iter()
+            .map(|update| (update.region, update.data))
+            .collect::<Vec<_>>()
+    };
+
+    let expected = output(false);
+
+    assert!(!expected.is_empty());
+    assert_eq!(output(true), expected);
+}
+
+// oracle: mutant paints cut pictures into any number of parts
+#[test]
+fn many_small_paints_over_a_picture_convert_it_once() {
+    let play = |pictures: bool| {
+        let mut session = Session::new(pictures, PixelFormat::XRgb);
+        let everything = [rect(0, 0, WIDTH, HEIGHT)];
+        let dots: Vec<_> = (0..400u16)
+            .map(|index| {
+                let (x, y) = (index % 25 * 20 + 3, index / 25 * 18 + 5);
+                fill(&rect(x, y, x + 2, y + 2), index.to_le_bytes()[0])
+            })
+            .collect();
+        session.frame(&[picture(5, &everything)]);
+        session.frame(&dots);
+        // The client does not have this one yet when the paints cut it.
+        session.frame(&[vec![picture(6, &everything)], dots].concat());
+        session
+    };
+
+    let session = play(true);
+
+    assert_eq!(session.canvas, play(false).canvas);
+    assert_eq!(session.reads.load(Ordering::Relaxed), 2);
+}
+
+// oracle: mutant pictures in updates that the client did not take do not count
+#[test]
+fn a_client_that_falls_behind_holds_a_bounded_number_of_pictures() {
+    let mut session = Session::new(true, PixelFormat::XRgb);
+    let bytes = usize::from(PICTURE.0) * usize::from(PICTURE.1) * 3 / 2;
+
+    let mut waiting = Vec::new();
+    for round in 0..1500 {
+        if round == 700 {
+            // The channel starts over, and the client still holds its pictures.
+            session.client.close(0);
+            session.client.start(0).expect("the channel opens");
+            session.open(PixelFormat::XRgb);
+        }
+        for command in [
+            picture(1, &[rect(0, 0, WIDTH, HEIGHT)]),
+            GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+        ] {
+            session
+                .client
+                .process(0, &wrap_uncompressed(&encode_vec(&command).expect("the PDU encodes")))
+                .expect("the client processes the PDU");
+        }
+        let updates = session.client.drain_window_updates().into_iter();
+        waiting.extend(updates.filter_map(|update| update.picture));
+    }
+
+    assert!(waiting.len() * bytes <= 256 << 20, "{} pictures", waiting.len());
+    assert!(1000 < waiting.len(), "{} pictures", waiting.len());
+}
+
+// oracle: mutant pictures of a surface that lost its window are painted over the next one,
+// or a surface that still draws to its old window gets the wrong order or alpha
+#[test]
+fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
+    let everything = [rect(0, 0, WIDTH, HEIGHT)];
+    let part = [rect(20, 20, 90, 90)];
+    let GfxPdu::MapSurfaceToScaledWindow(mut remap) = map(WIDTH, HEIGHT) else {
+        unreachable!("the command maps a window");
+    };
+    remap.surface_id = 2;
+    let remap = GfxPdu::MapSurfaceToScaledWindow(remap);
+    let next = |seed, regions: &[ExclusiveRectangle]| {
+        let GfxPdu::WireToSurface1(mut next) = picture(seed, regions) else {
+            unreachable!("the command draws a picture");
+        };
+        next.surface_id = 2;
+        GfxPdu::WireToSurface1(next)
+    };
+    let old = |value| fill(&part[0], value);
+    let cases = [
+        vec![vec![picture(5, &everything), remap.clone()]],
+        vec![vec![
+            picture(5, &everything),
+            remap.clone(),
+            next(6, &everything),
+            old(3),
+        ]],
+        vec![vec![remap.clone(), old(3), next(6, &everything)]],
+        vec![vec![remap.clone(), next(6, &part), old(3)], vec![next(7, &everything)]],
+        vec![vec![remap.clone(), old(3)], vec![remap, next(7, &everything)]],
+    ];
+    for (case, frames) in cases.iter().enumerate() {
+        for format in [PixelFormat::XRgb, PixelFormat::ARgb] {
+            let play = |pictures: bool| {
+                let mut session = Session::new(pictures, PixelFormat::XRgb);
+                session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+                    surface_id: 2,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    pixel_format: format,
+                }));
+                for commands in frames {
+                    session.frame(commands);
+                }
+                session.canvas
+            };
+            assert!(play(true) == play(false), "case {case}, {format:?}");
+        }
+    }
+}
+
+// oracle: mutant queued pictures cost nothing
+#[test]
+fn a_backlog_of_pictures_ends_with_the_last_one() {
+    let play = |pictures: bool| {
+        let mut session = Session::new(pictures, PixelFormat::XRgb);
+        for seed in (0..=255u8).cycle().take(1000) {
+            for command in [
+                picture(seed, &[rect(0, 0, WIDTH, HEIGHT)]),
+                GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+            ] {
+                let bytes = wrap_uncompressed(&encode_vec(&command).expect("the PDU encodes"));
+                session.client.process(0, &bytes).expect("the client processes the PDU");
+            }
+        }
+        let mut queued = 0;
+        loop {
+            let updates = session.client.drain_window_updates();
+            if updates.is_empty() {
+                return (session.canvas, queued);
+            }
+            queued += updates.iter().filter(|update| update.picture.is_some()).count();
+            for update in updates {
+                session.apply(&update);
+            }
+        }
+    };
+
+    let (canvas, queued) = play(true);
+
+    assert_eq!(canvas, play(false).0);
+    let paint = usize::from(WIDTH) * usize::from(HEIGHT) * 4;
+    assert!(queued * paint <= 512 << 20, "{queued} pictures");
+}

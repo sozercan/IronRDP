@@ -619,6 +619,19 @@ impl GraphicsPipelineClient {
         self
     }
 
+    /// Deliver large H.264 pictures of RemoteApp windows as [`WindowUpdate::picture`].
+    ///
+    /// The decoder must share its pictures ([`H264Decoder::shares_pictures`]), and the handler must not want bitmaps
+    /// ([`GraphicsPipelineHandler::wants_bitmaps`]).
+    /// Otherwise, and by default, the client converts pictures itself and delivers their pixels.
+    ///
+    /// [`WindowUpdate::picture`]: crate::compositor::WindowUpdate::picture
+    #[must_use]
+    pub fn with_window_pictures(mut self, enabled: bool) -> Self {
+        self.compositor.set_window_pictures(enabled);
+        self
+    }
+
     /// Run RemoteFX Progressive tile decoding with `executor`.
     ///
     /// By default, tiles in a REGION are decoded in order on the calling thread.
@@ -1688,6 +1701,9 @@ impl GraphicsPipelineClient {
                 let key = self.decoder_key(surface_id);
                 let decoder = decoder_for(&mut self.h264_decoder, &mut self.surface_h264_decoders, key)
                     .ok_or_else(|| pdu_other_err!("no H.264 decoder for this surface"))?;
+                let for_client = decoder.shares_pictures()
+                    && !self.handler.wants_bitmaps()
+                    && self.compositor.takes_pictures(surface_id);
                 let mut painter = Avc420Painter {
                     surfaces: &self.surfaces,
                     compositor: &mut self.compositor,
@@ -1695,6 +1711,27 @@ impl GraphicsPipelineClient {
                     scratch: &mut self.rgba_scratch,
                 };
                 let mut result = None;
+                if for_client {
+                    self.yuv420_scratch[0] = picture;
+                    let shared = decoder
+                        .decode_shared(stream.data)
+                        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                    // A picture smaller than its destination is an error, which the painter reports.
+                    let fits = dest_rect.right - dest_rect.left <= shared.width()
+                        && dest_rect.bottom - dest_rect.top <= shared.height();
+                    if fits
+                        && painter
+                            .compositor
+                            .defer_picture(surface_id, &stream.rectangles, &shared)
+                    {
+                        return Ok(());
+                    }
+                    shared.read(&mut |view| {
+                        let source = Avc420Source::Yuv420(view);
+                        result = Some(painter.paint(surface_id, dest_rect, &stream.rectangles, source));
+                    });
+                    return result.unwrap_or_else(|| Err(pdu_other_err!("H.264 decoder lent no picture")));
+                }
                 decoder
                     .decode_yuv420_with(stream.data, &mut picture, &mut |view| {
                         let source = Avc420Source::Yuv420(view);

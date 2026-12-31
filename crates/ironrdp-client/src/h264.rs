@@ -8,7 +8,9 @@ use core::fmt;
 use core::time::Duration;
 use std::sync::{Arc, mpsc};
 
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, Yuv420View};
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecoderError, DecoderResult, H264Decoder, SharedPicture, Yuv420Frame, Yuv420View,
+};
 use tracing::warn;
 
 /// Longest time [`H264Decoder::wait_until_ready`] waits for a decoder started in the background.
@@ -136,6 +138,14 @@ impl H264Decoder for BackgroundDecoder {
         paint: &mut dyn FnMut(Yuv420View<'_>),
     ) -> DecoderResult<()> {
         self.ready()?.decode_yuv420_with(data, scratch, paint)
+    }
+
+    fn decode_shared(&mut self, data: &[u8]) -> DecoderResult<Arc<dyn SharedPicture>> {
+        self.ready()?.decode_shared(data)
+    }
+
+    fn shares_pictures(&self) -> bool {
+        matches!(&self.state, BackgroundState::Ready(decoder) if decoder.shares_pictures())
     }
 
     fn supports_yuv420(&self) -> bool {

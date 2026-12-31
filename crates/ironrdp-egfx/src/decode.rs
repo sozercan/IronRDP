@@ -18,7 +18,9 @@
 //!
 //! [1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/5f12c20e-2ea1-4ad1-a2a0-019ee3893731
 
+use core::any::Any;
 use core::fmt;
+use std::sync::Arc;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
@@ -550,6 +552,28 @@ impl From<Yuv420Frame> for DecodedPicture {
     }
 }
 
+/// A decoded picture that outlives its decode, so that whoever shows it can paint it later, such as on a GPU.
+pub trait SharedPicture: Any + Send + Sync + fmt::Debug {
+    /// Picture width in pixels.
+    fn width(&self) -> u16;
+
+    /// Picture height in pixels.
+    fn height(&self) -> u16;
+
+    /// The bytes that stay allocated for the picture, with any padding.
+    ///
+    /// The graphics pipeline holds back from sharing more pictures than fit in its budget.
+    fn allocated_bytes(&self) -> usize;
+
+    /// Lends the planes to `read` once.
+    ///
+    /// The graphics pipeline needs them when the server draws with pixels that only the picture has.
+    fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>));
+
+    /// The picture as its own type, for a client that knows its decoder.
+    fn as_any(&self) -> &dyn Any;
+}
+
 /// What [`H264Decoder::submit`] did with a picture.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -670,6 +694,23 @@ pub trait H264Decoder: Send {
         self.decode_yuv420_into(data, scratch)?;
         paint(scratch.view());
         Ok(())
+    }
+
+    /// Decodes like [`H264Decoder::decode_yuv420`], into a picture that outlives the call.
+    ///
+    /// The graphics pipeline keeps a few of them for each window, and the decoder must not reuse their memory
+    /// meanwhile.
+    /// Implementations must also return `true` from [`H264Decoder::shares_pictures`].
+    fn decode_shared(&mut self, data: &[u8]) -> DecoderResult<Arc<dyn SharedPicture>> {
+        let _ = data;
+        Err(DecoderError::msg("this decoder does not share its pictures"))
+    }
+
+    /// Whether [`H264Decoder::decode_shared`] is implemented.
+    ///
+    /// The graphics pipeline ignores this unless [`H264Decoder::supports_yuv420`] is `true` too.
+    fn shares_pictures(&self) -> bool {
+        false
     }
 
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
