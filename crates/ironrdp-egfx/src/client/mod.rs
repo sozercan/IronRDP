@@ -640,6 +640,18 @@ impl GraphicsPipelineClient {
         self
     }
 
+    /// Deliver the desktop as the window `window_id` ([`Self::drain_window_updates`]).
+    ///
+    /// The desktop then arrives in the format of windows, with row copies and pictures for a client that asked for
+    /// those, and always opaque. It has the size of the output. This lasts while a single surface covers all of the
+    /// output. Otherwise, and by default, the desktop arrives with [`Self::drain_output`], so a client has to paint
+    /// both, in order. No RemoteApp window can have the same ID.
+    #[must_use]
+    pub fn with_output_window(mut self, window_id: Option<u64>) -> Self {
+        self.compositor.set_output_window(window_id);
+        self
+    }
+
     /// Deliver large H.264 pictures of RemoteApp windows as [`WindowUpdate::picture`].
     ///
     /// The decoder must share its pictures ([`H264Decoder::shares_pictures`]), and the handler must not want bitmaps
