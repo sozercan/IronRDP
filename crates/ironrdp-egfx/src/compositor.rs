@@ -209,7 +209,9 @@ impl WindowUpdate {
     // Charge row copies and pictures as the equivalent paint to keep queued work bounded.
     fn charge(&self) -> usize {
         if let Some(picture) = &self.picture {
-            picture.regions.iter().map(area).sum::<usize>() * BYTES_PER_PIXEL
+            // A large picture can shrink to a few pixels, but the update stays.
+            let paint = picture.regions.iter().map(area).sum::<usize>() * BYTES_PER_PIXEL;
+            paint.max(size_of::<Self>() + picture.regions.len() * size_of::<ExclusiveRectangle>())
         } else if self.scroll_rows.is_empty() {
             self.data.len()
         } else {
@@ -1042,6 +1044,33 @@ impl Compositor {
         }
     }
 
+    /// Call this after a surface left a window, which can have pictures again once no other draws there.
+    fn unshare_window(&mut self, window_id: u64) {
+        let Some(&owner) = self.owners.get(&window_id) else {
+            return;
+        };
+        let Some(window) = self
+            .surfaces
+            .get(&owner)
+            .filter(|surface| surface.window_shared)
+            .and_then(|surface| surface.window)
+        else {
+            return;
+        };
+        if self
+            .surfaces
+            .iter()
+            .any(|(id, surface)| *id != owner && surface.window.is_some_and(|other| other.window_id == window_id))
+        {
+            return;
+        }
+        if let Some(surface) = self.surfaces.get_mut(&owner) {
+            surface.window_shared = false;
+        }
+        // The window can still show what the other surface drew.
+        self.record_dirty(owner, 0, 0, window.mapped_width, window.mapped_height);
+    }
+
     // A remap or a missed update invalidates the consumer's previous bitmap.
     fn forget_scrolls(&mut self, id: u16) {
         if let Some(mapping) = self.surfaces.get(&id).and_then(|s| s.window)
@@ -1062,6 +1091,9 @@ impl Compositor {
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
+            if let Some(window) = surface.window {
+                self.unshare_window(window.window_id);
+            }
         }
     }
 
@@ -1101,11 +1133,14 @@ impl Compositor {
             return;
         };
         surface.mapping = Some(mapping);
-        surface.window = None;
+        let previous = surface.window.take();
         surface.missed = None;
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
+        if let Some(previous) = previous {
+            self.unshare_window(previous.window_id);
+        }
     }
 
     /// Handle `MapSurfaceToWindow` and `MapSurfaceToScaledWindow`: present the surface's
@@ -1155,13 +1190,18 @@ impl Compositor {
         }
         self.scrolls.remove(&window_id);
         surface.mapping = None;
-        surface.window = Some(window);
+        let previous = surface.window.replace(window);
         surface.window_shared = false;
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
         self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
+        if let Some(previous) = previous
+            && previous.window_id != window_id
+        {
+            self.unshare_window(previous.window_id);
+        }
     }
 
     /// Write a decoded RGBA8888 bitmap into a surface sub-rectangle (the output of
@@ -2101,7 +2141,9 @@ impl Compositor {
             && let Some(&owner) = self.owners.get(&window.window_id)
             && owner != surface_id
         {
-            if let Some(surface) = self.surfaces.get_mut(&owner) {
+            if self.window_pictures
+                && let Some(surface) = self.surfaces.get_mut(&owner)
+            {
                 surface.window_shared = true;
             }
             self.settle_undelivered(owner);
@@ -3707,6 +3749,26 @@ mod tests {
         assert!(top.chunks_exact(4).all(|pixel| pixel == [0x80, 0x80, 0x80, 0xFF]));
         assert!(bottom.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
         assert!(c.takes_pictures(1, &part));
+    }
+
+    // oracle: mutant a queue of pictures for a tiny window is free
+    #[test]
+    fn a_picture_that_shrinks_to_a_pixel_still_costs_its_update() {
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        c.create_surface(1, 512, 512, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (512, 512), (1, 1));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let before = c.allocated_bytes;
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray);
+
+        assert!(c.defer_picture(1, &[rect(0, 0, 512, 512)], &picture));
+        c.end_frame();
+
+        assert!(before + size_of::<WindowUpdate>() < c.allocated_bytes);
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, before);
     }
 
     // oracle: mutant retrying only the whole window, which never fits

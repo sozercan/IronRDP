@@ -13,9 +13,9 @@ use ironrdp_egfx::decode::{
 };
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV81Flags, CapabilitySet, Codec1Type,
-    Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu, PixelFormat,
-    Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
-    Timestamp, WireToSurface1Pdu,
+    Color, CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu,
+    PixelFormat, Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu,
+    SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
 };
 use ironrdp_graphics::zgfx::wrap_uncompressed;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -145,6 +145,8 @@ struct Session {
     scrolls: Option<WindowScrollSubscription>,
     reads: Reads,
     pictures: usize,
+    /// The window to apply updates to, if there are others.
+    only: Option<u64>,
 }
 
 impl Session {
@@ -163,6 +165,7 @@ impl Session {
             scrolls: None,
             reads,
             pictures: 0,
+            only: None,
         };
         session.open(pixel_format);
         session
@@ -214,6 +217,9 @@ impl Session {
     }
 
     fn apply(&mut self, update: &WindowUpdate) {
+        if self.only.is_some_and(|only| only != update.window_id) {
+            return;
+        }
         let stride = usize::from(update.width) * 4;
         if self.size != (update.width, update.height) {
             self.size = (update.width, update.height);
@@ -634,6 +640,63 @@ fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
             };
             assert!(play(true) == play(false), "case {case}, {format:?}");
         }
+    }
+}
+
+// oracle: mutant a window gets pixels forever after a paint from its previous surface
+#[test]
+fn a_window_gets_pictures_again_once_its_previous_surface_is_gone() {
+    let everything = rect(0, 0, WIDTH, HEIGHT);
+    let elsewhere = MapSurfaceToOutputPdu {
+        surface_id: 1,
+        output_origin_x: 0,
+        output_origin_y: 0,
+    };
+    let mut other_window = map(WIDTH, HEIGHT);
+    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut other_window {
+        map.window_id = WINDOW_ID + 1;
+    }
+    let GfxPdu::MapSurfaceToScaledWindow(mut remap) = map(WIDTH, HEIGHT) else {
+        unreachable!("the command maps a window");
+    };
+    remap.surface_id = 2;
+    let GfxPdu::WireToSurface1(mut next) = picture(7, &[rect(0, 0, WIDTH, 280)]) else {
+        unreachable!("the command draws a picture");
+    };
+    next.surface_id = 2;
+    let next = &[GfxPdu::WireToSurface1(next)][..];
+    let play = |commands: &[&[GfxPdu]]| {
+        let mut session = Session::new(true, PixelFormat::XRgb);
+        session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 2,
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format: PixelFormat::ARgb,
+        }));
+        session.frame(&[GfxPdu::MapSurfaceToScaledWindow(remap.clone())]);
+        for commands in commands {
+            session.frame(commands);
+        }
+        session
+    };
+    let clean = play(&[next]);
+    let late = &[fill(&everything, 3)][..];
+
+    let shared = play(&[late, next]);
+    assert_eq!(shared.pictures, 0, "the previous surface can still draw there");
+
+    for leave in [
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        GfxPdu::MapSurfaceToOutput(elsewhere),
+        other_window,
+    ] {
+        let mut session = play(&[late]);
+        // The updates of the other window would replace the canvas of this one.
+        session.only = Some(WINDOW_ID);
+        session.frame(&[leave]);
+        session.frame(next);
+        assert_eq!(session.pictures, 1);
+        assert!(session.canvas == clean.canvas);
     }
 }
 
