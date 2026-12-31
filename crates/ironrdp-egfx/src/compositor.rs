@@ -125,7 +125,8 @@ pub struct WindowPicture {
     /// The width and height of the picture's top-left part that fills the window, sampled at the nearest neighbor:
     /// column `x` of the window shows column `x * mapped.0 / width` of the picture, rounded down, and rows alike.
     pub mapped: (u16, u16),
-    /// Whether the painted pixels are opaque. Otherwise they keep the alpha that the window has there.
+    /// Whether the painted pixels are opaque. Otherwise they keep the alpha that the window has there,
+    /// which a client with premultiplied pixels ([`WindowUpdate::format`]) multiplies the new colors by.
     pub opaque: bool,
 }
 
@@ -160,7 +161,7 @@ pub struct WindowUpdate {
     pub region: ExclusiveRectangle,
     /// Pixels for `region`, row-major. Empty for a row copy.
     pub data: Vec<u8>,
-    /// The format of `data`.
+    /// The format of `data`, and of the bitmap that `picture` is painted into.
     pub format: WindowPixelFormat,
     /// What to paint instead of `data`, for a client that asked for pictures. `region` then bounds what changes.
     pub picture: Option<WindowPicture>,
@@ -248,9 +249,11 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
-    /// Whether a surface that had the window before drew there since this one was mapped. Its paints
-    /// and pictures of this one could then need an order, and an alpha, that pictures do not keep.
-    window_shared: bool,
+    /// Where a surface that had the window before drew over this one, in window coordinates.
+    ///
+    /// The window has the alpha of that surface there until this one paints all of it. This bounds
+    /// the parts, so it can cover more than they do.
+    foreign: Option<ExclusiveRectangle>,
     /// What the budget refused to paint of that window, from completed frames. The server does
     /// not send it again.
     missed: Option<ExclusiveRectangle>,
@@ -590,16 +593,29 @@ impl Compositor {
 
     /// Whether [`Self::defer_picture`] can take a picture for these regions of a surface.
     pub(crate) fn takes_pictures(&self, surface_id: u16, regions: &[ExclusiveRectangle]) -> bool {
-        self.window_pictures
-            && regions.len() <= MAX_PICTURE_RECTANGLES
-            && MIN_PICTURE_PIXELS <= regions.iter().map(area).fold(0, usize::saturating_add)
-            && self
-                .surfaces
-                .get(&surface_id)
-                // A window that waits for a repaint can lack the alpha that a picture is to keep.
-                .filter(|surface| !surface.window_shared && surface.missed.is_none() && surface.unrecorded.is_none())
-                .and_then(|surface| surface.window)
-                .is_some_and(|window| self.owners.get(&window.window_id) == Some(&surface_id))
+        if !self.window_pictures
+            || MAX_PICTURE_RECTANGLES < regions.len()
+            || regions.iter().map(area).fold(0, usize::saturating_add) < MIN_PICTURE_PIXELS
+        {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return false;
+        };
+        let Some(window) = surface.window else {
+            return false;
+        };
+        // A picture keeps the alpha of the window, so that has to be the one of the surface. An opaque
+        // surface can still get an alpha before the picture is delivered.
+        let has_other_alpha = surface.foreign.as_ref().is_some_and(|foreign| {
+            regions
+                .iter()
+                .any(|region| intersection(&window.target_rect(region), foreign).is_some())
+        });
+        self.owners.get(&window.window_id) == Some(&surface_id)
+            && !has_other_alpha
+            && surface.missed.is_none()
+            && surface.unrecorded.is_none()
     }
 
     /// Keep `regions` of a picture for the client to paint, in place of converting them.
@@ -773,8 +789,10 @@ impl Compositor {
         // The budget refused a paint of this frame, which can have the alpha that a picture is to keep.
         let missed = surface.missed.is_some();
         let mut updates = Vec::new();
+        let mut refused = None;
         for deferred in surface.pictures.iter_mut().filter(|picture| !picture.delivered) {
             deferred.delivered = true;
+            deferred.rects.iter().for_each(|rect| extend(&mut refused, rect));
             let mut bounds = None;
             let regions: Vec<_> = deferred
                 .rects
@@ -812,7 +830,9 @@ impl Compositor {
         if let Some(surface) = self.surfaces.get_mut(&id) {
             surface.settle_all();
             let mapped = whole(window.mapped_width, window.mapped_height);
-            extend(&mut surface.missed, &mapped);
+            if let Some(rect) = refused.and_then(|refused| intersection(&refused, &mapped)) {
+                extend(&mut surface.missed, &rect);
+            }
         }
     }
 
@@ -1020,7 +1040,7 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
-                window_shared: false,
+                foreign: None,
                 missed: None,
                 unrecorded: None,
                 pixel_format,
@@ -1044,33 +1064,6 @@ impl Compositor {
         }
     }
 
-    /// Call this after a surface left a window, which can have pictures again once no other draws there.
-    fn unshare_window(&mut self, window_id: u64) {
-        let Some(&owner) = self.owners.get(&window_id) else {
-            return;
-        };
-        let Some(window) = self
-            .surfaces
-            .get(&owner)
-            .filter(|surface| surface.window_shared)
-            .and_then(|surface| surface.window)
-        else {
-            return;
-        };
-        if self
-            .surfaces
-            .iter()
-            .any(|(id, surface)| *id != owner && surface.window.is_some_and(|other| other.window_id == window_id))
-        {
-            return;
-        }
-        if let Some(surface) = self.surfaces.get_mut(&owner) {
-            surface.window_shared = false;
-        }
-        // The window can still show what the other surface drew.
-        self.record_dirty(owner, 0, 0, window.mapped_width, window.mapped_height);
-    }
-
     // A remap or a missed update invalidates the consumer's previous bitmap.
     fn forget_scrolls(&mut self, id: u16) {
         if let Some(mapping) = self.surfaces.get(&id).and_then(|s| s.window)
@@ -1091,9 +1084,6 @@ impl Compositor {
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
-            if let Some(window) = surface.window {
-                self.unshare_window(window.window_id);
-            }
         }
     }
 
@@ -1133,14 +1123,11 @@ impl Compositor {
             return;
         };
         surface.mapping = Some(mapping);
-        let previous = surface.window.take();
+        surface.window = None;
         surface.missed = None;
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
-        if let Some(previous) = previous {
-            self.unshare_window(previous.window_id);
-        }
     }
 
     /// Handle `MapSurfaceToWindow` and `MapSurfaceToScaledWindow`: present the surface's
@@ -1190,18 +1177,13 @@ impl Compositor {
         }
         self.scrolls.remove(&window_id);
         surface.mapping = None;
-        let previous = surface.window.replace(window);
-        surface.window_shared = false;
+        surface.window = Some(window);
+        surface.foreign = None;
         // The window is painted as a whole, and never late from the surface that it had before.
         surface.missed = None;
         self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
-        if let Some(previous) = previous
-            && previous.window_id != window_id
-        {
-            self.unshare_window(previous.window_id);
-        }
     }
 
     /// Write a decoded RGBA8888 bitmap into a surface sub-rectangle (the output of
@@ -2126,6 +2108,29 @@ impl Compositor {
         self.ready_windows.push(update);
     }
 
+    /// Keeps [`Surface::foreign`] for a paint of `source`, before it is recorded.
+    fn note_window_paint(&mut self, surface_id: u16, window: WindowMapping, source: &ExclusiveRectangle) {
+        let Some(&owner) = self.owners.get(&window.window_id) else {
+            return;
+        };
+        let painted = window.target_rect(source);
+        let Some(surface) = self.surfaces.get_mut(&owner) else {
+            return;
+        };
+        if owner == surface_id {
+            surface.foreign.take_if(|foreign| covers(&painted, foreign));
+            return;
+        }
+        // A surface that had the window before can still draw there, over a picture of the next one.
+        let target = |window: WindowMapping| (window.target_width, window.target_height);
+        let painted = match surface.window {
+            Some(own) if target(own) != target(window) => whole(own.target_width, own.target_height),
+            _ => painted,
+        };
+        extend(&mut surface.foreign, &painted);
+        self.settle_undelivered(owner);
+    }
+
     /// Record that a surface-space rectangle changed, for materialization at
     /// `EndFrame`.
     ///
@@ -2136,17 +2141,19 @@ impl Compositor {
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
-        // A surface that had the window before can still draw there, over a picture of the next one.
-        if let Some(window) = surface.window
-            && let Some(&owner) = self.owners.get(&window.window_id)
-            && owner != surface_id
+        if self.window_pictures
+            && let Some(window) = surface.window
         {
-            if self.window_pictures
-                && let Some(surface) = self.surfaces.get_mut(&owner)
-            {
-                surface.window_shared = true;
-            }
-            self.settle_undelivered(owner);
+            self.note_window_paint(
+                surface_id,
+                window,
+                &ExclusiveRectangle {
+                    left: sx,
+                    top: sy,
+                    right: sx.saturating_add(sw),
+                    bottom: sy.saturating_add(sh),
+                },
+            );
         }
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;

@@ -12,7 +12,7 @@ use ironrdp_egfx::decode::{
     DecodedFrame, DecoderError, DecoderResult, H264Decoder, SharedPicture, Yuv420Frame, Yuv420View,
 };
 use ironrdp_egfx::pdu::{
-    Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV81Flags, CapabilitySet, Codec1Type,
+    Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV104Flags, CapabilitySet, Codec1Type,
     Color, CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu,
     PixelFormat, Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu,
     SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
@@ -145,8 +145,6 @@ struct Session {
     scrolls: Option<WindowScrollSubscription>,
     reads: Reads,
     pictures: usize,
-    /// The window to apply updates to, if there are others.
-    only: Option<u64>,
 }
 
 impl Session {
@@ -165,7 +163,6 @@ impl Session {
             scrolls: None,
             reads,
             pictures: 0,
-            only: None,
         };
         session.open(pixel_format);
         session
@@ -173,8 +170,8 @@ impl Session {
 
     /// Creates the surface and maps it to the window.
     fn open(&mut self, pixel_format: PixelFormat) {
-        let confirm = CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
-            flags: CapabilitiesV81Flags::AVC420_ENABLED,
+        let confirm = CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_5 {
+            flags: CapabilitiesV104Flags::empty(),
         });
         self.send(&GfxPdu::CapabilitiesConfirm(confirm));
         self.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
@@ -217,9 +214,6 @@ impl Session {
     }
 
     fn apply(&mut self, update: &WindowUpdate) {
-        if self.only.is_some_and(|only| only != update.window_id) {
-            return;
-        }
         let stride = usize::from(update.width) * 4;
         if self.size != (update.width, update.height) {
             self.size = (update.width, update.height);
@@ -415,6 +409,20 @@ fn command() -> impl Strategy<Value = GfxPdu> {
     ]
 }
 
+/// The same command for the second surface, which can take the window over.
+fn on_second_surface(mut command: GfxPdu) -> GfxPdu {
+    match &mut command {
+        GfxPdu::WireToSurface1(pdu) => pdu.surface_id = 2,
+        GfxPdu::SolidFill(pdu) => pdu.surface_id = 2,
+        GfxPdu::SurfaceToSurface(pdu) => pdu.destination_surface_id = 2,
+        GfxPdu::SurfaceToCache(pdu) => pdu.surface_id = 2,
+        GfxPdu::CacheToSurface(pdu) => pdu.surface_id = 2,
+        GfxPdu::MapSurfaceToScaledWindow(pdu) => pdu.surface_id = 2,
+        _ => unreachable!("not a command of this test"),
+    }
+    command
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Frame(Vec<GfxPdu>),
@@ -423,7 +431,15 @@ enum Step {
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        9 => prop::collection::vec(command(), 1..5).prop_map(Step::Frame),
+        6 => prop::collection::vec(command(), 1..5).prop_map(Step::Frame),
+        3 => prop::collection::vec((command(), any::<bool>()), 1..5).prop_map(|commands| {
+            Step::Frame(
+                commands
+                    .into_iter()
+                    .map(|(command, second)| if second { on_second_surface(command) } else { command })
+                    .collect(),
+            )
+        }),
         1 => Just(Step::Repaint),
     ]
 }
@@ -437,9 +453,18 @@ proptest! {
     fn painting_pictures_shows_what_receiving_their_pixels_does(
         steps in prop::collection::vec(step(), 1..8),
         format in prop::sample::select(vec![PixelFormat::XRgb, PixelFormat::ARgb]),
+        second_format in prop::sample::select(vec![PixelFormat::XRgb, PixelFormat::ARgb]),
     ) {
         let mut pixels = Session::new(false, format);
         let mut pictures = Session::new(true, format);
+        for session in [&mut pixels, &mut pictures] {
+            session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id: 2,
+                width: WIDTH,
+                height: HEIGHT,
+                pixel_format: second_format,
+            }));
+        }
         for (index, step) in steps.iter().enumerate() {
             for session in [&mut pixels, &mut pictures] {
                 match step {
@@ -598,6 +623,8 @@ fn a_picture_that_returns_counts_once() {
 fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
     let everything = [rect(0, 0, WIDTH, HEIGHT)];
     let part = [rect(20, 20, 90, 90)];
+    let below = [rect(0, 30, WIDTH, HEIGHT)];
+    let delete = GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 });
     let GfxPdu::MapSurfaceToScaledWindow(mut remap) = map(WIDTH, HEIGHT) else {
         unreachable!("the command maps a window");
     };
@@ -621,7 +648,15 @@ fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
         ]],
         vec![vec![remap.clone(), old(3), next(6, &everything)]],
         vec![vec![remap.clone(), next(6, &part), old(3)], vec![next(7, &everything)]],
-        vec![vec![remap.clone(), old(3)], vec![remap, next(7, &everything)]],
+        vec![vec![remap.clone(), old(3)], vec![remap.clone(), next(7, &everything)]],
+        // The window keeps what a surface drew there until the next one paints over it.
+        vec![vec![remap.clone(), old(3)], vec![delete.clone()]],
+        vec![vec![remap.clone(), old(3)], vec![delete.clone(), next(7, &below)]],
+        vec![
+            vec![remap, old(3)],
+            vec![delete, next(7, &everything)],
+            vec![next(8, &everything)],
+        ],
     ];
     for (case, frames) in cases.iter().enumerate() {
         for format in [PixelFormat::XRgb, PixelFormat::ARgb] {
@@ -645,17 +680,7 @@ fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
 
 // oracle: mutant a window gets pixels forever after a paint from its previous surface
 #[test]
-fn a_window_gets_pictures_again_once_its_previous_surface_is_gone() {
-    let everything = rect(0, 0, WIDTH, HEIGHT);
-    let elsewhere = MapSurfaceToOutputPdu {
-        surface_id: 1,
-        output_origin_x: 0,
-        output_origin_y: 0,
-    };
-    let mut other_window = map(WIDTH, HEIGHT);
-    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut other_window {
-        map.window_id = WINDOW_ID + 1;
-    }
+fn a_window_gets_pictures_again_once_it_paints_over_its_previous_surface() {
     let GfxPdu::MapSurfaceToScaledWindow(mut remap) = map(WIDTH, HEIGHT) else {
         unreachable!("the command maps a window");
     };
@@ -664,8 +689,8 @@ fn a_window_gets_pictures_again_once_its_previous_surface_is_gone() {
         unreachable!("the command draws a picture");
     };
     next.surface_id = 2;
-    let next = &[GfxPdu::WireToSurface1(next)][..];
-    let play = |commands: &[&[GfxPdu]]| {
+    let next = GfxPdu::WireToSurface1(next);
+    let pictures = |late: &ExclusiveRectangle| {
         let mut session = Session::new(true, PixelFormat::XRgb);
         session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 2,
@@ -673,31 +698,15 @@ fn a_window_gets_pictures_again_once_its_previous_surface_is_gone() {
             height: HEIGHT,
             pixel_format: PixelFormat::ARgb,
         }));
-        session.frame(&[GfxPdu::MapSurfaceToScaledWindow(remap.clone())]);
-        for commands in commands {
-            session.frame(commands);
-        }
-        session
+        session.frame(&[GfxPdu::MapSurfaceToScaledWindow(remap.clone()), fill(late, 3)]);
+        [(); 3].map(|()| {
+            session.frame(core::slice::from_ref(&next));
+            session.pictures
+        })
     };
-    let clean = play(&[next]);
-    let late = &[fill(&everything, 3)][..];
 
-    let shared = play(&[late, next]);
-    assert_eq!(shared.pictures, 0, "the previous surface can still draw there");
-
-    for leave in [
-        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
-        GfxPdu::MapSurfaceToOutput(elsewhere),
-        other_window,
-    ] {
-        let mut session = play(&[late]);
-        // The updates of the other window would replace the canvas of this one.
-        session.only = Some(WINDOW_ID);
-        session.frame(&[leave]);
-        session.frame(next);
-        assert_eq!(session.pictures, 1);
-        assert!(session.canvas == clean.canvas);
-    }
+    assert_eq!(pictures(&rect(20, 20, 90, 90)), [0, 1, 2]);
+    assert_eq!(pictures(&rect(20, 285, 90, 295)), [1, 2, 3], "it is elsewhere");
 }
 
 // oracle: mutant queued pictures cost nothing
