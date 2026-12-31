@@ -1645,6 +1645,14 @@ impl RdpClient {
         self
     }
 
+    /// The window that stands for the desktop, unless something needs the desktop in the session image: whole
+    /// snapshots of it, or a pointer that is drawn into it.
+    fn output_window(&self) -> Option<u64> {
+        self.config
+            .output_window
+            .filter(|_| self.desktop_update_enabled && !self.config.connector.pointer_software_rendering)
+    }
+
     /// Reports typed server error information before attempting to queue its legacy [`RdpOutputEvent::Terminated`].
     ///
     /// The handler runs synchronously on the client task and must not block.
@@ -1660,6 +1668,7 @@ impl RdpClient {
     }
 
     pub async fn run(mut self) {
+        self.config.output_window = self.output_window();
         if *self.close_receiver.borrow_and_update() {
             self.emit_user_initiated_termination();
             return;
@@ -3286,12 +3295,7 @@ fn build_connector(
         let mut egfx = GraphicsPipelineClient::new(Box::new(EgfxHandler), h264_decoder)
             .with_window_pixel_format(config.window_pixel_format)
             .with_window_pictures(config.window_pictures)
-            // A pointer drawn in software needs the desktop in the session image.
-            .with_output_window(
-                config
-                    .output_window
-                    .filter(|_| !config.connector.pointer_software_rendering),
-            );
+            .with_output_window(config.output_window);
         #[cfg(feature = "parallel-graphics")]
         if config.parallel_graphics_enabled() {
             egfx = egfx.with_progressive_tile_executor(Box::new(crate::progressive::TileWorkers));
@@ -10014,6 +10018,33 @@ mod tests {
             expected_name.len()
         );
         assert_eq!(&wire[28..], expected_name);
+    }
+
+    // oracle: mutant snapshots of the desktop, or a pointer drawn into it, miss what arrives as a window
+    #[test]
+    fn the_desktop_is_a_window_only_for_clients_that_take_its_changes() {
+        for (desktop_updates, software_pointer, expected) in
+            [(true, false, Some(0)), (false, false, None), (true, true, None)]
+        {
+            let config = crate::config::ConfigBuilder::new()
+                .with_destination(crate::config::Destination::from_parts("127.0.0.1", 3389))
+                .with_username("user")
+                .with_password("password")
+                .with_client_build(1)
+                .with_client_dir(r"C:\")
+                .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::WINDOWS)
+                .with_client_name("client")
+                .with_output_window(Some(0))
+                .with_pointer_software_rendering(software_pointer)
+                .build()
+                .expect("test configuration should build");
+            let (sender, _receiver) = crate::output_channel::output_channel(1);
+            let mut client = RdpClient::new(config, sender);
+            if desktop_updates {
+                client = client.with_desktop_updates();
+            }
+            assert_eq!(client.output_window(), expected);
+        }
     }
 
     #[cfg(all(windows, feature = "dvc-pipe-proxy"))]

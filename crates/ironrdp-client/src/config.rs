@@ -2207,8 +2207,12 @@ impl ConfigBuilder {
     ///
     /// This lasts while a single surface of the graphics pipeline covers the desktop. Updates of the desktop itself
     /// can still arrive before, after and between them, and have to be painted in order.
-    /// The default is `None`, which delivers only those. This has no effect with
-    /// [`Self::with_pointer_software_rendering`], which draws on the desktop itself.
+    /// The default is `None`, which delivers only those.
+    ///
+    /// This has no effect without [`RdpClient::with_desktop_updates`], as snapshots of the desktop would lack what
+    /// arrives like this, or with [`Self::with_pointer_software_rendering`], which draws on the desktop itself.
+    ///
+    /// [`RdpClient::with_desktop_updates`]: crate::rdp::RdpClient::with_desktop_updates
     #[must_use]
     pub fn with_output_window(mut self, window_id: Option<u64>) -> Self {
         self.output_window = window_id;
