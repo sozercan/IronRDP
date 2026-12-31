@@ -2125,6 +2125,10 @@ impl Compositor {
             return;
         };
         let painted = window.target_rect(source);
+        // Outside of the mapped area, nothing reaches the window.
+        if area(&painted) == 0 {
+            return;
+        }
         let Some(surface) = self.surfaces.get_mut(&owner) else {
             return;
         };
@@ -3773,6 +3777,33 @@ mod tests {
         assert!(top.chunks_exact(4).all(|pixel| pixel == [0x80, 0x80, 0x80, 0xFF]));
         assert!(bottom.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
         assert!(c.takes_pictures(1, &part));
+    }
+
+    // oracle: mutant what a surface draws outside of its mapped area marks the window
+    #[test]
+    fn a_hidden_paint_of_the_previous_surface_leaves_pictures_alone() {
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        for id in [1, 2] {
+            c.create_surface(id, 512, 512, PixelFormat::XRgb);
+        }
+        // Another size than the next mapping, where a visible paint would mark the whole window.
+        c.map_surface_to_window(1, 7, (500, 500), (400, 400));
+        c.map_surface_to_window(2, 7, (512, 512), (512, 512));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        let everything = [rect(0, 0, 512, 512)];
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray);
+
+        assert!(c.defer_picture(2, &everything, &picture));
+        c.solid_fill(1, &GRAY, &[rect(500, 0, 512, 512)]);
+        c.end_frame();
+
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.iter().filter(|update| update.picture.is_some()).count(), 1);
+        assert!(c.takes_pictures(2, &everything));
+        c.solid_fill(1, &GRAY, &[rect(490, 0, 512, 512)]);
+        assert!(!c.takes_pictures(2, &everything), "a part of it is visible");
     }
 
     // oracle: mutant a queue of pictures for a tiny window is free
