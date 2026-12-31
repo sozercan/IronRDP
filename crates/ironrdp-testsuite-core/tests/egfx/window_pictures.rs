@@ -33,6 +33,7 @@ type Reads = Arc<AtomicUsize>;
 #[derive(Debug)]
 struct Picture {
     frame: Yuv420Frame,
+    allocated: usize,
     reads: Reads,
 }
 
@@ -46,7 +47,7 @@ impl SharedPicture for Picture {
     }
 
     fn allocated_bytes(&self) -> usize {
-        self.frame.allocated_bytes()
+        self.allocated
     }
 
     fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>)) {
@@ -60,7 +61,15 @@ impl SharedPicture for Picture {
 }
 
 /// Returns a picture made from the first byte of the data.
-struct Decoder(Reads);
+#[derive(Default)]
+struct Decoder {
+    reads: Reads,
+    /// What each picture claims to allocate, if that is not its size.
+    allocated: Option<usize>,
+    /// Whether the same data returns the same picture again.
+    repeats: bool,
+    last: Option<(Vec<u8>, Arc<dyn SharedPicture>)>,
+}
 
 impl H264Decoder for Decoder {
     fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
@@ -96,10 +105,19 @@ impl H264Decoder for Decoder {
     }
 
     fn decode_shared(&mut self, data: &[u8]) -> DecoderResult<Arc<dyn SharedPicture>> {
-        Ok(Arc::new(Picture {
-            frame: self.decode_yuv420(data)?,
-            reads: Arc::clone(&self.0),
-        }))
+        if let Some((_, picture)) = self.last.as_ref().filter(|(last, _)| self.repeats && last == data) {
+            return Ok(Arc::clone(picture));
+        }
+        let frame = self.decode_yuv420(data)?;
+        let picture: Arc<dyn SharedPicture> = Arc::new(Picture {
+            allocated: self.allocated.unwrap_or_else(|| frame.allocated_bytes()),
+            frame,
+            reads: Arc::clone(&self.reads),
+        });
+        if self.repeats {
+            self.last = Some((data.to_vec(), Arc::clone(&picture)));
+        }
+        Ok(picture)
     }
 }
 
@@ -131,9 +149,13 @@ struct Session {
 
 impl Session {
     fn new(pictures: bool, pixel_format: PixelFormat) -> Self {
-        let reads = Reads::default();
-        let client = GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(Decoder(Arc::clone(&reads)))))
-            .with_window_pictures(pictures);
+        Self::with_decoder(Decoder::default(), pictures, pixel_format)
+    }
+
+    fn with_decoder(decoder: Decoder, pictures: bool, pixel_format: PixelFormat) -> Self {
+        let reads = Arc::clone(&decoder.reads);
+        let client =
+            GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(decoder))).with_window_pictures(pictures);
         let mut session = Self {
             client,
             size: (0, 0),
@@ -455,7 +477,8 @@ fn a_small_picture_arrives_as_pixels() {
     session.frame(&[picture(4, &vec![rect(10, 10, 74, 74); 100])]);
 
     assert_eq!(session.pictures, 0);
-    assert_eq!(session.reads.load(Ordering::Relaxed), 2);
+    // The decoder does not have to share those that name too few pixels.
+    assert_eq!(session.reads.load(Ordering::Relaxed), 1);
 }
 
 // oracle: spec MS-RDPEGFX §2.2.2.15 (the surface becomes visible on the output with what it shows)
@@ -514,15 +537,12 @@ fn many_small_paints_over_a_picture_convert_it_once() {
     assert_eq!(session.reads.load(Ordering::Relaxed), 2);
 }
 
-// oracle: mutant pictures in updates that the client did not take do not count
-#[test]
-fn a_client_that_falls_behind_holds_a_bounded_number_of_pictures() {
-    let mut session = Session::new(true, PixelFormat::XRgb);
-    let bytes = usize::from(PICTURE.0) * usize::from(PICTURE.1) * 3 / 2;
-
+/// The pictures that a client with this decoder still gets while it holds all of them.
+fn pictures_of_a_slow_client(decoder: Decoder, frames: usize) -> usize {
+    let mut session = Session::with_decoder(decoder, true, PixelFormat::XRgb);
     let mut waiting = Vec::new();
-    for round in 0..1500 {
-        if round == 700 {
+    for frame in 0..frames {
+        if frame == frames / 4 {
             // The channel starts over, and the client still holds its pictures.
             session.client.close(0);
             session.client.start(0).expect("the channel opens");
@@ -540,9 +560,30 @@ fn a_client_that_falls_behind_holds_a_bounded_number_of_pictures() {
         let updates = session.client.drain_window_updates().into_iter();
         waiting.extend(updates.filter_map(|update| update.picture));
     }
+    waiting.len()
+}
 
-    assert!(waiting.len() * bytes <= 256 << 20, "{} pictures", waiting.len());
-    assert!(1000 < waiting.len(), "{} pictures", waiting.len());
+// oracle: mutant pictures in updates that the client did not take, or from before a reset, do not count
+#[test]
+fn a_client_that_falls_behind_holds_a_bounded_number_of_pictures() {
+    let decoder = Decoder {
+        allocated: Some(16 << 20),
+        ..Decoder::default()
+    };
+
+    assert_eq!(pictures_of_a_slow_client(decoder, 40), 16);
+}
+
+// oracle: mutant a picture counts each time that the decoder returns it
+#[test]
+fn a_picture_that_returns_counts_once() {
+    let decoder = Decoder {
+        allocated: Some(200 << 20),
+        repeats: true,
+        ..Decoder::default()
+    };
+
+    assert_eq!(pictures_of_a_slow_client(decoder, 20), 20);
 }
 
 // oracle: mutant pictures of a surface that lost its window are painted over the next one,
@@ -599,9 +640,9 @@ fn a_window_that_changes_surfaces_looks_the_same_with_pictures() {
 // oracle: mutant queued pictures cost nothing
 #[test]
 fn a_backlog_of_pictures_ends_with_the_last_one() {
-    let play = |pictures: bool| {
+    let play = |pictures: bool, seeds: &[u8]| {
         let mut session = Session::new(pictures, PixelFormat::XRgb);
-        for seed in (0..=255u8).cycle().take(1000) {
+        for &seed in seeds {
             for command in [
                 picture(seed, &[rect(0, 0, WIDTH, HEIGHT)]),
                 GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
@@ -623,9 +664,11 @@ fn a_backlog_of_pictures_ends_with_the_last_one() {
         }
     };
 
-    let (canvas, queued) = play(true);
+    let seeds: Vec<_> = (0..=255u8).cycle().take(1000).collect();
+    let (canvas, queued) = play(true, &seeds);
 
-    assert_eq!(canvas, play(false).0);
+    // Each picture replaces all of the window.
+    assert_eq!(canvas, play(false, &seeds[999..]).0);
     let paint = usize::from(WIDTH) * usize::from(HEIGHT) * 4;
     assert!(queued * paint <= 512 << 20, "{queued} pictures");
 }

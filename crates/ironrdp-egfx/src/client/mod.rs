@@ -1703,7 +1703,7 @@ impl GraphicsPipelineClient {
                     .ok_or_else(|| pdu_other_err!("no H.264 decoder for this surface"))?;
                 let for_client = decoder.shares_pictures()
                     && !self.handler.wants_bitmaps()
-                    && self.compositor.takes_pictures(surface_id);
+                    && self.compositor.takes_pictures(surface_id, &stream.rectangles);
                 let mut painter = Avc420Painter {
                     surfaces: &self.surfaces,
                     compositor: &mut self.compositor,

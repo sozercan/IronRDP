@@ -586,13 +586,16 @@ impl Compositor {
         self.window_pictures = enabled;
     }
 
-    /// Whether [`Self::defer_picture`] can take a picture for this surface.
-    pub(crate) fn takes_pictures(&self, surface_id: u16) -> bool {
+    /// Whether [`Self::defer_picture`] can take a picture for these regions of a surface.
+    pub(crate) fn takes_pictures(&self, surface_id: u16, regions: &[ExclusiveRectangle]) -> bool {
         self.window_pictures
+            && regions.len() <= MAX_PICTURE_RECTANGLES
+            && MIN_PICTURE_PIXELS <= regions.iter().map(area).fold(0, usize::saturating_add)
             && self
                 .surfaces
                 .get(&surface_id)
-                .filter(|surface| !surface.window_shared)
+                // A window that waits for a repaint can lack the alpha that a picture is to keep.
+                .filter(|surface| !surface.window_shared && surface.missed.is_none() && surface.unrecorded.is_none())
                 .and_then(|surface| surface.window)
                 .is_some_and(|window| self.owners.get(&window.window_id) == Some(&surface_id))
     }
@@ -606,7 +609,7 @@ impl Compositor {
         regions: &[ExclusiveRectangle],
         picture: &Arc<dyn SharedPicture>,
     ) -> bool {
-        if !self.takes_pictures(surface_id) || MAX_PICTURE_RECTANGLES < regions.len() {
+        if !self.takes_pictures(surface_id, regions) {
             return false;
         }
         let Some(surface) = self.surfaces.get(&surface_id) else {
@@ -626,12 +629,16 @@ impl Compositor {
             return false;
         }
         self.live_pictures.retain(|(picture, _)| 0 < picture.strong_count());
-        let size = picture.allocated_bytes();
-        let live = self.live_pictures.iter().map(|(_, size)| size).sum::<usize>();
-        if MAX_PICTURE_BYTES.saturating_sub(live) < size {
-            return false;
+        let shared = Arc::downgrade(picture);
+        // A decoder can return the same picture again.
+        if !self.live_pictures.iter().any(|(live, _)| live.ptr_eq(&shared)) {
+            let size = picture.allocated_bytes();
+            let live = self.live_pictures.iter().map(|(_, size)| size).sum::<usize>();
+            if MAX_PICTURE_BYTES.saturating_sub(live) < size {
+                return false;
+            }
+            self.live_pictures.push((shared, size));
         }
-        self.live_pictures.push((Arc::downgrade(picture), size));
         for rect in &rects {
             self.discard(
                 surface_id,
@@ -761,6 +768,8 @@ impl Compositor {
             return;
         };
         let opaque = !surface.has_alpha;
+        // The budget refused a paint of this frame, which can have the alpha that a picture is to keep.
+        let missed = surface.missed.is_some();
         let mut updates = Vec::new();
         for deferred in surface.pictures.iter_mut().filter(|picture| !picture.delivered) {
             deferred.delivered = true;
@@ -793,7 +802,7 @@ impl Compositor {
         }
         // Painting a picture is work for the client like any other paint of its size.
         let len = updates.iter().map(WindowUpdate::charge).sum();
-        if self.charge(len) {
+        if !missed && self.charge(len) {
             self.ready_windows.append(&mut updates);
             return;
         }
@@ -2235,7 +2244,7 @@ fn whole(width: u16, height: u16) -> ExclusiveRectangle {
 
 /// The pixels in `rect`, which is not inverted.
 fn area(rect: &ExclusiveRectangle) -> usize {
-    usize::from(rect.right - rect.left) * usize::from(rect.bottom - rect.top)
+    usize::from(rect.right.saturating_sub(rect.left)) * usize::from(rect.bottom.saturating_sub(rect.top))
 }
 
 /// What two rectangles have in common, or `None` if that is nothing.
@@ -3638,6 +3647,66 @@ mod tests {
         c.end_frame();
         assert!(c.drain_window_updates().is_empty());
         (c, filler)
+    }
+
+    #[derive(Debug)]
+    struct Gray;
+
+    impl SharedPicture for Gray {
+        fn width(&self) -> u16 {
+            512
+        }
+
+        fn height(&self) -> u16 {
+            512
+        }
+
+        fn allocated_bytes(&self) -> usize {
+            512 * 512 * 3 / 2
+        }
+
+        fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>)) {
+            let (luma, chroma) = (vec![0x80; 512 * 512], vec![0x80; 256 * 256]);
+            let picture = crate::decode::Yuv420Frame::new(512, 512, luma, 512, chroma.clone(), chroma, 256);
+            read(picture.expect("the planes fit").view());
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    // oracle: mutant a picture keeps the alpha of a window that waits for a new one
+    #[test]
+    fn a_picture_does_not_pass_a_missed_paint() {
+        const PART: usize = 512 * 256 * BYTES_PER_PIXEL;
+        let mut c = Compositor::default();
+        c.set_window_pictures(true);
+        c.create_surface(1, 512, 512, PixelFormat::ARgb);
+        c.map_surface_to_window(1, 7, (512, 512), (512, 512));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+        // Enough for the picture, but not for the paint before it.
+        let filler = MAX_COMPOSITOR_BYTES - c.allocated_bytes - PART - 4 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, filler));
+        let part = [rect(0, 0, 512, 256)];
+        let picture: Arc<dyn SharedPicture> = Arc::new(Gray);
+
+        let opaque = Color { xa: 0xFF, ..GRAY };
+        c.solid_fill(1, &opaque, &[rect(0, 0, 512, 512)]);
+        assert!(c.defer_picture(1, &part, &picture));
+        c.end_frame();
+
+        assert!(!c.takes_pictures(1, &part), "until the window has its paint");
+        c.release_reservation(filler);
+        let updates = c.drain_window_updates();
+        assert!(updates.iter().all(|update| update.picture.is_none()));
+        let mut shown = vec![0; 512 * 512 * BYTES_PER_PIXEL];
+        paint_window(&mut shown, 512, &updates);
+        let (top, bottom) = shown.split_at(PART);
+        assert!(top.chunks_exact(4).all(|pixel| pixel == [0x80, 0x80, 0x80, 0xFF]));
+        assert!(bottom.chunks_exact(4).all(|pixel| pixel == [0x20, 0x20, 0x20, 0xFF]));
+        assert!(c.takes_pictures(1, &part));
     }
 
     // oracle: mutant retrying only the whole window, which never fits

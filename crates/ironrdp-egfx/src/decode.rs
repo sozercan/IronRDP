@@ -568,6 +568,8 @@ pub trait SharedPicture: Any + Send + Sync + fmt::Debug {
     /// Lends the planes to `read` once.
     ///
     /// The graphics pipeline needs them when the server draws with pixels that only the picture has.
+    /// It can call this while the decoder or another picture lends its planes, so a lock that they
+    /// share must allow that.
     fn read(&self, read: &mut dyn FnMut(Yuv420View<'_>));
 
     /// The picture as its own type, for a client that knows its decoder.
