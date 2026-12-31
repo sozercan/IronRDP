@@ -720,6 +720,31 @@ fn a_window_gets_pictures_again_once_it_paints_over_its_previous_surface() {
     assert_eq!(pictures(&inside, &Session::repaint), [1, 2, 3]);
 }
 
+// oracle: mutant any paint of the previous surface converts the pictures of the window
+#[test]
+fn a_paint_beside_a_picture_does_not_convert_it() {
+    let GfxPdu::MapSurfaceToScaledWindow(mut remap) = map(WIDTH, HEIGHT) else {
+        unreachable!("the command maps a window");
+    };
+    remap.surface_id = 2;
+    let mut session = Session::new(true, PixelFormat::XRgb);
+    session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+        surface_id: 2,
+        width: WIDTH,
+        height: HEIGHT,
+        pixel_format: PixelFormat::ARgb,
+    }));
+    session.frame(&[GfxPdu::MapSurfaceToScaledWindow(remap)]);
+
+    for seed in 0..5 {
+        let video = on_second_surface(picture(seed, &[rect(0, 0, WIDTH, 280)]));
+        session.frame(&[video, fill(&rect(0, 280, WIDTH, HEIGHT), seed)]);
+    }
+
+    assert_eq!(session.pictures, 5);
+    assert_eq!(session.reads.load(Ordering::Relaxed), 0);
+}
+
 // oracle: mutant queued pictures cost nothing
 #[test]
 fn a_backlog_of_pictures_ends_with_the_last_one() {
