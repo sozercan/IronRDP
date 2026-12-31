@@ -268,6 +268,8 @@ struct Surface {
     unrecorded: Option<ExclusiveRectangle>,
     /// SolidFill uses the original pixel format even after a separate alpha update.
     pixel_format: PixelFormat,
+    /// Whether the end of the frame paints all of it on the output, for what [`Compositor::output_window`] showed.
+    owes_output: bool,
     /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
     /// starting transparent, and an XRGB surface's once an Alpha codec command, or a copy of
     /// pixels that had alpha, set it, starting from opaque.
@@ -1110,6 +1112,7 @@ impl Compositor {
                 foreign: Vec::new(),
                 missed: None,
                 unrecorded: None,
+                owes_output: false,
                 pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
                 pictures: Vec::new(),
@@ -1248,12 +1251,15 @@ impl Compositor {
 
     /// Leaves on the output what a surface shows there, before it goes away.
     fn leave_output_window(&mut self, id: u16) {
-        if self
-            .surfaces
-            .get(&id)
-            .is_some_and(|surface| surface.window.is_some_and(|window| window.is_output))
-        {
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if surface.window.is_some_and(|window| window.is_output) {
             self.release_output_window(ReleaseOutput::Leaves);
+        } else if core::mem::take(&mut surface.owes_output) {
+            let rect = whole(surface.width, surface.height);
+            self.snapshot_committed();
+            self.materialize_desktop(vec![DirtyRegion { surface_id: id, rect }], 0);
         }
     }
 
@@ -1288,6 +1294,7 @@ impl Compositor {
             });
         }
         surface.missed = None;
+        surface.owes_output = matches!(why, ReleaseOutput::Other);
         let rect = whole(surface.width, surface.height);
         // The client would paint these after the output.
         let mut dropped = 0;
@@ -1844,6 +1851,7 @@ impl Compositor {
     pub(crate) fn end_frame(&mut self) {
         self.drawing = false;
         for surface in self.surfaces.values_mut() {
+            surface.owes_output = false;
             if let Some(rect) = surface.unrecorded.take()
                 && surface.window.is_some()
             {

@@ -1072,6 +1072,27 @@ fn a_desktop_leaves_its_window_only_for_what_the_output_shows() {
     assert_eq!(shown[0].data[0], 200, "the red of the fill");
 }
 
+// oracle: mutant a surface that goes away in the frame that brings another one takes a finished frame along
+#[test]
+fn a_desktop_keeps_a_finished_frame_that_the_client_did_not_take_yet() {
+    let play = |has_window: bool, leave: &GfxPdu| {
+        let mut desktop = Desktop::new(has_window, [PixelFormat::XRgb; 2]);
+        desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+        desktop.paint();
+        desktop.frame(&[fill(&rect(0, 0, WIDTH, HEIGHT), 1)]);
+        desktop.frame(&[to_output(2, (30, 20), (WIDTH, HEIGHT)), leave.clone()]);
+        desktop.paint();
+        desktop.session.canvas
+    };
+
+    for leave in [
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        to_output(1, (400, 200), (WIDTH, HEIGHT)),
+    ] {
+        assert!(play(true, &leave) == play(false, &leave));
+    }
+}
+
 // oracle: mutant only the surface that was deleted last leaves something behind
 #[test]
 fn a_desktop_keeps_what_other_surfaces_left_behind() {
