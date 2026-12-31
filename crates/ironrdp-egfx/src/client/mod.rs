@@ -551,6 +551,27 @@ pub struct GraphicsPipelineClient {
     decode_timeouts: DecodeTimeouts,
 }
 
+/// Returns the part of a surface that a scaled window shows, in pixels of the surface.
+///
+/// MS-RDPEGFX 2.2.2.23 defines the mapped size like that. But on a slow connection, Windows 11 replaces
+/// the surface of a window by one of half the size, and still sends the mapped size in pixels of the
+/// target. It then does not fit the surface, unless the window is smaller than a tile.
+fn mapped_on_surface(surface: (u32, u32), mapped: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let is_larger = |a: (u32, u32), b: (u32, u32)| a.0 > b.0 || a.1 > b.1;
+    if !is_larger(mapped, surface) || is_larger(mapped, target) || is_larger(surface, target) {
+        return mapped;
+    }
+    // This fits the surface, as `mapped` fits `target`.
+    let scale = |mapped: u32, surface: u32, target: u32| {
+        let scaled = (u64::from(mapped) * u64::from(surface)).div_ceil(u64::from(target.max(1)));
+        u32::try_from(scaled).unwrap_or(surface)
+    };
+    (
+        scale(mapped.0, surface.0, target.0),
+        scale(mapped.1, surface.1, target.1),
+    )
+}
+
 impl GraphicsPipelineClient {
     /// Create a new `GraphicsPipelineClient`
     ///
@@ -1221,12 +1242,18 @@ impl GraphicsPipelineClient {
             }
             GfxPdu::MapSurfaceToScaledWindow(pdu) => {
                 trace!(surface_id = pdu.surface_id, "MapSurfaceToScaledWindow");
-                self.handle_map_surface_to_window(
-                    pdu.surface_id,
-                    pdu.window_id,
-                    (pdu.mapped_width, pdu.mapped_height),
-                    (pdu.target_width, pdu.target_height),
-                );
+                let target = (pdu.target_width, pdu.target_height);
+                let mapped =
+                    self.surfaces
+                        .get(&pdu.surface_id)
+                        .map_or((pdu.mapped_width, pdu.mapped_height), |surface| {
+                            mapped_on_surface(
+                                (surface.width.into(), surface.height.into()),
+                                (pdu.mapped_width, pdu.mapped_height),
+                                target,
+                            )
+                        });
+                self.handle_map_surface_to_window(pdu.surface_id, pdu.window_id, mapped, target);
                 self.handler.on_map_surface_to_scaled_window(&pdu);
                 Ok(vec![])
             }

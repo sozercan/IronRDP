@@ -745,6 +745,43 @@ fn a_paint_beside_a_picture_does_not_convert_it() {
     assert_eq!(session.reads.load(Ordering::Relaxed), 0);
 }
 
+// oracle: capture Windows 11 on a slow connection goes on with a surface of half the size, while the
+// window already shows pictures
+#[test]
+fn pictures_go_on_when_the_resolution_drops() {
+    let play = |pictures: bool| {
+        let mut session = Session::new(pictures, PixelFormat::XRgb);
+        session.frame(&[picture(1, &[rect(0, 0, WIDTH, HEIGHT)])]);
+        session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 2,
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format: PixelFormat::XRgb,
+        }));
+        session.frame(&[
+            GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+                surface_id: 2,
+                window_id: WINDOW_ID,
+                mapped_width: u32::from(WIDTH) * 2 - 34,
+                mapped_height: u32::from(HEIGHT) * 2 - 23,
+                target_width: u32::from(WIDTH) * 2,
+                target_height: u32::from(HEIGHT) * 2,
+            }),
+            GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        ]);
+        for seed in 2..5 {
+            session.frame(&[on_second_surface(picture(seed, &[rect(0, 0, WIDTH, HEIGHT)]))]);
+        }
+        session
+    };
+
+    let shown = play(true);
+
+    assert_eq!(shown.pictures, 4);
+    assert_eq!(shown.size, (WIDTH * 2, HEIGHT * 2));
+    assert!(shown.canvas == play(false).canvas);
+}
+
 // oracle: mutant queued pictures cost nothing
 #[test]
 fn a_backlog_of_pictures_ends_with_the_last_one() {
