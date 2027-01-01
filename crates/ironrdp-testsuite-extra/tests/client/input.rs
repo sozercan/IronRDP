@@ -521,12 +521,13 @@ async fn a_small_paint_over_a_desktop_shown_as_a_window_stays_small() {
     let (_stop, close) = watch::channel(false);
     let mut live = fixture_with(connection, 64 * 1024, 1, channel, close);
 
+    let reset = GfxPdu::ResetGraphics(ironrdp_egfx::pdu::ResetGraphicsPdu {
+        width: 128,
+        height: 96,
+        monitors: Vec::new(),
+    });
     let desktop = graphics_frames(&[
-        GfxPdu::ResetGraphics(ironrdp_egfx::pdu::ResetGraphicsPdu {
-            width: 128,
-            height: 96,
-            monitors: Vec::new(),
-        }),
+        reset.clone(),
         GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 1,
             width: 128,
@@ -539,6 +540,8 @@ async fn a_small_paint_over_a_desktop_shown_as_a_window_stays_small() {
             output_origin_y: 0,
         }),
         GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+        // The server can keep the surface, and draw nothing new.
+        reset,
     ]);
     live.peer.write_all(&desktop).await.unwrap();
     live.peer
@@ -561,7 +564,8 @@ async fn a_small_paint_over_a_desktop_shown_as_a_window_stays_small() {
             }
         }
     }
-    assert_eq!(painted, [(DESKTOP_WINDOW, 128 * 96), (0, 1)]);
+    let whole = (DESKTOP_WINDOW, 128 * 96);
+    assert_eq!(painted, [whole, whole, (0, 1)]);
 }
 
 // oracle: the server must receive the key before the display consumes even the first bitmap.

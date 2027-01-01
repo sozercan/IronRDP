@@ -1014,6 +1014,34 @@ fn a_desktop_as_a_window_follows_the_output() {
     assert!(updates.last().is_some_and(|update| update.picture.is_some()));
 }
 
+// oracle: mutant only the next change arrives, or a picture, which needs what the client painted before the reset
+#[test]
+fn a_desktop_as_a_window_arrives_again_after_a_reset_to_the_same_size() {
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+    desktop.frame(&[picture(1, &[rect(0, 0, WIDTH, HEIGHT)])]);
+    desktop.paint();
+
+    let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: u32::from(WIDTH),
+        height: u32::from(HEIGHT),
+        monitors: vec![],
+    });
+    let bytes = wrap_uncompressed(&encode_vec(&reset).expect("the PDU encodes"));
+    desktop
+        .session
+        .client
+        .process(0, &bytes)
+        .expect("the client processes the PDU");
+    let updates = desktop.session.client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].region, rect(0, 0, WIDTH, HEIGHT));
+    assert!(updates[0].picture.is_none());
+    desktop.frame(&[picture(2, &[rect(0, 0, WIDTH, HEIGHT)])]);
+    let next = desktop.session.client.drain_window_updates();
+    assert!(next.iter().all(|update| update.picture.is_some()));
+}
+
 // oracle: mutant the desktop never becomes a window again
 #[test]
 fn a_desktop_is_a_window_while_one_surface_covers_it() {

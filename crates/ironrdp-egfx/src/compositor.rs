@@ -967,6 +967,9 @@ impl Compositor {
         if previous != (self.output_width, self.output_height) {
             // Its surface does not cover the new output, and its updates have the previous size.
             self.release_output_window(ReleaseOutput::Reset);
+        } else if let Some(window_id) = self.output_window {
+            // A client paints all of its output again after a reset, and this is where it gets the desktop from.
+            self.repaint_window(window_id);
         }
         // Retire only committed desktop deltas clipped to the previous output.
         // Pending draws belong to their surfaces and window updates have independent bounds.
