@@ -286,8 +286,12 @@ impl MppcContext {
                 self.history_buffer
                     .copy_within(src_start..src_start + length_of_match, history_ptr);
                 history_ptr += length_of_match;
+            } else if copy_offset <= history_ptr {
+                let end = history_ptr + length_of_match;
+                crate::repeat_match(&mut self.history_buffer[src_start..end], copy_offset);
+                history_ptr = end;
             } else {
-                // Slow path: overlapping (LZ77 repeat) or wrapping around the ring buffer.
+                // The source may wrap around the ring during the copy.
                 let mut src_index = src_start;
                 for _ in 0..length_of_match {
                     self.history_buffer[history_ptr] = self.history_buffer[src_index];
@@ -562,6 +566,45 @@ mod test_data;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_repeats_until_the_end_of_the_window() {
+        let mut ctx = MppcContext::new(0);
+        let end = HISTORY_BUFFER_SIZE_RDP4;
+        ctx.history_ptr = end - 35;
+        ctx.history_buffer[end - 38..end - 35].copy_from_slice(b"ABC");
+        ctx.history_buffer[end] = 0xFF;
+
+        // RDP4: offset 3 (1111 000011), length 35 (11110 00011).
+        let output = ctx.decompress(&[0xF0, 0xFC, 0x30], flags::PACKET_COMPRESSED).unwrap();
+        // oracle: reference LZ77 forward copy of eleven periods and two trailing bytes.
+        assert_eq!(output, b"ABCABCABCABCABCABCABCABCABCABCABCAB");
+        assert_eq!(ctx.history_buffer[end], 0xFF);
+    }
+
+    #[test]
+    fn overlap_reads_seed_across_the_window_boundary() {
+        let mut ctx = MppcContext::new(0);
+        ctx.history_buffer[HISTORY_BUFFER_SIZE_RDP4 - 2..HISTORY_BUFFER_SIZE_RDP4].copy_from_slice(b"AB");
+
+        // A literal C followed by an offset 3, length 35 match.
+        let output = ctx
+            .decompress(&[b'C', 0xF0, 0xFC, 0x30], flags::PACKET_COMPRESSED)
+            .unwrap();
+        // oracle: reference LZ77 forward copy with a seed spanning the end and start of the ring.
+        assert_eq!(output, b"CABCABCABCABCABCABCABCABCABCABCABCAB");
+    }
+
+    #[test]
+    fn zero_offset_preserves_existing_bytes() {
+        let mut ctx = MppcContext::new(0);
+        let original = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789";
+        ctx.history_buffer[..35].copy_from_slice(original);
+
+        // oracle: mutant treating offset zero as a one-byte run instead of a self-copy.
+        let output = ctx.decompress(&[0xF0, 0x3C, 0x30], flags::PACKET_COMPRESSED).unwrap();
+        assert_eq!(output, original);
+    }
 
     #[test]
     fn test_decompress_uncompressed_passthrough() {

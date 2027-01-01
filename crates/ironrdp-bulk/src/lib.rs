@@ -139,3 +139,30 @@ pub mod flags {
     /// Level-1 flag (XCRUSH): inner (Level-2/MPPC) compression was applied.
     pub const L1_INNER_COMPRESSION: u32 = 0x10;
 }
+
+/// Extends the first `period` bytes of a contiguous LZ77 match through the rest of the slice.
+#[cfg(feature = "alloc")]
+fn repeat_match(buf: &mut [u8], period: usize) {
+    if period == 0 {
+        // An MPPC self-copy leaves the destination unchanged.
+        return;
+    }
+
+    if buf.len() - period < 16 {
+        // For short matches a forward copy avoids several tiny bulk copies.
+        for i in period..buf.len() {
+            buf[i] = buf[i - period];
+        }
+    } else if period == 1 {
+        let byte = buf[0];
+        buf[1..].fill(byte);
+    } else {
+        // INVARIANT: The populated prefix contains whole periods, except after the final copy.
+        let mut filled = period;
+        while filled < buf.len() {
+            let count = filled.min(buf.len() - filled);
+            buf.copy_within(..count, filled);
+            filled += count;
+        }
+    }
+}
