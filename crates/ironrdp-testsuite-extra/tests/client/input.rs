@@ -89,6 +89,7 @@ fn fixture_with(
         channel,
         close,
         output,
+        Some(DESKTOP_WINDOW),
     );
     Fixture {
         sender,
@@ -140,6 +141,9 @@ fn split_pdus(mut sent: &[u8]) -> Vec<Result<Vec<u8>, Vec<u8>>> {
 }
 
 const RDPDR_CHANNEL: u16 = 1004;
+
+/// The window that stands for the desktop.
+const DESKTOP_WINDOW: u64 = 7;
 
 // oracle: spec MS-RDPBCGR §3.1.5.2.1 (the chunks of a message follow each other on their channel, which says nothing of
 // other traffic) and §5.3.6.1 (standard security updates its keys by the count of packets sent, so those keep their
@@ -453,6 +457,111 @@ async fn desktop_damage_joins_tiles_but_keeps_distant_pixels_separate() {
         assert_eq!((r.left, r.top, update.buffer().len()), (x, y, pixels.len()));
         assert_eq!(update.buffer(), pixels);
     }
+}
+
+struct NoGraphicsEvents;
+
+impl ironrdp_egfx::client::GraphicsPipelineHandler for NoGraphicsEvents {}
+
+/// Graphics commands as the server sends them, with the messages that open their dynamic channel.
+fn graphics_frames(commands: &[ironrdp_egfx::pdu::GfxPdu]) -> Vec<u8> {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::pdu::{
+        CapabilitiesRequestPdu, CapsVersion, CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu,
+    };
+    use ironrdp_pdu::mcs::SendDataIndication;
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+    use ironrdp_pdu::x224::X224;
+
+    let open = [
+        DrdynvcServerPdu::Capabilities(CapabilitiesRequestPdu::new(CapsVersion::V1, None)),
+        DrdynvcServerPdu::Create(CreateRequestPdu::new(5, "Microsoft::Windows::RDS::Graphics".to_owned())),
+    ];
+    let data = commands.iter().map(|command| {
+        let command = ironrdp_graphics::zgfx::wrap_uncompressed(&encode_vec(command).unwrap());
+        DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(5, command)))
+    });
+    open.into_iter()
+        .chain(data)
+        .flat_map(|pdu| {
+            let pdu = encode_vec(&pdu).unwrap();
+            let mut chunk = encode_vec(&ChannelPduHeader {
+                length: u32::try_from(pdu.len()).unwrap(),
+                flags: ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+            })
+            .unwrap();
+            chunk.extend(pdu);
+            encode_vec(&X224(SendDataIndication {
+                initiator_id: 1002,
+                channel_id: RDPDR_CHANNEL,
+                user_data: chunk.into(),
+            }))
+            .unwrap()
+        })
+        .collect()
+}
+
+// oracle: mutant a paint beside the graphics pipeline covers the desktop with the session image, which never had it
+#[tokio::test(start_paused = true)]
+async fn a_small_paint_over_a_desktop_shown_as_a_window_stays_small() {
+    use ironrdp_dvc::DrdynvcClient;
+    use ironrdp_egfx::client::GraphicsPipelineClient;
+    use ironrdp_egfx::pdu::{CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat};
+
+    let mut connection = connection();
+    connection
+        .static_channels
+        .insert(DrdynvcClient::new().with_dynamic_channel(
+            GraphicsPipelineClient::new(Box::new(NoGraphicsEvents), None).with_output_window(Some(DESKTOP_WINDOW)),
+        ));
+    connection
+        .static_channels
+        .attach_channel_id(core::any::TypeId::of::<DrdynvcClient>(), RDPDR_CHANNEL);
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (_stop, close) = watch::channel(false);
+    let mut live = fixture_with(connection, 64 * 1024, 1, channel, close);
+
+    let desktop = graphics_frames(&[
+        GfxPdu::ResetGraphics(ironrdp_egfx::pdu::ResetGraphicsPdu {
+            width: 128,
+            height: 96,
+            monitors: Vec::new(),
+        }),
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 128,
+            height: 96,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 1,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        }),
+        GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+    ]);
+    live.peer.write_all(&desktop).await.unwrap();
+    live.peer
+        .write_all(&bitmap_frame(&[&[(4, 4, [3, 2, 1, 0])]]))
+        .await
+        .unwrap();
+
+    let mut painted = Vec::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        assert!(live.session.as_mut().poll(&mut cx).is_pending());
+        while let Poll::Ready(Some(event)) = core::pin::pin!(live.events.recv()).poll(&mut cx) {
+            match event {
+                RdpOutputEvent::WindowSurfaceUpdates(updates) => {
+                    painted.extend(updates.iter().map(|update| (update.window_id, update.data.len() / 4)));
+                }
+                RdpOutputEvent::DesktopUpdate(update) => painted.push((0, update.buffer().len())),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(painted, [(DESKTOP_WINDOW, 128 * 96), (0, 1)]);
 }
 
 // oracle: the server must receive the key before the display consumes even the first bitmap.

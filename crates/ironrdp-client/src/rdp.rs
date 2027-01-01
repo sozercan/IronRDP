@@ -2179,6 +2179,7 @@ impl RdpClient {
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
                 self.desktop_update_enabled,
+                self.config.output_window,
                 &mut self.input_event_receiver,
                 &mut self.clipboard_event_receiver,
                 &mut self.close_receiver,
@@ -6251,6 +6252,7 @@ async fn active_session(
     initial_rail_execute: Option<ExecutePdu>,
     output_event_sender: &crate::output_channel::OutputEventSender,
     desktop_update_enabled: bool,
+    output_window: Option<u64>,
     input_event_receiver: &mut mpsc::Receiver<RdpInputEvent>,
     clipboard_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     close_receiver: &mut watch::Receiver<bool>,
@@ -7702,6 +7704,12 @@ async fn active_session(
                     }
                 }
                 ActiveStageOutput::WindowSurfaceUpdates(updates) => {
+                    // The client then has the whole desktop, which the session image lacks. A paint of a part of it,
+                    // such as a redirected video, must not bring all of that image.
+                    if updates.iter().any(|update| Some(update.window_id) == output_window) {
+                        desktop_update_extent = NonZeroU16::new(image.width()).zip(NonZeroU16::new(image.height()));
+                        active_stage.skip_full_refresh();
+                    }
                     if !send_active_output_event(
                         output_event_sender,
                         RdpOutputEvent::WindowSurfaceUpdates(updates),
@@ -8321,6 +8329,7 @@ pub fn __test_active_session(
     mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     mut close: watch::Receiver<bool>,
     output: crate::output_channel::OutputEventSender,
+    output_window: Option<u64>,
 ) -> impl Future<Output = SessionResult<bool>> + use<> {
     let session_status = Arc::clone(&sender.session_status);
     async move {
@@ -8336,6 +8345,7 @@ pub fn __test_active_session(
             None,
             &output,
             true,
+            output_window,
             &mut input,
             &mut channel,
             &mut close,

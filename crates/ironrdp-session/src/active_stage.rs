@@ -502,6 +502,14 @@ impl ActiveStage {
         self.graphics_output_reset.take()
     }
 
+    /// Keeps the next graphics update as small as it is, although it is the first after a graphics output reset.
+    ///
+    /// For a caller that got the whole output in another way since, such as with
+    /// [`GraphicsPipelineClient::with_output_window`]. The session image does not have that.
+    pub fn skip_full_refresh(&mut self) {
+        self.graphics_output_needs_full_refresh = false;
+    }
+
     /// Composites RGBA pixels rendered outside the session, such as client-side video, into
     /// `image` and records their damage like a graphics pipeline update.
     ///
