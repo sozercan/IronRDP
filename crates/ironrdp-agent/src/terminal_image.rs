@@ -238,7 +238,6 @@ fn decode_rgb(png: &[u8]) -> anyhow::Result<RgbImage> {
 /// image, and Floyd–Steinberg dithering for gradients the palette cannot represent exactly.
 fn encode_sixel(image: &RgbImage) -> String {
     let width = usize::try_from(image.width).expect("image width fits in usize");
-    let height = usize::try_from(image.height).expect("image height fits in usize");
     let palette = median_cut_palette(&image.pixels);
     let indices = dither(image, &palette);
 
@@ -256,40 +255,56 @@ fn encode_sixel(image: &RgbImage) -> String {
         );
     }
 
-    let mut row_bits = vec![0u8; width];
-    for band in (0..height).step_by(6) {
-        let rows = band..(band + 6).min(height);
-
+    // Each active color needs one byte per column, holding its six vertical pixels.
+    // UNTESTED: Limit strip storage to 1 MiB or one row so very wide images do not need 256 full rows.
+    // Check peak capacity as the active color count grows across bands.
+    let colors_per_batch = (1024 * 1024 / width).max(1);
+    let mut colors = Vec::with_capacity(palette.len());
+    let mut strips = Vec::new();
+    for band in indices.chunks(width * 6) {
         let mut present = [false; SIXEL_COLORS];
-        for y in rows.clone() {
-            for &index in &indices[y * width..(y + 1) * width] {
-                present[usize::from(index)] = true;
-            }
+        for &index in band {
+            present[usize::from(index)] = true;
         }
+        colors.clear();
+        colors.extend((0..palette.len()).filter(|&color| present[color]));
 
-        for color in (0..palette.len()).filter(|&color| present[color]) {
-            for (x, bits) in row_bits.iter_mut().enumerate() {
-                *bits = rows
-                    .clone()
-                    .filter(|&y| usize::from(indices[y * width + x]) == color)
-                    .fold(0, |bits, y| bits | (1 << (y - band)));
+        for batch in colors.chunks(colors_per_batch) {
+            let mut offsets = [None; SIXEL_COLORS];
+            for (i, &color) in batch.iter().enumerate() {
+                offsets[color] = Some(i * width);
             }
 
-            let _ = write!(out, "#{color}");
-            let mut x = 0;
-            while x < width {
-                let bits = row_bits[x];
-                let run = row_bits[x..].iter().take_while(|&&next| next == bits).count();
-                let sixel = char::from(0x3F + bits);
-                if run > 3 {
-                    let _ = write!(out, "!{run}{sixel}");
-                } else {
-                    out.extend(core::iter::repeat_n(sixel, run));
+            let strip_bytes = batch.len() * width;
+            strips.clear();
+            strips.reserve_exact(strip_bytes);
+            strips.resize(strip_bytes, 0u8);
+            for (y, row) in band.chunks_exact(width).enumerate() {
+                let bit = 1 << y;
+                for (x, &index) in row.iter().enumerate() {
+                    if let Some(offset) = offsets[usize::from(index)] {
+                        strips[offset + x] |= bit;
+                    }
                 }
-                x += run;
             }
-            // Graphics carriage return: overlay the next color on the same band.
-            out.push('$');
+
+            for (&color, row_bits) in batch.iter().zip(strips.chunks_exact(width)) {
+                let _ = write!(out, "#{color}");
+                let mut x = 0;
+                while x < width {
+                    let bits = row_bits[x];
+                    let run = row_bits[x..].iter().take_while(|&&next| next == bits).count();
+                    let sixel = char::from(0x3F + bits);
+                    if run > 3 {
+                        let _ = write!(out, "!{run}{sixel}");
+                    } else {
+                        out.extend(core::iter::repeat_n(sixel, run));
+                    }
+                    x += run;
+                }
+                // Graphics carriage return: overlay the next color on the same band.
+                out.push('$');
+            }
         }
         // Graphics new line: advance to the next six-pixel band.
         out.push('-');
@@ -522,6 +537,34 @@ mod tests {
         let source = mean(&mut image.pixels.chunks_exact(3).map(|rgb| rgb[0]));
         let rendered = mean(&mut indices.iter().map(|&index| palette[usize::from(index)][0]));
         assert!(source.abs_diff(rendered) <= 2, "source {source}, rendered {rendered}");
+    }
+
+    // oracle: mutant stale color masks between bands, encounter-order emission, and skipped blank columns.
+    #[test]
+    fn sixel_overlays_colors_and_resets_each_band() {
+        let mut image = solid(7, 7, [0, 0, 0]);
+        for row in image.pixels.chunks_exact_mut(7 * 3).take(6).step_by(2) {
+            row[..3 * 3].fill(255);
+        }
+        image.pixels[6 * 7 * 3..].fill(255);
+
+        // The first three columns alternate white (mask 21, 'T') and black (mask 42, 'i').
+        // Only white remains in the final band, with just its top bit set.
+        assert!(encode_sixel(&image).ends_with("#0iii!4~$#1TTT!4?$-#1!7@$-\x1b\\"));
+    }
+
+    // oracle: mutant dropped colors after the first batch of a wide band.
+    #[test]
+    fn sixel_keeps_all_colors_in_wide_bands() {
+        // Each of the 256 colors paints one 17-column run with only the top bit set.
+        let image = RgbImage {
+            width: 256 * 17,
+            height: 1,
+            pixels: (0..=u8::MAX)
+                .flat_map(|color| [color & 0xf0, color << 4, 0].repeat(17))
+                .collect(),
+        };
+        assert_eq!(encode_sixel(&image).matches("!17@").count(), 256);
     }
 
     #[test]
