@@ -1593,12 +1593,7 @@ impl Compositor {
             // Bound the scan and keep at most one row copy at the head of a frame, the largest one:
             // Windows can move a scroll bar before its page.
             let prior = self.frame.len();
-            let is_largest = self.pending_scroll.is_none_or(|(index, _)| {
-                let old = &self.frame[index].rect;
-                u32::from(old.right - old.left) * u32::from(old.bottom - old.top) < u32::from(w) * u32::from(h)
-            });
-            let can_scroll = is_largest
-                && prior <= MAX_SCROLL_PREFIX
+            let can_scroll = prior <= MAX_SCROLL_PREFIX
                 && point.x == src_rect.left
                 && point.y != src_rect.top
                 && self.frame.iter().all(|d| {
@@ -1609,8 +1604,18 @@ impl Compositor {
                             || src_rect.right <= d.rect.left)
                 })
                 && src.window.is_some_and(|m| {
+                    let shown = |left: u16, top: u16, right: u16, bottom: u16| {
+                        u32::from(right.min(m.mapped_width).saturating_sub(left))
+                            * u32::from(bottom.min(m.mapped_height).saturating_sub(top))
+                    };
+                    let is_largest = self.pending_scroll.is_none_or(|(index, _)| {
+                        let old = &self.frame[index].rect;
+                        shown(old.left, old.top, old.right, old.bottom)
+                            < shown(point.x, point.y, point.x + w, point.y + h)
+                    });
                     // Upscaling represents every source row at least once in the target.
-                    m.mapped_height <= m.target_height
+                    is_largest
+                        && m.mapped_height <= m.target_height
                         && src_rect.top + h <= m.mapped_height
                         && self
                             .scrolls

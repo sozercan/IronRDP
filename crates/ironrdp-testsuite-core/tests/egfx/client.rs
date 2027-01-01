@@ -2192,6 +2192,28 @@ fn the_larger_of_two_scrolls_keeps_its_rows(#[case] scroll_bar_first: bool) {
     assert_eq!(updates[1].data[..12 * 4], FILL_RGBA.repeat(12));
 }
 
+// oracle: mutant comparing what the window does not show
+#[test]
+fn a_larger_scroll_outside_the_window_does_not_replace_a_visible_one() {
+    let mut client = setup_active_client_with_surface(None, 1, 512, 512);
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+    send_all(&mut client, &[map_to_window(1, 7, (256, 512)), end.clone()]);
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+    let scroll = |left, right, bottom| {
+        GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: rect(left, 32, right, bottom),
+            destination_points: vec![Point { x: left, y: 16 }],
+        })
+    };
+    send_all(&mut client, &[scroll(0, 200, 200), scroll(256, 512, 512), end]);
+    let updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].region, rect(0, 16, 200, 184));
+    assert_eq!(updates[0].scroll_rows, (32..200).collect::<Vec<u16>>());
+}
+
 // oracle: mutant emitting one update per tile or overwriting the untouched column between runs
 #[test]
 fn shuffled_window_tiles_keep_the_gap_and_the_final_color() {
