@@ -613,6 +613,19 @@ fn static_channel_rejects_malformed_chunk_sequences() {
     );
 }
 
+// oracle: mutant dispatching a complete chunk before rejecting a nested first fragment
+#[test]
+fn static_channel_rejects_a_complete_message_during_reassembly_and_recovers() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let complete = ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST;
+    expect_discarded(&mut channel, b"a", 2, ChannelControlFlags::FLAG_FIRST);
+    assert!(channel.process(&channel_chunk(b"bc", 2, complete)).is_err());
+    assert!(delivered(&channel).is_empty());
+
+    expect_delivered(&mut channel, b"ok", 2, complete, 7);
+    assert_eq!(delivered(&channel), &[(7, b"ok".to_vec())]);
+}
+
 #[test]
 fn static_channel_bounds_compressed_chunk_sequences_by_declared_length() {
     let mut channel = StaticVirtualChannel::new(RuntimeChannel::new("chunk", ChannelOptions::empty()));
