@@ -330,6 +330,14 @@ pub(super) fn blit(
                     pixel.copy_from_slice(&bytes);
                 }
             }
+            (0x55, None, None) => {
+                // DSTINVERT complements only the destination color and sets alpha to opaque.
+                let alpha_mask = pixel(format, [0, 0, 0]);
+                for pixel in dst_row.chunks_exact_mut(BYTES_PER_PIXEL) {
+                    let d = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    pixel.copy_from_slice(&(!d | alpha_mask).to_ne_bytes());
+                }
+            }
             _ => {
                 for (index, pixel) in dst_row.chunks_exact_mut(BYTES_PER_PIXEL).enumerate() {
                     let x = area.left + i32::try_from(index).unwrap_or(0);
