@@ -138,6 +138,24 @@ impl Canvas<'_> {
         (usize::try_from(y).unwrap_or(0) * self.width + usize::try_from(x).unwrap_or(0)) * BYTES_PER_PIXEL
     }
 
+    /// Copies from `dst` offset by `(dx, dy)` into `dst`, both clipped to the canvas.
+    pub(super) fn copy_within(&mut self, dst: &Rect, dx: i32, dy: i32) {
+        let row_bytes = dst.width() * BYTES_PER_PIXEL;
+        let copy_row = |y| {
+            let src = self.offset(dst.left + dx, y + dy);
+            let dst_start = self.offset(dst.left, y);
+            self.data.copy_within(src..src + row_bytes, dst_start);
+        };
+
+        // Copy bottom-up when moving down so no row overwrites a source row still needed.
+        let rows = dst.top..dst.bottom;
+        if dy < 0 {
+            rows.rev().for_each(copy_row);
+        } else {
+            rows.for_each(copy_row);
+        }
+    }
+
     /// Copies the pixels of `rect`, which must lie within the canvas, into a new surface.
     pub(super) fn copy_out(&self, rect: &Rect) -> Surface {
         let width = rect.width();
