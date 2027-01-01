@@ -347,19 +347,45 @@ impl Rdp8Decompressor {
         }
 
         output.reserve(length);
-        let history_size = self.history.len();
-        let mut source = (self.position + history_size - distance) % history_size;
-        for _ in 0..length {
-            let value = self.history[source];
-            self.history[self.position] = value;
-            self.advance(1);
-            output.push(value);
+        let mut source = if distance <= self.position {
+            self.position - distance
+        } else {
+            self.position + self.history.len() - distance
+        };
 
-            source += 1;
-            if source == history_size {
-                source = 0;
+        // For minimum-length matches, copying byte by byte costs less than setting up multiple slice copies.
+        if length == 3 {
+            for _ in 0..length {
+                self.push_literal(self.history[source], output);
+                source += 1;
+                if source == self.history.len() {
+                    source = 0;
+                }
+            }
+            return Ok(length);
+        }
+
+        let start = output.len();
+        if distance == 1 {
+            output.resize(start + length, self.history[source]);
+        } else {
+            // Read at most one period before writing back, even when it straddles the ring boundary.
+            let period = distance.min(length);
+            let first = period.min(self.history.len() - source);
+            output.extend_from_slice(&self.history[source..source + first]);
+            if first < period {
+                output.extend_from_slice(&self.history[..period - first]);
+            }
+
+            // An overlapping match repeats that period, doubling the available run at each step.
+            let mut written = period;
+            while written < length {
+                let chunk = written.min(length - written);
+                output.extend_from_within(start..start + chunk);
+                written += chunk;
             }
         }
+        self.write_history(&output[start..]);
 
         Ok(length)
     }
