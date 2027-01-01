@@ -585,6 +585,7 @@ impl DecodedImage {
         pixel_format: PixelFormat,
         clipping_rectangles: &Region,
         update_rectangle: &InclusiveRectangle,
+        first_tile: bool,
     ) -> SessionResult<InclusiveRectangle> {
         trace!("Tile: {:?}", update_rectangle);
 
@@ -596,9 +597,20 @@ impl DecodedImage {
             return Ok(InclusiveRectangle::empty());
         }
 
-        let pointer_rendering_state = self.pointer_rendering_begin(&clipping_rectangles.extents)?;
-
         let update_region = clipping_rectangles.intersect_rectangle(update_rectangle);
+        // The first applied tile accounts for the whole clip and any pointer extending beyond it.
+        // Later tiles only need to redraw the pointer where they write.
+        // Keep the frame-wide path for offscreen pointers with stale background geometry and for
+        // strides that do not fit ImageRegionMut.
+        let pointer_extent = if first_tile || !self.pointer_visible_on_screen || u16::try_from(self.stride()).is_err() {
+            &clipping_rectangles.extents
+        } else if update_region.rectangles.is_empty() {
+            return Ok(clipping_rectangles.extents.clone());
+        } else {
+            &update_region.extents
+        };
+        let pointer_rendering_state = self.pointer_rendering_begin(pointer_extent)?;
+
         for region_rectangle in &update_region.rectangles {
             let source_x = region_rectangle.left - update_rectangle.left;
             let source_y = region_rectangle.top - update_rectangle.top;
