@@ -337,6 +337,19 @@ impl RailWindow {
 
     /// Draws the window over `desktop`, only inside its window rectangles.
     fn draw(&self, desktop: &mut [u32], desktop_width: u16, desktop_height: u16) {
+        const BLOCK_PIXELS: usize = 128;
+
+        // Widen before subtracting so even extreme window offsets can be clipped safely.
+        let window_column = |x: u16| {
+            u16::try_from((i64::from(x) - i64::from(self.x)).clamp(0, i64::from(self.width)))
+                .expect("clamped column fits the window")
+        };
+        let visible_left = window_column(0);
+        let visible_right = window_column(desktop_width);
+        if visible_left == visible_right {
+            return;
+        }
+
         let whole = [ExclusiveRectangle {
             left: 0,
             top: 0,
@@ -357,29 +370,38 @@ impl RailWindow {
                 rects
                     .iter()
                     .filter(|rect| rect.top <= row && row < rect.bottom)
-                    .map(|rect| (rect.left.min(self.width), rect.right.min(self.width)))
+                    .map(|rect| (rect.left.max(visible_left), rect.right.min(visible_right)))
                     .filter(|(left, right)| left < right),
             );
             spans.sort_unstable();
             let mut drawn_to = 0;
             for &(left, right) in &spans {
-                for column in left.max(drawn_to)..right {
-                    let x = i64::from(self.x) + i64::from(column);
-                    if x < 0 || x >= i64::from(desktop_width) {
-                        continue;
-                    }
-                    let source = (usize::from(row) * usize::from(self.width) + usize::from(column)) * 4;
-                    let [red, green, blue, alpha] = [
-                        self.rgba[source],
-                        self.rgba[source + 1],
-                        self.rgba[source + 2],
-                        self.rgba[source + 3],
-                    ];
-                    let target =
-                        usize::try_from(y * i64::from(desktop_width) + x).expect("desktop pixel index fits usize");
-                    desktop[target] = blend(desktop[target], red, green, blue, alpha);
+                let left = left.max(drawn_to);
+                if right <= left {
+                    continue;
                 }
-                drawn_to = drawn_to.max(right);
+                drawn_to = right;
+
+                let len = usize::from(right - left);
+                let source = usize::from(row) * usize::from(self.width) + usize::from(left);
+                let x = i64::from(self.x) + i64::from(left);
+                let target = usize::try_from(y * i64::from(desktop_width) + x).expect("desktop pixel index fits usize");
+                let src = &self.rgba[source * 4..(source + len) * 4];
+                let dst = &mut desktop[target..target + len];
+
+                // A translucent border need not force blending the opaque interior of the row.
+                for (block, out) in src.chunks(BLOCK_PIXELS * 4).zip(dst.chunks_mut(BLOCK_PIXELS)) {
+                    let pixels = block.chunks_exact(4);
+                    if pixels.clone().all(|pixel| pixel[3] == 255) {
+                        for (pixel, target) in pixels.zip(out) {
+                            *target = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+                        }
+                    } else {
+                        for (pixel, target) in pixels.zip(out) {
+                            *target = blend(*target, pixel[0], pixel[1], pixel[2], pixel[3]);
+                        }
+                    }
+                }
             }
         }
     }
@@ -444,6 +466,39 @@ mod tests {
         assert_eq!(pixel(&frame, 4, 3), 0x00FF_0000);
         assert_eq!(pixel(&frame, 2, 2), 0);
         assert_eq!(pixel(&frame, 5, 2), 0);
+    }
+
+    // oracle: mutant clipping the destination without advancing the source or clipping the row end
+    #[test]
+    fn clipping_preserves_the_visible_pixels_of_a_mixed_alpha_row() {
+        let mut desktop = RailDesktop::new(131, 2);
+        desktop.apply_orders(&[
+            placed_at(1, 0, 0),
+            placed_at(2, -1, -1),
+            WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(MonitoredDesktop {
+                z_order: Some(vec![2, 1]),
+                ..MonitoredDesktop::default()
+            })),
+        ]);
+        fill(&mut desktop, 1, 131, 2, RED);
+        fill(&mut desktop, 2, 133, 2, BLUE);
+        let region = ExclusiveRectangle {
+            left: 129,
+            top: 1,
+            right: 131,
+            bottom: 2,
+        };
+        let pixels = [0, 0, 255, 0, 0, 0, 255, 128];
+        assert!(desktop.apply_surface_pixels(2, 133, 2, &region, &pixels));
+
+        let frame = desktop.compose().expect("windows have pixels");
+
+        // The last three visible blue pixels cover red with alpha 0, 128 and 255.
+        let mut expected = vec![0x00FF_0000; 131 * 2];
+        expected[..128].fill(0x0000_00FF);
+        expected[129] = 0x007F_0080;
+        expected[130] = 0x0000_00FF;
+        assert_eq!(frame.pixels, expected);
     }
 
     // oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdprail.c
