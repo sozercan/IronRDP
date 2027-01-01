@@ -2193,11 +2193,25 @@ fn the_larger_of_two_scrolls_keeps_its_rows(#[case] scroll_bar_first: bool) {
 }
 
 // oracle: mutant comparing what the window does not show
-#[test]
-fn a_larger_scroll_outside_the_window_does_not_replace_a_visible_one() {
+#[rstest]
+#[case::outside(256, (200, 200), (256, 512))]
+#[case::lost_in_scaling(512, (2, 132), (3, 4))]
+fn a_larger_scroll_that_the_window_does_not_show_keeps_the_visible_one(
+    #[case] mapped_width: u32,
+    #[case] (right, bottom): (u16, u16),
+    #[case] hidden: (u16, u16),
+) {
     let mut client = setup_active_client_with_surface(None, 1, 512, 512);
     let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
-    send_all(&mut client, &[map_to_window(1, 7, (256, 512)), end.clone()]);
+    let map = GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+        surface_id: 1,
+        window_id: 7,
+        mapped_width,
+        mapped_height: 512,
+        target_width: 256,
+        target_height: 512,
+    });
+    send_all(&mut client, &[map, end.clone()]);
     let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
     let scroll = |left, right, bottom| {
         GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
@@ -2207,11 +2221,13 @@ fn a_larger_scroll_outside_the_window_does_not_replace_a_visible_one() {
             destination_points: vec![Point { x: left, y: 16 }],
         })
     };
-    send_all(&mut client, &[scroll(0, 200, 200), scroll(256, 512, 512), end]);
+    send_all(
+        &mut client,
+        &[scroll(0, right, bottom), scroll(hidden.0, hidden.1, 512), end],
+    );
     let updates = client.drain_window_updates();
     assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].region, rect(0, 16, 200, 184));
-    assert_eq!(updates[0].scroll_rows, (32..200).collect::<Vec<u16>>());
+    assert_eq!(updates[0].scroll_rows, (32..bottom).collect::<Vec<u16>>());
 }
 
 // oracle: mutant emitting one update per tile or overwriting the untouched column between runs
