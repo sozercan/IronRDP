@@ -843,24 +843,32 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
-        indexed
-            .chunks_exact(source_width)
-            .rev()
-            .take(rectangle_height)
-            .enumerate()
-            .for_each(|(row_idx, row)| {
-                row.iter()
-                    .take(rectangle_width)
-                    .enumerate()
-                    .for_each(|(col_idx, &index)| {
-                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
-                        let [r, g, b] = palette[usize::from(index)];
-                        self.data[dst_idx + ri] = r;
-                        self.data[dst_idx + gi] = g;
-                        self.data[dst_idx + bi] = b;
-                        self.data[dst_idx + ai] = 0xff;
-                    })
-            });
+        let pack = |pixel: &mut [u8], [r, g, b]: [u8; 3]| {
+            pixel[ri] = r;
+            pixel[gi] = g;
+            pixel[bi] = b;
+            pixel[ai] = 0xff;
+        };
+        // Pack each color once unless there are fewer pixels to draw than palette entries.
+        let packed = (palette.len() <= rectangle_width * rectangle_height).then(|| {
+            let mut colors = [[0; DST_COLOR_DEPTH]; 256];
+            for (pixel, &color) in colors.iter_mut().zip(palette) {
+                pack(pixel, color);
+            }
+            colors
+        });
+
+        for (row_idx, row) in indexed.chunks_exact(source_width).rev().enumerate() {
+            let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+            let dst = &mut self.data[start..start + rectangle_width * DST_COLOR_DEPTH];
+            for (pixel, &index) in dst.chunks_exact_mut(DST_COLOR_DEPTH).zip(row) {
+                if let Some(colors) = &packed {
+                    pixel.copy_from_slice(&colors[usize::from(index)]);
+                } else {
+                    pack(pixel, palette[usize::from(index)]);
+                }
+            }
+        }
 
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
 

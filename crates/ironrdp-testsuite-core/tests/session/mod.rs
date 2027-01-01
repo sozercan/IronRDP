@@ -6,6 +6,7 @@ mod fast_path;
 mod fastpath_input;
 mod heartbeat;
 mod image;
+mod palette;
 pub(crate) mod rfx;
 mod save_session_info;
 mod server_notifications;
