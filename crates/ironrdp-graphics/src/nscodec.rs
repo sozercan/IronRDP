@@ -120,15 +120,25 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         Some(decode_plane(&data[cg_end..], pixel_count, "alphaPlaneByteCount")?)
     };
 
+    if chroma_subsampling == 0 {
+        // Full-resolution planes have one sample per pixel with no row padding.
+        let colors = luma
+            .iter()
+            .zip(&co)
+            .zip(&cg)
+            .map(|((&y, &co), &cg)| ycocg_to_rgb(color_loss_level, y, co, cg));
+        let pixels: Vec<_> = match alpha {
+            Some(alpha) => colors.zip(alpha).map(|((r, g, b), a)| [b, g, r, a]).collect(),
+            None => colors.map(|(r, g, b)| [b, g, r, 0xFF]).collect(),
+        };
+        return Ok(pixels.into_flattened());
+    }
+
     let mut pixels = Vec::with_capacity(pixel_count * 4);
     for y in 0..h {
         for x in 0..w {
             let luma_index = y * luma_width + x;
-            let chroma_index = if chroma_subsampling == 0 {
-                y * chroma_width + x
-            } else {
-                (y / 2) * chroma_width + x / 2
-            };
+            let chroma_index = (y / 2) * chroma_width + x / 2;
             let (red, green, blue) =
                 ycocg_to_rgb(color_loss_level, luma[luma_index], co[chroma_index], cg[chroma_index]);
 
