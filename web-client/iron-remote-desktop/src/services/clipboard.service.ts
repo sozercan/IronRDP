@@ -14,6 +14,36 @@ function throwIronError(message: string): never {
     };
 }
 
+function clipboardValuesEqual(previous: string | Uint8Array | undefined, current: string | Uint8Array): boolean {
+    if (typeof current === 'string') {
+        return previous === current;
+    }
+    if (!(previous instanceof Uint8Array) || previous.length !== current.length) {
+        return false;
+    }
+
+    // Compare complete words without copying, then check the tail or the entire image for unaligned views.
+    const length = current.length;
+    let byte = 0;
+    if (length >= 4 && previous.byteOffset % 4 === 0 && current.byteOffset % 4 === 0) {
+        const words = Math.floor(length / 4);
+        const a = new Uint32Array(previous.buffer, previous.byteOffset, words);
+        const b = new Uint32Array(current.buffer, current.byteOffset, words);
+        for (let word = 0; word < words; word++) {
+            if (a[word] !== b[word]) {
+                return false;
+            }
+        }
+        byte = words * 4;
+    }
+    for (; byte < length; byte++) {
+        if (previous[byte] !== current[byte]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export class ClipboardService {
     private remoteDesktopService: RemoteDesktopService;
     private module: RemoteDesktopModule;
@@ -432,25 +462,13 @@ export class ClipboardService {
                 const blob = await item.getType(kind);
                 const value = blobIsString ? await blob.text() : new Uint8Array(await blob.arrayBuffer());
 
-                const is_equal = blobIsString
-                    ? function (a: string | Uint8Array | undefined, b: string | Uint8Array | undefined) {
-                          return a === b;
-                      }
-                    : function (a: string | Uint8Array | undefined, b: string | Uint8Array | undefined) {
-                          if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
-                              return false;
-                          }
-
-                          return a.length === b.length && a.every((v, i) => v === b[i]);
-                      };
-
                 const previousValue = this.lastClientClipboardItems[kind];
 
-                if (!is_equal(previousValue, value)) {
+                if (!clipboardValuesEqual(previousValue, value)) {
                     // When the local clipboard updates, we need to compare it with the last data received from the server.
                     // If it's identical, the clipboard was updated with the server's data, so we shouldn't send this data
                     // to the server.
-                    if (is_equal(this.lastReceivedClipboardData[kind], value)) {
+                    if (clipboardValuesEqual(this.lastReceivedClipboardData[kind], value)) {
                         this.lastClientClipboardItems[kind] = this.lastReceivedClipboardData[kind];
                     }
                     // One of mime types has changed, we need to update the clipboard cache
