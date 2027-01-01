@@ -48,6 +48,9 @@ fn a_captured_key_access_unit_is_self_contained() {
 #[test]
 fn three_and_four_byte_start_codes_delimit_the_same_units() {
     let mut mixed = annex_b(THREE, &[&SPS]);
+    // oracle: mutant returning an empty unit or skipping the PPS after consecutive start codes
+    mixed.extend_from_slice(FOUR);
+    mixed.extend_from_slice(THREE);
     mixed.extend(annex_b(FOUR, &[&PPS]));
     mixed.extend(annex_b(THREE, &[&IDR]));
 
@@ -270,6 +273,21 @@ fn idr_slice(pps_id: u32) -> Vec<u8> {
         .exp_golomb(pps_id)
         .exp_golomb(0)
         .nal(0x65)
+}
+
+// oracle: spec ITU-T H.264 §7.3.1, §7.3.3, §9.1 (the third code names the PPS after removing prevention bytes)
+#[test]
+fn an_escaped_slice_header_needs_the_entire_pps_id() {
+    let slice = Bits::default()
+        .exp_golomb(0x7FFF_FFFF) // 31 leading zeros and a 31-bit suffix of zeros.
+        .exp_golomb(7)
+        .exp_golomb(255)
+        .nal(0x65);
+    let complete = annex_b(THREE, &[&slice]);
+    let truncated = annex_b(THREE, &[&slice[..slice.len() - 1]]);
+
+    assert_eq!(AccessUnit::parse(&complete).slice_pps, [255]);
+    assert!(AccessUnit::parse(&truncated).malformed);
 }
 
 /// Parameter sets announced under alternating ids are resolved slice to PPS to SPS, so a decoder

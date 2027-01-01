@@ -11,6 +11,9 @@
 
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use memchr::memmem::Finder;
 
 /// `nal_unit_type` of a coded slice of a non-IDR picture.
 const NAL_SLICE: u8 = 1;
@@ -70,8 +73,14 @@ impl<'a> Iterator for NalUnits<'a> {
 
     fn next(&mut self) -> Option<&'a [u8]> {
         loop {
-            if self.rest.is_empty() {
-                return None;
+            match self.rest {
+                [] => return None,
+                // Consecutive start codes delimit an empty unit.
+                [0, 0, 1, rest @ ..] | [0, 0, 0, 1, rest @ ..] => {
+                    self.rest = rest;
+                    continue;
+                }
+                _ => {}
             }
             let (unit, rest) = match find_start_code(self.rest) {
                 Some((at, after)) => (&self.rest[..at], &self.rest[after..]),
@@ -88,9 +97,15 @@ impl<'a> Iterator for NalUnits<'a> {
 
 /// The offset of the first `00 00 01` in `data`, and the offset just past it.
 fn find_start_code(data: &[u8]) -> Option<(usize, usize)> {
-    data.windows(3)
-        .position(|window| window == [0, 0, 1])
-        .map(|at| (at, at + 3))
+    const PREFIX: &[u8] = &[0, 0, 1];
+    static FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(PREFIX));
+
+    // For tiny NAL units, a few direct comparisons beat calling the searcher.
+    data.windows(PREFIX.len())
+        .take(8)
+        .position(|window| window == PREFIX)
+        .or_else(|| FINDER.find(data))
+        .map(|at| (at, at + PREFIX.len()))
 }
 
 /// `nal_unit_type` of a NAL unit, or `None` for an empty one or one with `forbidden_zero_bit` set.
@@ -102,7 +117,14 @@ pub fn nal_unit_type(unit: &[u8]) -> Option<u8> {
 /// The leading identifiers of a NAL unit's RBSP: the Exp-Golomb codes after the header byte and
 /// `skip_bytes` fixed bytes.
 fn leading_codes<const N: usize>(unit: &[u8], skip_bytes: usize) -> Option<[u32; N]> {
-    let rbsp = unescape(unit.get(1..)?);
+    // Each code takes at most 63 bits (31 leading zeros, a one and 31 suffix bits).
+    // At most one prevention byte follows each pair of RBSP bytes.
+    let max_rbsp_bytes = skip_bytes + N * 8;
+    let max_payload_bytes = max_rbsp_bytes + max_rbsp_bytes / 2;
+    let payload = unit.get(1..)?;
+    let prefix = &payload[..payload.len().min(max_payload_bytes)];
+    let unescaped = prefix.contains(&3).then(|| unescape(prefix));
+    let rbsp = unescaped.as_deref().unwrap_or(prefix);
     let mut bits = BitReader::new(rbsp.get(skip_bytes..)?);
     let mut codes = [0; N];
     for code in &mut codes {
