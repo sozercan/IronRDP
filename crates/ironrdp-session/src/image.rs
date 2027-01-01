@@ -641,57 +641,9 @@ impl DecodedImage {
         update_rectangle: &InclusiveRectangle,
         source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
-        if !self.rect_fits(update_rectangle) {
-            debug!(
-                "Skipping rgb16 update {:?} outside image bounds {}x{}",
-                update_rectangle, self.width, self.height,
-            );
-            return Ok(InclusiveRectangle::empty());
-        }
-
-        const SRC_COLOR_DEPTH: usize = 2;
-        const DST_COLOR_DEPTH: usize = 4;
-
-        Self::require_bitmap_data_size(rgb16, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
-
-        let image_width = usize::from(self.width);
-        let rectangle_width = usize::from(update_rectangle.width());
-        let source_width = usize::from(source_width);
-        let rectangle_height = usize::from(update_rectangle.height());
-        let top = usize::from(update_rectangle.top);
-        let left = usize::from(update_rectangle.left);
-        let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
-
-        let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
-
-        rgb16
-            .chunks_exact(source_width * SRC_COLOR_DEPTH)
-            .rev()
-            .take(rectangle_height)
-            .enumerate()
-            .for_each(|(row_idx, row)| {
-                row.chunks_exact(SRC_COLOR_DEPTH)
-                    .take(rectangle_width)
-                    .enumerate()
-                    .for_each(|(col_idx, src_pixel)| {
-                        let rgb16_value = u16::from_le_bytes(
-                            src_pixel
-                                .try_into()
-                                .expect("src_pixel contains exactly two u8 elements"),
-                        );
-                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
-
-                        let [r, g, b] = rdp_16bit_to_rgb(rgb16_value);
-                        self.data[dst_idx + ri] = r;
-                        self.data[dst_idx + gi] = g;
-                        self.data[dst_idx + bi] = b;
-                        self.data[dst_idx + ai] = 0xff;
-                    })
-            });
-
-        let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
-
-        Ok(update_rectangle)
+        self.apply_packed_bitmap(rgb16, update_rectangle, source_width, |pixel| {
+            rdp_16bit_to_rgb(u16::from_le_bytes(pixel))
+        })
     }
 
     /// Apply a 15-bit (RGB555) bitmap. Bottom-up row order, 2 bytes per pixel.
@@ -701,57 +653,9 @@ impl DecodedImage {
         update_rectangle: &InclusiveRectangle,
         source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
-        if !self.rect_fits(update_rectangle) {
-            debug!(
-                "Skipping rgb15 update {:?} outside image bounds {}x{}",
-                update_rectangle, self.width, self.height,
-            );
-            return Ok(InclusiveRectangle::empty());
-        }
-
-        const SRC_COLOR_DEPTH: usize = 2;
-        const DST_COLOR_DEPTH: usize = 4;
-
-        Self::require_bitmap_data_size(rgb15, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
-
-        let image_width = usize::from(self.width);
-        let rectangle_width = usize::from(update_rectangle.width());
-        let source_width = usize::from(source_width);
-        let rectangle_height = usize::from(update_rectangle.height());
-        let top = usize::from(update_rectangle.top);
-        let left = usize::from(update_rectangle.left);
-        let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
-
-        let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
-
-        rgb15
-            .chunks_exact(source_width * SRC_COLOR_DEPTH)
-            .rev()
-            .take(rectangle_height)
-            .enumerate()
-            .for_each(|(row_idx, row)| {
-                row.chunks_exact(SRC_COLOR_DEPTH)
-                    .take(rectangle_width)
-                    .enumerate()
-                    .for_each(|(col_idx, src_pixel)| {
-                        let rgb15_value = u16::from_le_bytes(
-                            src_pixel
-                                .try_into()
-                                .expect("src_pixel contains exactly two u8 elements"),
-                        );
-                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
-
-                        let [r, g, b] = rdp_15bit_to_rgb(rgb15_value);
-                        self.data[dst_idx + ri] = r;
-                        self.data[dst_idx + gi] = g;
-                        self.data[dst_idx + bi] = b;
-                        self.data[dst_idx + ai] = 0xff;
-                    })
-            });
-
-        let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
-
-        Ok(update_rectangle)
+        self.apply_packed_bitmap(rgb15, update_rectangle, source_width, |pixel| {
+            rdp_15bit_to_rgb(u16::from_le_bytes(pixel))
+        })
     }
 
     /// Apply a 24-bit BGR bitmap. RLE 24bpp decompresses to BGR byte order,
@@ -763,52 +667,60 @@ impl DecodedImage {
         update_rectangle: &InclusiveRectangle,
         source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
+        self.apply_packed_bitmap(bgr24, update_rectangle, source_width, |[b, g, r]| [r, g, b])
+    }
+
+    fn apply_packed_bitmap<const SRC_COLOR_DEPTH: usize>(
+        &mut self,
+        data: &[u8],
+        update_rectangle: &InclusiveRectangle,
+        source_width: u16,
+        decode: impl Fn([u8; SRC_COLOR_DEPTH]) -> [u8; 3],
+    ) -> SessionResult<InclusiveRectangle> {
+        const DST_COLOR_DEPTH: usize = 4;
+
         if !self.rect_fits(update_rectangle) {
             debug!(
-                "Skipping bgr24 update {:?} outside image bounds {}x{}",
+                "Skipping packed bitmap update {:?} outside image bounds {}x{}",
                 update_rectangle, self.width, self.height,
             );
             return Ok(InclusiveRectangle::empty());
         }
+        Self::require_bitmap_data_size(data, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
 
-        const SRC_COLOR_DEPTH: usize = 3;
-        const DST_COLOR_DEPTH: usize = 4;
-
-        Self::require_bitmap_data_size(bgr24, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
-
+        let stride = usize::from(source_width) * SRC_COLOR_DEPTH;
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
-        let source_width = usize::from(source_width);
-        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
-
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
-        bgr24
-            .chunks_exact(source_width * SRC_COLOR_DEPTH)
-            .rev()
-            .take(rectangle_height)
-            .enumerate()
-            .for_each(|(row_idx, row)| {
-                row.chunks_exact(SRC_COLOR_DEPTH)
-                    .take(rectangle_width)
-                    .enumerate()
-                    .for_each(|(col_idx, src_pixel)| {
-                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
+        // Read whole bottom-up source rows, but write only the visible rectangle.
+        for (y, row) in data.chunks_exact(stride).rev().enumerate() {
+            let start = ((top + y) * image_width + left) * DST_COLOR_DEPTH;
+            let dst = &mut self.data[start..start + rectangle_width * DST_COLOR_DEPTH];
+            let src = row
+                .chunks_exact(SRC_COLOR_DEPTH)
+                .map(|pixel| decode(pixel.try_into().expect("exact pixel chunk")));
+            let pixels = dst.chunks_exact_mut(DST_COLOR_DEPTH).zip(src);
 
-                        // BGR -> RGB channel swap
-                        self.data[dst_idx + ri] = src_pixel[2];
-                        self.data[dst_idx + gi] = src_pixel[1];
-                        self.data[dst_idx + bi] = src_pixel[0];
-                        self.data[dst_idx + ai] = 0xff;
-                    })
-            });
+            // Fixed channel order lets the compiler vectorize the common RGBA and RGBX cases.
+            if [ri, gi, bi, ai] == [0, 1, 2, 3] {
+                for (out, [r, g, b]) in pixels {
+                    out.copy_from_slice(&[r, g, b, 0xff]);
+                }
+            } else {
+                for (out, [r, g, b]) in pixels {
+                    out[ri] = r;
+                    out[gi] = g;
+                    out[bi] = b;
+                    out[ai] = 0xff;
+                }
+            }
+        }
 
-        let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
-
-        Ok(update_rectangle)
+        self.pointer_rendering_end(pointer_rendering_state)
     }
 
     /// Apply an 8-bit palette-indexed bitmap. Each source byte is a palette index.

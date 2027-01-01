@@ -1019,3 +1019,45 @@ fn nscodec_is_advertised_only_when_enabled() {
         })
     ));
 }
+
+// oracle: reference bottom-up rows of blue/green and red/purple, scaling each channel by 255 / maximum and rounding.
+// Purple uses red 17/31 and blue 16/31. The high bit of the RGB555 red pixel must be ignored.
+// The third pixel and any byte padding in each row are outside the destination.
+#[rstest::rstest]
+#[case::rgb555(15, &[31, 0, 0xe0, 3, 1, 2, 3, 4, 0, 0xfc, 16, 0x44, 5, 6, 7, 8])]
+#[case::rgb565(16, &[31, 0, 0xe0, 7, 1, 2, 3, 4, 0, 0xf8, 16, 0x88, 5, 6, 7, 8])]
+#[case::bgr24(24, &[255, 0, 0, 0, 255, 0, 1, 2, 3, 4, 5, 6, 0, 0, 255, 132, 0, 140, 7, 8, 9, 10, 11, 12])]
+fn packed_bitmap_crops_each_row_before_expanding_pixels(
+    #[case] bits_per_pixel: u16,
+    #[case] bitmap_data: &[u8],
+    #[values(PixelFormat::RgbA32, PixelFormat::ABgr32)] format: PixelFormat,
+) {
+    let mut image = DecodedImage::new(format, 4, 3);
+    let update = BitmapUpdateData {
+        rectangles: vec![BitmapData {
+            rectangle: InclusiveRectangle {
+                left: 1,
+                top: 1,
+                right: 2,
+                bottom: 2,
+            },
+            width: 3,
+            height: 2,
+            bits_per_pixel,
+            compression_flags: Compression::empty(),
+            compressed_data_header: None,
+            bitmap_data,
+        }],
+    };
+    processor().process_bitmap_update(&mut image, update).unwrap();
+
+    let mut expected = [[0; 4]; 12];
+    expected[5] = [255, 0, 0, 255];
+    expected[6] = [140, 0, 132, 255];
+    expected[9] = [0, 0, 255, 255];
+    expected[10] = [0, 255, 0, 255];
+    let [r, g, b, a] = format.channel_offsets();
+    for (pixel, rgba) in image.data().chunks_exact(4).zip(expected) {
+        assert_eq!([pixel[r], pixel[g], pixel[b], pixel[a]], rgba);
+    }
+}
