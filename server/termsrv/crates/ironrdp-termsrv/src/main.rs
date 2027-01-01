@@ -4017,6 +4017,46 @@ mod windows_main {
     }
 
     fn capture_bitmap_update(size: DesktopSize) -> anyhow::Result<BitmapUpdate> {
+        capture_bitmap_update_with(size, |_| None)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaptureChange {
+        Blank,
+        Unchanged,
+        Changed,
+    }
+
+    fn capture_helper_bitmap_update(
+        size: DesktopSize,
+        previous: Option<&BitmapUpdate>,
+    ) -> anyhow::Result<(BitmapUpdate, CaptureChange)> {
+        let mut change = CaptureChange::Changed;
+        let mut capture = || {
+            capture_bitmap_update_with(size, |pixels| {
+                if is_probably_blank_bgra32(pixels) {
+                    change = CaptureChange::Blank;
+                    return None;
+                }
+                let prev = previous?;
+                if prev.width.get() == size.width && prev.height.get() == size.height && prev.data.as_ref() == pixels {
+                    change = CaptureChange::Unchanged;
+                    return Some(prev);
+                }
+                None
+            })
+        };
+        let bitmap = match capture() {
+            Err(_) if sync_thread_to_input_desktop() => capture(),
+            result => result,
+        }?;
+        Ok((bitmap, change))
+    }
+
+    fn capture_bitmap_update_with<'a>(
+        size: DesktopSize,
+        reusable: impl FnOnce(&[u8]) -> Option<&'a BitmapUpdate>,
+    ) -> anyhow::Result<BitmapUpdate> {
         thread_local! {
             static SURFACE: core::cell::RefCell<Option<CachedCaptureSurface>> = const { core::cell::RefCell::new(None) };
         }
@@ -4042,7 +4082,7 @@ mod windows_main {
             return Err(anyhow!("GetDC returned a null screen device context"));
         }
 
-        let result = SURFACE.with(|slot| -> anyhow::Result<Vec<u8>> {
+        let result = SURFACE.with(|slot| -> anyhow::Result<_> {
             let mut slot = slot.borrow_mut();
             let needs_recreate = slot
                 .as_ref()
@@ -4129,7 +4169,8 @@ mod windows_main {
 
             // SAFETY: `bits_ptr` points to the mapped DIB section of `frame_len` bytes populated by BitBlt.
             let slice = unsafe { core::slice::from_raw_parts(surface.bits_ptr, frame_len) };
-            Ok(slice.to_vec())
+            // Only owned pixels may outlive the borrowed DIB.
+            Ok(reusable(slice).map_or_else(|| slice.to_vec().into(), |prev| prev.data.clone()))
         });
 
         // SAFETY: `screen_dc` was acquired with `GetDC` and must be released.
@@ -4146,7 +4187,7 @@ mod windows_main {
             width,
             height,
             format: PixelFormat::BgrA32,
-            data: data.into(),
+            data,
             stride,
         })
     }
@@ -6779,17 +6820,12 @@ mod windows_main {
         loop {
             let _ = sync_thread_to_input_desktop();
             let desktop_size = desktop_size_from_gdi().context("failed to query current desktop size")?;
-            let captured = match capture_bitmap_update(desktop_size) {
-                Ok(bitmap) => Ok(bitmap),
-                Err(_) if sync_thread_to_input_desktop() => capture_bitmap_update(desktop_size),
-                Err(error) => Err(error),
-            };
-            match captured {
-                Ok(bitmap) => {
+            match capture_helper_bitmap_update(desktop_size, last_frame.as_ref()) {
+                Ok((bitmap, change)) => {
                     if let Some(input_stream) = input_stream.take() {
                         cursor_stream = Some(enable_helper_input(input_marker, input_stream).await?);
                     }
-                    let is_blank = is_probably_blank_bgra32(bitmap.data.as_ref());
+                    let is_blank = change == CaptureChange::Blank;
                     let suppress_transient_blank = if is_blank && last_frame.is_some() {
                         let start = blank_since.get_or_insert_with(Instant::now);
                         start.elapsed() < FIRST_FRAME_BLANK_GRACE
@@ -6797,13 +6833,7 @@ mod windows_main {
                         blank_since = None;
                         false
                     };
-                    let unchanged = !is_blank
-                        && last_frame.as_ref().is_some_and(|prev| {
-                            prev.width == bitmap.width
-                                && prev.height == bitmap.height
-                                && prev.data.as_ref() == bitmap.data.as_ref()
-                        });
-                    if !unchanged && !suppress_transient_blank {
+                    if change != CaptureChange::Unchanged && !suppress_transient_blank {
                         // RemoteFX encoding stays in the server process, where the
                         // client-selected codec ID and entropy coder are available.
                         write_capture_frame(&mut stream, &bitmap).await?;
@@ -6938,17 +6968,12 @@ mod windows_main {
                 sleep(CAPTURE_INTERVAL).await;
                 continue;
             }
-            let captured = match capture_bitmap_update(desktop_size) {
-                Ok(bitmap) => Ok(bitmap),
-                Err(_) if sync_thread_to_input_desktop() => capture_bitmap_update(desktop_size),
-                Err(error) => Err(error),
-            };
-            match captured {
-                Ok(bitmap) => {
+            match capture_helper_bitmap_update(desktop_size, last_frame.as_ref()) {
+                Ok((bitmap, change)) => {
                     if let Some(input_stream) = input_stream.take() {
                         cursor_stream = Some(enable_helper_input(input_marker, input_stream).await?);
                     }
-                    let is_blank = is_probably_blank_bgra32(bitmap.data.as_ref());
+                    let is_blank = change == CaptureChange::Blank;
                     let suppress_transient_blank = if is_blank && last_frame.is_some() {
                         let start = blank_since.get_or_insert_with(Instant::now);
                         start.elapsed() < FIRST_FRAME_BLANK_GRACE
@@ -6956,13 +6981,7 @@ mod windows_main {
                         blank_since = None;
                         false
                     };
-                    let unchanged = !is_blank
-                        && last_frame.as_ref().is_some_and(|prev| {
-                            prev.width == bitmap.width
-                                && prev.height == bitmap.height
-                                && prev.data.as_ref() == bitmap.data.as_ref()
-                        });
-                    if !unchanged && !suppress_transient_blank {
+                    if change != CaptureChange::Unchanged && !suppress_transient_blank {
                         seq = seq.wrapping_add(1);
                         slot_idx = (slot_idx + 1) % SHM_FB_SLOTS;
 
