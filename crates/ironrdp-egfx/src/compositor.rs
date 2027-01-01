@@ -268,6 +268,8 @@ struct Surface {
     unrecorded: Option<ExclusiveRectangle>,
     /// SolidFill uses the original pixel format even after a separate alpha update.
     pixel_format: PixelFormat,
+    /// Whether the end of the frame paints all of it on the output, for what [`Compositor::output_window`] showed.
+    owes_output: bool,
     /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
     /// starting transparent, and an XRGB surface's once an Alpha codec command, or a copy of
     /// pixels that had alpha, set it, starting from opaque.
@@ -301,6 +303,8 @@ struct WindowMapping {
     mapped_height: u16,
     target_width: u16,
     target_height: u16,
+    /// Whether this stands for the output ([`Compositor::output_window`]), which has no alpha.
+    is_output: bool,
 }
 
 impl WindowMapping {
@@ -342,6 +346,7 @@ impl WindowMapping {
             mapped_height,
             target_width,
             target_height,
+            is_output: false,
         })
     }
 }
@@ -352,13 +357,38 @@ struct OutputMapping {
     origin: (u32, u32),
     target_width: u32,
     target_height: u32,
+    /// When the surface was mapped, and when it was drawn last, by [`Compositor::output_steps`].
+    mapped_at: u64,
+    drawn_at: u64,
+}
+
+/// Why the output takes its surface back from [`Compositor::output_window`].
+#[derive(Debug, Clone, Copy)]
+enum ReleaseOutput {
+    /// The output starts empty.
+    Reset,
+    /// Another surface comes over it.
+    Other,
+    /// The surface itself goes away or moves, so this is the last chance to show it.
+    Leaves,
 }
 
 impl Surface {
+    /// Whether the output shows this surface, also through the window that stands for it.
+    fn is_on_output(&self) -> bool {
+        self.mapping.is_some() || self.window.is_some_and(|window| window.is_output)
+    }
+
+    /// Whether the client shows the alpha of this surface. MS-RDPEGFX 3.3.5.1: only the Alpha codec
+    /// changes it then.
+    fn shows_alpha(&self) -> bool {
+        self.has_alpha && self.window.is_some_and(|window| !window.is_output)
+    }
+
     /// Read a target-space window region from the final surface.
     fn window_pixels(&self, window: WindowMapping, region: &ExclusiveRectangle, format: WindowPixelFormat) -> Vec<u8> {
         // MS-RDPEGFX 3.3.5.1: only the Alpha codec gives a window-mapped surface its alpha.
-        let finish_row = match (format, self.has_alpha) {
+        let finish_row = match (format, self.shows_alpha()) {
             (WindowPixelFormat::Rgba, true) => |_: &mut [u8]| {},
             (WindowPixelFormat::Rgba, false) => make_opaque,
             (WindowPixelFormat::PremultipliedBgra, true) => premultiply_bgra,
@@ -385,6 +415,8 @@ impl Surface {
                     origin: (0, 0),
                     target_width,
                     target_height,
+                    mapped_at: 0,
+                    drawn_at: 0,
                 },
                 region,
                 finish_row,
@@ -404,7 +436,7 @@ impl Surface {
     fn settle(&mut self, rect: &ExclusiveRectangle, delivered: bool) {
         let stride = usize::from(self.width) * BYTES_PER_PIXEL;
         // MS-RDPEGFX 3.3.5.1: see `Compositor::apply_bitmap`.
-        let keep_alpha = self.has_alpha && self.window.is_some();
+        let keep_alpha = self.shows_alpha();
         for picture in self
             .pictures
             .iter_mut()
@@ -590,6 +622,12 @@ pub(crate) struct Compositor {
     /// full paint holds another. Undelivered updates have weak references.
     scrolls: BTreeMap<u64, (u16, Arc<()>)>,
     window_format: WindowPixelFormat,
+    /// The window that stands for the output while one surface covers all of it.
+    output_window: Option<u64>,
+    /// Counts how often a surface was mapped to the output or drawn there.
+    output_steps: u64,
+    /// When a surface that left the output was drawn there last. The output can still show that.
+    leftover_at: u64,
     /// Whether the client paints pictures itself.
     window_pictures: bool,
     /// Pictures that a surface, an update or the client may still hold, with their size in bytes.
@@ -600,6 +638,10 @@ impl Compositor {
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn set_window_pixel_format(&mut self, format: WindowPixelFormat) {
         self.window_format = format;
+    }
+
+    pub(crate) fn set_output_window(&mut self, window_id: Option<u64>) {
+        self.output_window = window_id;
     }
 
     #[cfg_attr(feature = "__test", visibility::make(pub))]
@@ -803,7 +845,7 @@ impl Compositor {
         let Some(window) = surface.window else {
             return;
         };
-        let opaque = !surface.has_alpha;
+        let opaque = !surface.shows_alpha();
         // The budget refused a paint of this frame, which can have the alpha that a picture is to keep.
         let mut is_refused = surface.missed.is_some();
         let mut updates = Vec::new();
@@ -863,6 +905,7 @@ impl Compositor {
             output_width: self.output_width,
             output_height: self.output_height,
             window_format: self.window_format,
+            output_window: self.output_window,
             window_pictures: self.window_pictures,
             // The client can still hold these.
             live_pictures: core::mem::take(&mut self.live_pictures),
@@ -918,8 +961,16 @@ impl Compositor {
     /// [3.3.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f39e0c2d-004e-400e-8ef2-7f52d1f62d49
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn reset(&mut self, width: u32, height: u32) {
+        let previous = (self.output_width, self.output_height);
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
+        if previous != (self.output_width, self.output_height) {
+            // Its surface does not cover the new output, and its updates have the previous size.
+            self.release_output_window(ReleaseOutput::Reset);
+        } else if let Some(window_id) = self.output_window {
+            // A client paints all of its output again after a reset, and this is where it gets the desktop from.
+            self.repaint_window(window_id);
+        }
         // Retire only committed desktop deltas clipped to the previous output.
         // Pending draws belong to their surfaces and window updates have independent bounds.
         self.ready = Vec::new();
@@ -1064,6 +1115,7 @@ impl Compositor {
                 foreign: Vec::new(),
                 missed: None,
                 unrecorded: None,
+                owes_output: false,
                 pixel_format,
                 has_alpha: pixel_format == PixelFormat::ARgb,
                 pictures: Vec::new(),
@@ -1100,11 +1152,16 @@ impl Compositor {
     /// Handle `DeleteSurface`.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn delete_surface(&mut self, id: u16) {
+        self.leave_output_window(id);
         self.forget_scrolls(id);
         self.release_window(id);
         self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
+            if let Some(mapping) = surface.mapping {
+                self.leftover_at = self.leftover_at.max(mapping.drawn_at);
+                self.restore_output_window();
+            }
         }
     }
 
@@ -1130,6 +1187,12 @@ impl Compositor {
         target_width: u32,
         target_height: u32,
     ) {
+        if self.map_surface_to_output_window(id, (origin_x, origin_y), (target_width, target_height)) {
+            return;
+        }
+        self.leave_output_window(id);
+        self.release_output_window(ReleaseOutput::Other);
+        self.output_steps += 1;
         // Only windows have pictures.
         self.settle_undelivered(id);
         self.forget_scrolls(id);
@@ -1139,6 +1202,8 @@ impl Compositor {
             origin: (origin_x, origin_y),
             target_width,
             target_height,
+            mapped_at: self.output_steps,
+            drawn_at: self.output_steps,
         };
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
@@ -1149,6 +1214,105 @@ impl Compositor {
         let (w, h) = (surface.width, surface.height);
         // The whole surface becomes visible at its new origin.
         self.record_dirty(id, 0, 0, w, h);
+    }
+
+    /// Presents a surface as [`Self::output_window`], if it covers the output and is alone there.
+    fn map_surface_to_output_window(&mut self, id: u16, origin: (u32, u32), target: (u32, u32)) -> bool {
+        let Some(window_id) = self.output_window else {
+            return false;
+        };
+        let covers_output = origin == (0, 0) && target == (self.output_width.into(), self.output_height.into());
+        let is_alone = self
+            .surfaces
+            .iter()
+            .all(|(other, surface)| *other == id || !surface.is_on_output());
+        let Some(surface) = self.surfaces.get(&id).filter(|_| covers_output && is_alone) else {
+            return false;
+        };
+        let mapped = (surface.width.into(), surface.height.into());
+        self.map_surface_to(id, window_id, mapped, target, true)
+    }
+
+    /// Returns to the output window once a single surface covers the output, and all others that drew there did so
+    /// before it was mapped. Windows can map the new surface of a desktop that changes its size before it deletes
+    /// the previous one.
+    fn restore_output_window(&mut self) {
+        if self.output_window.is_none() {
+            return;
+        }
+        let mut mapped = self
+            .surfaces
+            .iter()
+            .filter_map(|(id, surface)| Some((*id, surface.mapping?)));
+        if let (Some((id, last)), None) = (mapped.next(), mapped.next())
+            && self.leftover_at < last.mapped_at
+        {
+            let target = (last.target_width, last.target_height);
+            self.map_surface_to_output_window(id, last.origin, target);
+        }
+    }
+
+    /// Leaves on the output what a surface shows there, before it goes away.
+    fn leave_output_window(&mut self, id: u16) {
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if surface.window.is_some_and(|window| window.is_output) {
+            self.release_output_window(ReleaseOutput::Leaves);
+        } else if core::mem::take(&mut surface.owes_output) {
+            let rect = whole(surface.width, surface.height);
+            self.snapshot_committed();
+            self.materialize_desktop(vec![DirtyRegion { surface_id: id, rect }], 0);
+        }
+    }
+
+    /// Returns the surface of the output window to the output, with what the window shows.
+    fn release_output_window(&mut self, why: ReleaseOutput) {
+        let Some(window_id) = self.output_window else {
+            return;
+        };
+        let Some(id) = self
+            .surfaces
+            .iter()
+            .find(|(_, surface)| surface.window.is_some_and(|window| window.is_output))
+            .map(|(id, _)| *id)
+        else {
+            return;
+        };
+        self.forget_scrolls(id);
+        self.release_window(id);
+        self.snapshot_committed();
+        let now = self.output_steps;
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        surface.settle_all();
+        if let Some(window) = surface.window.take() {
+            surface.mapping = Some(OutputMapping {
+                origin: (0, 0),
+                target_width: window.target_width.into(),
+                target_height: window.target_height.into(),
+                mapped_at: now,
+                drawn_at: now,
+            });
+        }
+        surface.missed = None;
+        surface.owes_output = matches!(why, ReleaseOutput::Other);
+        let rect = whole(surface.width, surface.height);
+        // The client would paint these after the output.
+        let mut dropped = 0;
+        self.ready_windows.retain(|update| {
+            let is_kept = update.window_id != window_id;
+            dropped += if is_kept { 0 } else { update.charge() };
+            is_kept
+        });
+        self.release(dropped);
+        match why {
+            ReleaseOutput::Reset => {}
+            // The frame that is open can still draw to it, and must not show before its end.
+            ReleaseOutput::Other => self.record_dirty(id, rect.left, rect.top, rect.right, rect.bottom),
+            ReleaseOutput::Leaves => self.materialize_desktop(vec![DirtyRegion { surface_id: id, rect }], 0),
+        }
     }
 
     /// Handle `MapSurfaceToWindow` and `MapSurfaceToScaledWindow`: present the surface's
@@ -1163,6 +1327,28 @@ impl Compositor {
     /// mapping, leaves the surface visible until the server maps it again.
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn map_surface_to_window(&mut self, id: u16, window_id: u64, mapped: (u32, u32), target: (u32, u32)) {
+        if self.output_window == Some(window_id) {
+            debug!(id, window_id, "Ignoring a window with the ID of the output");
+            return;
+        }
+        let is_presentable = self.surfaces.get(&id).is_some_and(|surface| {
+            WindowMapping::new(window_id, (surface.width, surface.height), mapped, target).is_some()
+        });
+        if is_presentable {
+            self.leave_output_window(id);
+        }
+        self.map_surface_to(id, window_id, mapped, target, false);
+    }
+
+    /// Returns whether the mapping can be presented.
+    fn map_surface_to(
+        &mut self,
+        id: u16,
+        window_id: u64,
+        mapped: (u32, u32),
+        target: (u32, u32),
+        is_output: bool,
+    ) -> bool {
         self.snapshot_committed();
         // What the previous surface drew comes before the whole window is painted from this one.
         if let Some(previous) = self.owners.get(&window_id).copied()
@@ -1171,7 +1357,7 @@ impl Compositor {
             self.settle_undelivered(previous);
         }
         let Some(surface) = self.surfaces.get_mut(&id) else {
-            return;
+            return false;
         };
         let Some(window) = WindowMapping::new(window_id, (surface.width, surface.height), mapped, target) else {
             debug!(
@@ -1181,8 +1367,9 @@ impl Compositor {
                 ?target,
                 "Surface window mapping cannot be presented"
             );
-            return;
+            return false;
         };
+        let window = WindowMapping { is_output, ..window };
         if let Some(previous) = surface.window
             && self
                 .scrolls
@@ -1197,7 +1384,10 @@ impl Compositor {
             self.owners.remove(&previous.window_id);
         }
         self.scrolls.remove(&window_id);
-        surface.mapping = None;
+        if let Some(mapping) = surface.mapping.take() {
+            // The output can still show it.
+            self.leftover_at = self.leftover_at.max(mapping.drawn_at);
+        }
         surface.window = Some(window);
         surface.foreign.clear();
         // The window is painted as a whole, and never late from the surface that it had before.
@@ -1205,6 +1395,7 @@ impl Compositor {
         self.owners.insert(window_id, id);
         // The mapped area becomes visible in its window.
         self.record_dirty(id, 0, 0, window.mapped_width, window.mapped_height);
+        true
     }
 
     /// Write a decoded RGBA8888 bitmap into a surface sub-rectangle (the output of
@@ -1226,7 +1417,7 @@ impl Compositor {
             self.settle(surface_id, dest);
         }
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
-            if surface.has_alpha && surface.window.is_some() {
+            if surface.shows_alpha() {
                 // MS-RDPEGFX 3.3.5.1: a non-Alpha codec copies only the color channels into a
                 // window-mapped surface, leaving the alpha the Alpha codec set.
                 blit_color_region(surface.canvas_mut(), x, y, w, h, rgba);
@@ -1259,7 +1450,7 @@ impl Compositor {
             let stride = usize::from(surface.width) * BYTES_PER_PIXEL;
             let start = usize::from(y) * stride + usize::from(x) * BYTES_PER_PIXEL;
             // MS-RDPEGFX 3.3.5.1: see `apply_bitmap`.
-            let keep_alpha = surface.has_alpha && surface.window.is_some();
+            let keep_alpha = surface.shows_alpha();
             if let Some(out) = surface.data.get_mut(start..) {
                 picture.region_to_rgba_rows(&visible, out, stride, keep_alpha);
             }
@@ -1663,6 +1854,7 @@ impl Compositor {
     pub(crate) fn end_frame(&mut self) {
         self.drawing = false;
         for surface in self.surfaces.values_mut() {
+            surface.owes_output = false;
             if let Some(rect) = surface.unrecorded.take()
                 && surface.window.is_some()
             {
@@ -2202,6 +2394,7 @@ impl Compositor {
             surface = same;
         }
         let first_dirty = surface.first_dirty;
+        let is_on_output = surface.mapping.is_some();
         let left = sx.min(surface.width);
         let top = sy.min(surface.height);
         let right = sx.saturating_add(sw).min(surface.width);
@@ -2216,6 +2409,16 @@ impl Compositor {
             right,
             bottom,
         };
+        if is_on_output && self.output_window.is_some() {
+            self.output_steps += 1;
+            if let Some(mapping) = self
+                .surfaces
+                .get_mut(&surface_id)
+                .and_then(|surface| surface.mapping.as_mut())
+            {
+                mapping.drawn_at = self.output_steps;
+            }
+        }
 
         // Repeated paints of one region are the cheap half of the amplification
         // deferral addresses: a PDU naming the same rectangle 65,535 times collapses

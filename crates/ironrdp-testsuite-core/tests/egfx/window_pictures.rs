@@ -13,9 +13,9 @@ use ironrdp_egfx::decode::{
 };
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV104Flags, CapabilitySet, Codec1Type,
-    Color, CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledWindowPdu,
-    PixelFormat, Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu,
-    SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
+    Color, CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToScaledOutputPdu,
+    MapSurfaceToScaledWindowPdu, PixelFormat, Point, QuantQuality, ResetGraphicsPdu, SolidFillPdu, StartFramePdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
 };
 use ironrdp_graphics::zgfx::wrap_uncompressed;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -153,27 +153,33 @@ impl Session {
     }
 
     fn with_decoder(decoder: Decoder, pictures: bool, pixel_format: PixelFormat) -> Self {
+        let mut session = Self::unopened(decoder, |client| client.with_window_pictures(pictures));
+        session.open(pixel_format);
+        session
+    }
+
+    fn unopened(decoder: Decoder, configure: impl FnOnce(GraphicsPipelineClient) -> GraphicsPipelineClient) -> Self {
         let reads = Arc::clone(&decoder.reads);
-        let client =
-            GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(decoder))).with_window_pictures(pictures);
-        let mut session = Self {
-            client,
+        Self {
+            client: configure(GraphicsPipelineClient::new(Box::new(Handler), Some(Box::new(decoder)))),
             size: (0, 0),
             canvas: Vec::new(),
             scrolls: None,
             reads,
             pictures: 0,
-        };
-        session.open(pixel_format);
-        session
+        }
     }
 
-    /// Creates the surface and maps it to the window.
-    fn open(&mut self, pixel_format: PixelFormat) {
+    fn confirm_capabilities(&mut self) {
         let confirm = CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_5 {
             flags: CapabilitiesV104Flags::empty(),
         });
         self.send(&GfxPdu::CapabilitiesConfirm(confirm));
+    }
+
+    /// Creates the surface and maps it to the window.
+    fn open(&mut self, pixel_format: PixelFormat) {
+        self.confirm_capabilities();
         self.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 1,
             width: WIDTH,
@@ -816,4 +822,382 @@ fn a_backlog_of_pictures_ends_with_the_last_one() {
     assert_eq!(canvas, play(false, &seeds[999..]).0);
     let paint = usize::from(WIDTH) * usize::from(HEIGHT) * 4;
     assert!(queued * paint <= 512 << 20, "{queued} pictures");
+}
+
+/// The desktop as a client paints it, from the output alone or also from the window that stands for it.
+struct Desktop {
+    session: Session,
+    has_window: bool,
+}
+
+impl Desktop {
+    fn new(has_window: bool, formats: [PixelFormat; 2]) -> Self {
+        let mut session = Session::unopened(Decoder::default(), |client| {
+            client
+                .with_window_pictures(true)
+                .with_output_window(has_window.then_some(WINDOW_ID))
+        });
+        session.confirm_capabilities();
+        session.send(&GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: u32::from(WIDTH),
+            height: u32::from(HEIGHT),
+            monitors: vec![],
+        }));
+        for (surface_id, pixel_format) in [1, 2].into_iter().zip(formats) {
+            session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id,
+                width: WIDTH,
+                height: HEIGHT,
+                pixel_format,
+            }));
+        }
+        session.size = (WIDTH, HEIGHT);
+        session.canvas = [0, 0, 0, 255].repeat(usize::from(WIDTH) * usize::from(HEIGHT));
+        Self { session, has_window }
+    }
+
+    fn frame(&mut self, commands: &[GfxPdu]) {
+        let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+        for command in commands.iter().chain([&end]) {
+            let bytes = wrap_uncompressed(&encode_vec(command).expect("the PDU encodes"));
+            self.session
+                .client
+                .process(0, &bytes)
+                .expect("the client processes the PDU");
+        }
+    }
+
+    /// Like `composite_graphics_pipeline`, first the output and then the windows.
+    fn paint(&mut self) {
+        let stride = usize::from(WIDTH) * 4;
+        for update in self.session.client.drain_output() {
+            let region = update.region;
+            let bytes = usize::from(region.right - region.left) * 4;
+            for (y, pixels) in (region.top..region.bottom).zip(update.data.chunks_exact(bytes)) {
+                let to = usize::from(y) * stride + usize::from(region.left) * 4;
+                self.session.canvas[to..to + bytes].copy_from_slice(pixels);
+            }
+        }
+        for update in self.session.client.drain_window_updates() {
+            if update.window_id == WINDOW_ID {
+                assert!(self.has_window);
+                self.session.apply(&update);
+            }
+        }
+        // The output has no alpha.
+        self.session.canvas.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+    }
+}
+
+fn to_output(surface_id: u16, origin: (u32, u32), target: (u16, u16)) -> GfxPdu {
+    GfxPdu::MapSurfaceToScaledOutput(MapSurfaceToScaledOutputPdu {
+        surface_id,
+        output_origin_x: origin.0,
+        output_origin_y: origin.1,
+        target_width: u32::from(target.0),
+        target_height: u32::from(target.1),
+    })
+}
+
+/// With `overlay`, the second surface only covers a part of the first one, and can go away. Otherwise either
+/// covers the desktop, so every pixel always belongs to a surface.
+fn output_command(overlay: bool) -> impl Strategy<Value = Vec<GfxPdu>> {
+    let draw = (command(), any::<bool>())
+        .prop_filter("windows have their own test", |(command, _)| {
+            !matches!(command, GfxPdu::MapSurfaceToScaledWindow(_))
+        })
+        .prop_map(|(command, second)| vec![if second { on_second_surface(command) } else { command }]);
+    let full = |id| vec![to_output(id, (0, 0), (WIDTH, HEIGHT))];
+    let second = if overlay {
+        prop_oneof![
+            Just(vec![to_output(2, (30, 20), (WIDTH, HEIGHT))]),
+            Just(vec![to_output(2, (0, 0), (WIDTH, HEIGHT - 40))]),
+            // The output shows it until the first surface paints there again.
+            Just(vec![
+                GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 }),
+                GfxPdu::CreateSurface(CreateSurfacePdu {
+                    surface_id: 2,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    pixel_format: PixelFormat::XRgb,
+                }),
+            ]),
+            Just(vec![
+                GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 }),
+                GfxPdu::CreateSurface(CreateSurfacePdu {
+                    surface_id: 2,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    pixel_format: PixelFormat::XRgb,
+                }),
+                to_output(1, (0, 0), (WIDTH, HEIGHT)),
+            ]),
+        ]
+        .boxed()
+    } else {
+        Just(full(2)).boxed()
+    };
+    prop_oneof![8 => draw, 1 => Just(full(1)), 1 => second]
+}
+
+// oracle: mutant the desktop arrives as pixels of the output, or keeps an alpha
+#[test]
+fn a_desktop_as_a_window_gets_pictures_and_row_copies() {
+    let mut desktop = Desktop::new(true, [PixelFormat::ARgb; 2]);
+    let mut updates = |commands: &[GfxPdu]| {
+        desktop.frame(commands);
+        assert!(desktop.session.client.drain_output().is_empty());
+        desktop.session.client.drain_window_updates()
+    };
+
+    let first = updates(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        (first[0].window_id, first[0].width, first[0].height),
+        (WINDOW_ID, WIDTH, HEIGHT)
+    );
+    assert!(first[0].data.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    let _scrolls = first[0].track_scrolls().expect("a full paint");
+
+    let scroll = updates(&[copy(&rect(0, 20, WIDTH, HEIGHT), (0, 0))]);
+    assert_eq!(scroll[0].scroll_rows.first(), Some(&20));
+
+    for seed in 0..3 {
+        let video = updates(&[
+            picture(seed, &[rect(0, 0, WIDTH, 280)]),
+            alpha(&rect(0, 280, WIDTH, HEIGHT), 9),
+        ]);
+        assert!(
+            video
+                .iter()
+                .any(|update| update.picture.as_ref().is_some_and(|picture| picture.opaque))
+        );
+        let pixels = video.iter().flat_map(|update| update.data.chunks_exact(4));
+        assert!(pixels.into_iter().all(|pixel| pixel[3] == 255));
+    }
+    assert_eq!(desktop.session.reads.load(Ordering::Relaxed), 0);
+}
+
+// oracle: mutant updates for the previous size of the desktop arrive after its reset
+#[test]
+fn a_desktop_as_a_window_follows_the_output() {
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    desktop.frame(&[
+        to_output(1, (0, 0), (WIDTH, HEIGHT)),
+        picture(1, &[rect(0, 0, WIDTH, HEIGHT)]),
+    ]);
+    let (width, height) = (WIDTH * 2, HEIGHT * 2);
+
+    // Windows then draws at half the resolution.
+    desktop.frame(&[
+        GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: u32::from(width),
+            height: u32::from(height),
+            monitors: vec![],
+        }),
+        to_output(2, (0, 0), (width, height)),
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        on_second_surface(picture(2, &[rect(0, 0, WIDTH, HEIGHT)])),
+    ]);
+
+    assert!(
+        desktop.session.client.drain_output().is_empty(),
+        "the window has all of it"
+    );
+    let updates = desktop.session.client.drain_window_updates();
+    assert!(!updates.is_empty());
+    assert!(
+        updates
+            .iter()
+            .all(|update| (update.width, update.height) == (width, height))
+    );
+    assert!(updates.last().is_some_and(|update| update.picture.is_some()));
+}
+
+// oracle: mutant only the next change arrives, or a picture, which needs what the client painted before the reset
+#[test]
+fn a_desktop_as_a_window_arrives_again_after_a_reset_to_the_same_size() {
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+    desktop.frame(&[picture(1, &[rect(0, 0, WIDTH, HEIGHT)])]);
+    desktop.paint();
+
+    let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: u32::from(WIDTH),
+        height: u32::from(HEIGHT),
+        monitors: vec![],
+    });
+    let bytes = wrap_uncompressed(&encode_vec(&reset).expect("the PDU encodes"));
+    desktop
+        .session
+        .client
+        .process(0, &bytes)
+        .expect("the client processes the PDU");
+    let updates = desktop.session.client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].region, rect(0, 0, WIDTH, HEIGHT));
+    assert!(updates[0].picture.is_none());
+    desktop.frame(&[picture(2, &[rect(0, 0, WIDTH, HEIGHT)])]);
+    let next = desktop.session.client.drain_window_updates();
+    assert!(next.iter().all(|update| update.picture.is_some()));
+}
+
+// oracle: mutant the desktop never becomes a window again
+#[test]
+fn a_desktop_is_a_window_while_one_surface_covers_it() {
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    let mut kinds = |commands: &[GfxPdu]| {
+        desktop.frame(commands);
+        let client = &mut desktop.session.client;
+        (
+            !client.drain_output().is_empty(),
+            !client.drain_window_updates().is_empty(),
+        )
+    };
+
+    assert_eq!(kinds(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]), (false, true));
+    assert_eq!(kinds(&[to_output(2, (100, 0), (WIDTH, HEIGHT))]), (true, false));
+    assert_eq!(kinds(&[fill(&rect(0, 0, 50, 50), 1)]), (true, false));
+    // What it covered is still to see.
+    let delete = GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 });
+    assert_eq!(kinds(&[delete]), (false, false));
+    assert_eq!(kinds(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]), (false, true));
+    assert_eq!(kinds(&[fill(&rect(0, 0, 50, 50), 2)]), (false, true));
+}
+
+// oracle: mutant switching between the window and the output shows a frame before its end, or loses the window
+#[test]
+fn a_desktop_leaves_its_window_only_for_what_the_output_shows() {
+    let everything = rect(0, 0, WIDTH, HEIGHT);
+    let mut desktop = Desktop::new(true, [PixelFormat::XRgb; 2]);
+    desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT)), fill(&everything, 1)]);
+    desktop.paint();
+
+    // A window that cannot be shown changes nothing.
+    let mut unpresentable = map(WIDTH, HEIGHT);
+    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut unpresentable {
+        map.window_id = WINDOW_ID + 1;
+        map.target_width = 0;
+    }
+    desktop.frame(&[unpresentable, fill(&rect(0, 0, 9, 9), 2)]);
+    assert!(desktop.session.client.drain_output().is_empty());
+    assert_eq!(desktop.session.client.drain_window_updates().len(), 1);
+
+    // The frame of the second surface is still open.
+    for command in [fill(&everything, 3), to_output(2, (30, 20), (WIDTH, HEIGHT))] {
+        let bytes = wrap_uncompressed(&encode_vec(&command).expect("the PDU encodes"));
+        desktop
+            .session
+            .client
+            .process(0, &bytes)
+            .expect("the client processes the PDU");
+    }
+    assert!(desktop.session.client.drain_output().is_empty());
+    assert!(desktop.session.client.drain_window_updates().is_empty());
+    desktop.frame(&[]);
+    let shown = desktop.session.client.drain_output();
+    assert_eq!(shown[0].region, everything);
+    assert_eq!(shown[0].data[0], 200, "the red of the fill");
+}
+
+// oracle: mutant a surface that goes away in the frame that brings another one takes a finished frame along
+#[test]
+fn a_desktop_keeps_a_finished_frame_that_the_client_did_not_take_yet() {
+    let play = |has_window: bool, leave: &GfxPdu| {
+        let mut desktop = Desktop::new(has_window, [PixelFormat::XRgb; 2]);
+        desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+        desktop.paint();
+        desktop.frame(&[fill(&rect(0, 0, WIDTH, HEIGHT), 1)]);
+        desktop.frame(&[to_output(2, (30, 20), (WIDTH, HEIGHT)), leave.clone()]);
+        desktop.paint();
+        desktop.session.canvas
+    };
+
+    for leave in [
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        to_output(1, (400, 200), (WIDTH, HEIGHT)),
+    ] {
+        assert!(play(true, &leave) == play(false, &leave));
+    }
+}
+
+// oracle: mutant only the surface that was deleted last leaves something behind
+#[test]
+fn a_desktop_keeps_what_other_surfaces_left_behind() {
+    let delete = |surface_id| GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id });
+    let mut to_window = map(WIDTH, HEIGHT);
+    if let GfxPdu::MapSurfaceToScaledWindow(map) = &mut to_window {
+        map.surface_id = 3;
+        map.window_id = WINDOW_ID + 1;
+    }
+    let play = |has_window: bool, leave: &GfxPdu| {
+        let mut desktop = Desktop::new(has_window, [PixelFormat::XRgb; 2]);
+        desktop.session.send(&GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 3,
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format: PixelFormat::XRgb,
+        }));
+        let on = |id, value| match fill(&rect(0, 0, WIDTH, HEIGHT), value) {
+            GfxPdu::SolidFill(mut pdu) => {
+                pdu.surface_id = id;
+                GfxPdu::SolidFill(pdu)
+            }
+            pdu => pdu,
+        };
+        let full = |id| to_output(id, (0, 0), (WIDTH, HEIGHT));
+        for commands in [
+            vec![on(1, 1), full(1)],
+            vec![on(2, 2), full(2)],
+            vec![on(3, 3), to_output(3, (30, 20), (WIDTH, HEIGHT))],
+            vec![leave.clone()],
+            vec![delete(1)],
+        ] {
+            desktop.frame(&commands);
+            desktop.paint();
+        }
+        desktop.session.canvas
+    };
+
+    for leave in [delete(3), to_window] {
+        assert!(play(true, &leave) == play(false, &leave));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// A desktop that arrives as a window ends each frame with the pixels of one that arrives as the output.
+    // oracle: property both desktops show the same after every frame
+    #[test]
+    fn a_desktop_looks_the_same_as_a_window(
+        frames in any::<bool>().prop_flat_map(|overlay| {
+            prop::collection::vec(prop::collection::vec(output_command(overlay), 1..5), 1..9)
+        }),
+        formats in prop::sample::select(vec![[PixelFormat::XRgb; 2], [PixelFormat::ARgb; 2], [PixelFormat::ARgb, PixelFormat::XRgb]]),
+        is_slow in any::<bool>(),
+    ) {
+        let mut output = Desktop::new(false, formats);
+        let mut window = Desktop::new(true, formats);
+        for desktop in [&mut output, &mut window] {
+            desktop.frame(&[to_output(1, (0, 0), (WIDTH, HEIGHT))]);
+        }
+        for (index, commands) in frames.iter().enumerate() {
+            for desktop in [&mut output, &mut window] {
+                desktop.frame(&commands.concat());
+                if !is_slow {
+                    desktop.paint();
+                }
+            }
+            if !is_slow {
+                let difference = output.session.canvas.iter().zip(&window.session.canvas).position(|(a, b)| a != b);
+                let place = difference.map(|at| (at / 4 % usize::from(WIDTH), at / 4 / usize::from(WIDTH)));
+                prop_assert_eq!(place, None, "frame {}", index);
+            }
+        }
+        for desktop in [&mut output, &mut window] {
+            desktop.paint();
+        }
+        prop_assert!(output.session.canvas == window.session.canvas);
+    }
 }

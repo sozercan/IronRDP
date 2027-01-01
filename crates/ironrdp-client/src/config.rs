@@ -176,6 +176,7 @@ pub struct Config {
     pub(crate) background_graphics: bool,
     pub(crate) window_pixel_format: WindowPixelFormat,
     pub(crate) window_pictures: bool,
+    pub(crate) output_window: Option<u64>,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -1357,6 +1358,7 @@ pub struct ConfigBuilder {
     background_graphics: bool,
     window_pixel_format: WindowPixelFormat,
     window_pictures: bool,
+    output_window: Option<u64>,
     #[cfg(feature = "parallel-graphics")]
     parallel_graphics: Option<bool>,
     #[cfg(feature = "vmconnect")]
@@ -2198,6 +2200,22 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_window_pictures(mut self, enabled: bool) -> Self {
         self.window_pictures = enabled;
+        self
+    }
+
+    /// Receive the desktop as updates of the window `window_id`, like those of RemoteApp windows.
+    ///
+    /// This lasts while a single surface of the graphics pipeline covers the desktop. Updates of the desktop itself
+    /// can still arrive before, after and between them, and have to be painted in order.
+    /// The default is `None`, which delivers only those.
+    ///
+    /// This has no effect without [`RdpClient::with_desktop_updates`], as snapshots of the desktop would lack what
+    /// arrives like this, or with [`Self::with_pointer_software_rendering`], which draws on the desktop itself.
+    ///
+    /// [`RdpClient::with_desktop_updates`]: crate::rdp::RdpClient::with_desktop_updates
+    #[must_use]
+    pub fn with_output_window(mut self, window_id: Option<u64>) -> Self {
+        self.output_window = window_id;
         self
     }
 
@@ -3776,6 +3794,7 @@ impl ConfigBuilder {
             background_graphics: self.background_graphics,
             window_pixel_format: self.window_pixel_format,
             window_pictures: self.window_pictures,
+            output_window: self.output_window,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
