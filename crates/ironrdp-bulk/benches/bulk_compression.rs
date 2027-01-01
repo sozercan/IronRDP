@@ -119,6 +119,18 @@ fn bench_compress_decompress(c: &mut Criterion, ct: CompressionType, data: &[u8]
                 );
             });
 
+            // Include setup and teardown so deferring allocations to the first packet cannot hide their cost.
+            group.bench_function(BenchmarkId::new("first_receive", data.len()), |b| {
+                b.iter(|| {
+                    let mut receiver = BulkCompressor::new(ct);
+                    black_box(
+                        receiver
+                            .decompress(black_box(&compressed), black_box(test_flags))
+                            .expect("bulk decompression should succeed"),
+                    );
+                });
+            });
+
             group.finish();
         }
     }
