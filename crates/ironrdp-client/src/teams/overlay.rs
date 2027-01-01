@@ -296,9 +296,14 @@ impl<'a> Canvas<'a> {
             return;
         };
         let picture = placement.picture;
-        // The byte offset in a frame row of the pixel each tile column shows, or `None` where the picture leaves the
-        // tile black.
-        let columns: Vec<Option<usize>> = (tile.x..tile.x + i64::from(tile.width))
+        let Some(stride) = usize::try_from(frame.width)
+            .ok()
+            .and_then(|width| width.checked_mul(4 /* RGBA */))
+        else {
+            return;
+        };
+        // Map each column to a byte offset, using the end of the row for black bars.
+        let columns: Vec<usize> = (tile.x..tile.x + i64::from(tile.width))
             .map(|x| {
                 let column = source_offset(x - picture.x, picture.width, frame.width)?;
                 let column = if placement.mirrored {
@@ -306,12 +311,15 @@ impl<'a> Canvas<'a> {
                 } else {
                     column
                 };
-                usize::try_from(column).ok().map(|column| column * 4 /* RGBA */)
+                usize::try_from(column).ok().map(|x| x * 4 /* RGBA */)
             })
+            .map(|offset| offset.unwrap_or(stride))
             .collect();
-        let stride = usize::try_from(frame.width)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(4 /* RGBA */);
+        let to_rgb = |bytes: &[u8]| {
+            bytes
+                .first_chunk::<4>()
+                .map_or(BACKGROUND, |&rgba| u32::from_be_bytes(rgba) >> 8)
+        };
         let canvas_width = u64::from(self.area.width);
         // The whole tile without a visible region, else its visible parts.
         let whole = placement.visible.is_none().then_some(tile);
@@ -332,10 +340,13 @@ impl<'a> Canvas<'a> {
             let Some(columns) = columns.get(first_column..).and_then(|columns| columns.get(..width)) else {
                 continue;
             };
+            // At native width the visible columns are consecutive unless mirrored or crossing a black bar.
+            let contiguous = if picture.width == frame.width && !placement.mirrored {
+                columns.first().copied().zip(width.checked_mul(4 /* RGBA */))
+            } else {
+                None
+            };
             for y in area.y..area.y + i64::from(area.height) {
-                let row = source_offset(y - picture.y, picture.height, frame.height)
-                    .and_then(|row| usize::try_from(row).ok())
-                    .map(|row| row.saturating_mul(stride));
                 let Some(start) = u64::try_from(y - self.area.y)
                     .ok()
                     .and_then(|top| usize::try_from(top * canvas_width + left).ok())
@@ -345,20 +356,22 @@ impl<'a> Canvas<'a> {
                 let Some(slots) = self.pixels.get_mut(start..).and_then(|slots| slots.get_mut(..width)) else {
                     continue;
                 };
-                for (slot, column) in slots.iter_mut().zip(columns) {
-                    let pixel = match (row, column) {
-                        (Some(row), Some(column)) => {
-                            let start = row.saturating_add(*column);
-                            match frame.rgba.get(start..start.saturating_add(3)) {
-                                Some(&[red, green, blue]) => {
-                                    (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
-                                }
-                                _ => BACKGROUND,
-                            }
-                        }
-                        _ => BACKGROUND,
-                    };
-                    *slot = self.alpha | pixel;
+                let Some(row) = source_offset(y - picture.y, picture.height, frame.height)
+                    .and_then(|row| usize::try_from(row).ok())
+                    .and_then(|row| row.checked_mul(stride))
+                    .and_then(|start| frame.rgba.get(start..)?.get(..stride))
+                else {
+                    slots.fill(self.alpha | BACKGROUND);
+                    continue;
+                };
+                if let Some(span) = contiguous.and_then(|(start, len)| row.get(start..)?.get(..len)) {
+                    for (slot, rgba) in slots.iter_mut().zip(span.chunks_exact(4 /* RGBA */)) {
+                        *slot = self.alpha | to_rgb(rgba);
+                    }
+                } else {
+                    for (slot, &column) in slots.iter_mut().zip(columns) {
+                        *slot = self.alpha | to_rgb(row.get(column..).unwrap_or_default());
+                    }
                 }
             }
         }

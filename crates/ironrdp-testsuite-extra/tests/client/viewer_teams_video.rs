@@ -599,6 +599,27 @@ fn remote_app_frame_clips_each_element_to_its_window() {
     assert_eq!(shown.len(), 100 * 50);
 }
 
+// oracle: mutant a clipped unscaled row starts at the wrong source pixel or keeps the frame's alpha
+#[test]
+fn clipped_unscaled_video_uses_the_visible_columns_and_window_alpha() {
+    // The 4 by 2 picture sits between one-pixel black bars in the 4 by 4 box.
+    // Window 1 clips the top picture row and left column, and the visible region hides one more column.
+    let mut overlay = TeamsVideoOverlay::default();
+    let mut element = placed((99, 98, 103, 102), &[(101, 98, 103, 102)]);
+    element.object_fit = ObjectFit::Contain;
+    overlay.apply(changed(1, element));
+    let transparent = [0xab, 0xcd, 0xef, 0];
+    overlay.apply(picture(
+        1,
+        frame(4, 2, &[RED, RED, RED, RED, RED, RED, transparent, BLUE]),
+    ));
+
+    let pixels = window_pixels(&overlay, 1, 0xFF);
+
+    assert_eq!(&pixels[..4], &[SESSION_PIXEL, 0xFFAB_CDEF, 0xFF00_00FF, SESSION_PIXEL]);
+    assert_eq!(window_pixel(&pixels, 1, 1), 0xFF00_0000);
+}
+
 // oracle: mutant video pixels left transparent in a RemoteApp window whose content has alpha
 #[test]
 fn remote_app_video_is_opaque_in_windows_with_alpha() {
