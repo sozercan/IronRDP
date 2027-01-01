@@ -61,13 +61,25 @@ impl LogBuffer {
     ///
     /// Panics if another thread holding the log buffer lock panicked.
     pub fn query(&self, substring: Option<&str>) -> Vec<String> {
+        self.query_with_limit(substring, None)
+    }
+
+    pub(crate) fn query_with_limit(&self, substring: Option<&str>, last: Option<usize>) -> Vec<String> {
         let inner = self.inner.lock().expect("log buffer poisoned");
-        inner
+        let matches = inner
             .lines
             .iter()
-            .filter(|line| substring.is_none_or(|needle| line.contains(needle)))
-            .cloned()
-            .collect()
+            .filter(|line| substring.is_none_or(|needle| line.contains(needle)));
+
+        if let Some(last) = last.filter(|&n| n < inner.lines.len()) {
+            // Find the newest matches first, then restore chronological order outside the lock.
+            let mut lines: Vec<_> = matches.rev().take(last).cloned().collect();
+            drop(inner);
+            lines.reverse();
+            lines
+        } else {
+            matches.cloned().collect()
+        }
     }
 
     /// Removes every retained line.
