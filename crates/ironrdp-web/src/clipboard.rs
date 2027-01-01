@@ -534,7 +534,7 @@ impl WasmClipboard {
                         }
                     },
                     Some(FORMAT_MIME_PNG_NAME) | Some(FORMAT_PNG_NAME) => {
-                        Some(ClipboardItem::new_binary(MIME_PNG, response.data().to_owned()))
+                        Some(ClipboardItem::new_binary(MIME_PNG, response.into_data().into_owned()))
                     }
                     _ => {
                         // Not supported format
