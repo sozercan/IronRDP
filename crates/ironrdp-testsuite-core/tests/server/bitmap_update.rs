@@ -188,6 +188,35 @@ fn bitmap_update_of_odd_width_has_scan_width_divisible_by_4() {
 }
 
 #[test]
+fn bitmap_update_pads_each_argb_row_with_its_last_color() {
+    let update = BitmapUpdate {
+        format: PixelFormat::ARgb32,
+        stride: NonZeroUsize::new(12).unwrap(),
+        data: vec![
+            0, 1, 2, 3, 0, 4, 5, 6, 99, 99, 99, 99, // Top row with stride padding.
+            0, 7, 8, 9, 0, 10, 11, 12, // Bottom row without trailing bytes.
+        ]
+        .into(),
+        ..bitmap(0, 0, 2, 2)
+    };
+    let mut rgb = Vec::new();
+    for_each_tile(&encode(update), |tile| {
+        BitmapStreamDecoder::default()
+            .decode_bitmap_stream_to_rgb24(tile.bitmap_data, &mut rgb, tile.width.into(), tile.height.into())
+            .unwrap();
+    });
+    // oracle: property round-trip (ARGB pixels become bottom-up RGB without alpha)
+    // oracle: mutant padding with stride bytes or stale pixels instead of the last color of each row
+    assert_eq!(
+        rgb,
+        [
+            7, 8, 9, 10, 11, 12, 10, 11, 12, 10, 11, 12, // Bottom row.
+            1, 2, 3, 4, 5, 6, 4, 5, 6, 4, 5, 6, // Top row.
+        ]
+    );
+}
+
+#[test]
 fn bitmap_update_after_a_larger_one_is_sent_as_on_its_own() {
     let small = bitmap(8, 4, 67, 3);
     let sent = encode_in_turn(&[bitmap(0, 0, 136, 70), small.clone()]);

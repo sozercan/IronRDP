@@ -1,14 +1,10 @@
 use ironrdp_core::{Encode as _, WriteCursor, cast_int, cast_length};
-use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_graphics::rdp6::{
-    ABgrChannels, ARgbChannels, BgrAChannels, BitmapEncodeError, BitmapStreamEncoder, RgbAChannels,
-};
+use ironrdp_graphics::rdp6::{BitmapEncodeError, BitmapStreamEncoder};
 use ironrdp_pdu::bitmap::{self, BitmapData, BitmapUpdateData, Compression};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 
 use crate::BitmapUpdate;
 
-// PERF: we could also remove the need for this buffer
 #[derive(Clone)]
 pub(crate) struct BitmapEncoder {
     buffer: Vec<u8>,
@@ -53,6 +49,7 @@ impl BitmapEncoder {
             cast_int!("tile count", usize::from(tiles_x) * usize::from(tiles_y)).map_err(BitmapEncodeError::Encode)?;
         BitmapUpdateData::encode_header(total, &mut cursor).map_err(BitmapEncodeError::Encode)?;
 
+        let [ri, gi, bi, _] = bitmap.format.channel_offsets();
         for ty in 0..tiles_y {
             let top = ty * Self::TILE;
             let tile_h = Self::TILE.min(height - top);
@@ -67,17 +64,30 @@ impl BitmapEncoder {
                 let row_len = usize::from(tile_w) * bytes_per_pixel;
                 let col = usize::from(left) * bytes_per_pixel;
 
-                let encoder = BitmapStreamEncoder::new(usize::from(enc_w), usize::from(tile_h));
-                let len = {
-                    let pad = usize::from(enc_w - tile_w);
-                    // Planar bitmaps are bottom-up.
-                    let pixels = (usize::from(top)..usize::from(top + tile_h)).rev().flat_map(|y| {
-                        let row = &bitmap.data[y * stride + col..y * stride + col + row_len];
-                        let last = &row[row_len - bytes_per_pixel..];
-                        row.chunks(bytes_per_pixel).chain(core::iter::repeat_n(last, pad))
-                    });
-                    Self::encode_iter(encoder, bitmap.format, pixels, self.buffer.as_mut_slice())?
-                };
+                // Split each tile into bottom-up planes once, rather than walking the strided pixels for each channel.
+                // At 64x64 the planes take at most 12 KiB, leaving room for the header and up to two RLE bytes per sample.
+                let scan_width = usize::from(enc_w);
+                let plane_len = scan_width * usize::from(tile_h);
+                let (red, rest) = self.buffer.split_at_mut(plane_len);
+                let (green, rest) = rest.split_at_mut(plane_len);
+                let (blue, compressed) = rest.split_at_mut(plane_len);
+                let pad = usize::from(enc_w - tile_w);
+                for (i, y) in (usize::from(top)..usize::from(top + tile_h)).rev().enumerate() {
+                    let row = &bitmap.data[y * stride + col..y * stride + col + row_len];
+                    let last = &row[row_len - bytes_per_pixel..];
+                    let pixels = row.chunks_exact(bytes_per_pixel).chain(core::iter::repeat_n(last, pad));
+                    for (x, pixel) in pixels.enumerate() {
+                        let index = i * scan_width + x;
+                        red[index] = pixel[ri];
+                        green[index] = pixel[gi];
+                        blue[index] = pixel[bi];
+                    }
+                }
+                let len = BitmapStreamEncoder::new(scan_width, usize::from(tile_h)).encode_channels_stream(
+                    (red.iter().copied(), green.iter().copied(), blue.iter().copied()),
+                    compressed,
+                    true,
+                )?;
 
                 let (compression_flags, compressed_data_header) = if self.compression_header {
                     let header = bitmap::CompressedDataHeader {
@@ -109,7 +119,7 @@ impl BitmapEncoder {
                     bits_per_pixel: u16::from(bitmap.format.bytes_per_pixel()) * 8,
                     compression_flags,
                     compressed_data_header,
-                    bitmap_data: &self.buffer[..len],
+                    bitmap_data: &compressed[..len],
                 };
 
                 data.encode(&mut cursor).map_err(BitmapEncodeError::Encode)?;
@@ -117,32 +127,5 @@ impl BitmapEncoder {
         }
 
         Ok(cursor.pos())
-    }
-
-    fn encode_iter<'a, P>(
-        mut encoder: BitmapStreamEncoder,
-        format: PixelFormat,
-        src: P,
-        dst: &mut [u8],
-    ) -> Result<usize, BitmapEncodeError>
-    where
-        P: Iterator<Item = &'a [u8]> + Clone,
-    {
-        let written = match format {
-            PixelFormat::ARgb32 | PixelFormat::XRgb32 => {
-                encoder.encode_pixels_stream::<_, ARgbChannels>(src, dst, true)?
-            }
-            PixelFormat::RgbA32 | PixelFormat::RgbX32 => {
-                encoder.encode_pixels_stream::<_, RgbAChannels>(src, dst, true)?
-            }
-            PixelFormat::ABgr32 | PixelFormat::XBgr32 => {
-                encoder.encode_pixels_stream::<_, ABgrChannels>(src, dst, true)?
-            }
-            PixelFormat::BgrA32 | PixelFormat::BgrX32 => {
-                encoder.encode_pixels_stream::<_, BgrAChannels>(src, dst, true)?
-            }
-        };
-
-        Ok(written)
     }
 }
