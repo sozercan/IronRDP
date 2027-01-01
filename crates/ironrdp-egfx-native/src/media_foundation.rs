@@ -485,22 +485,39 @@ fn nv12_to_rgba(nv12: &[u8], width: usize, height: usize, stride: usize, matrix:
     }
     let (luma, chroma) = nv12.split_at(luma_size);
     let (scale, black, [v_to_r, u_to_g, v_to_g, u_to_b]) = coefficients(matrix);
-    let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
-    for y in 0..height {
+    let pixel = |luma: u8, u: u8, v: u8| {
+        let luma = (i32::from(luma) - black) * scale + (1 << 15);
+        let u = i32::from(u) - 128;
+        let v = i32::from(v) - 128;
+        [
+            clamp_channel((luma + v_to_r * v) >> 16),
+            clamp_channel((luma - u_to_g * u - v_to_g * v) >> 16),
+            clamp_channel((luma + u_to_b * u) >> 16),
+            0xFF,
+        ]
+    };
+    let mut rgba = vec![0; width.checked_mul(height)?.checked_mul(4)?];
+    if rgba.is_empty() {
+        return Some(rgba);
+    }
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
         let luma_row = &luma[y * stride..][..width];
         let chroma_row = &chroma[(y / 2) * stride..][..width.next_multiple_of(2).min(stride)];
-        for (x, luma) in luma_row.iter().enumerate() {
-            let pair = (x / 2) * 2;
-            let (Some(u), Some(v)) = (chroma_row.get(pair), chroma_row.get(pair + 1)) else {
-                return None;
-            };
-            let luma = (i32::from(*luma) - black) * scale + (1 << 15);
-            let u = i32::from(*u) - 128;
-            let v = i32::from(*v) - 128;
-            rgba.push(clamp_channel((luma + v_to_r * v) >> 16));
-            rgba.push(clamp_channel((luma - u_to_g * u - v_to_g * v) >> 16));
-            rgba.push(clamp_channel((luma + u_to_b * u) >> 16));
-            rgba.push(0xFF);
+        // Two adjacent pixels share one interleaved U/V pair.
+        let mut pairs = row.chunks_exact_mut(8);
+        for ((dst, pair), uv) in pairs
+            .by_ref()
+            .zip(luma_row.chunks_exact(2))
+            .zip(chroma_row.chunks_exact(2))
+        {
+            dst[..4].copy_from_slice(&pixel(pair[0], uv[0], uv[1]));
+            dst[4..].copy_from_slice(&pixel(pair[1], uv[0], uv[1]));
+        }
+        let tail = pairs.into_remainder();
+        if !tail.is_empty() {
+            // An odd last pixel still needs a full U/V pair within the stride.
+            let x = width - 1;
+            tail.copy_from_slice(&pixel(luma_row[x], chroma_row[x], *chroma_row.get(width)?));
         }
     }
     Some(rgba)
@@ -532,5 +549,20 @@ mod tests {
         assert_eq!(rgba, [0, 0, 0, 255].repeat(4));
 
         assert!(nv12_to_rgba(&nv12[..5], 2, 2, 2, YuvMatrix::Bt709Full).is_none());
+    }
+
+    // oracle: reference crates/ironrdp-rdpev-native/src/picture.rs BT.601 conversion.
+    #[test]
+    fn odd_width_uses_the_last_chroma_pair_for_one_pixel() {
+        let nv12 = [16, 235, 16, 0, 128, 128, 255, 128];
+        let rgba = nv12_to_rgba(&nv12, 3, 1, 4, YuvMatrix::Bt601Limited).unwrap();
+        assert_eq!(rgba, [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255]);
+    }
+
+    // oracle: mutant reading the last V sample past the chroma row.
+    #[test]
+    fn odd_width_requires_both_chroma_bytes_within_the_stride() {
+        let nv12 = [16, 235, 16, 128, 128, 255, 128];
+        assert!(nv12_to_rgba(&nv12, 3, 1, 3, YuvMatrix::Bt601Limited).is_none());
     }
 }
