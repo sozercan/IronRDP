@@ -860,11 +860,18 @@ async fn deliver_remote_media(
                     warn!("No H.264 decoder; remote video is not shown");
                 }
             }
-            let Some(frame) = decoder.as_mut().and_then(|decoder| decoder.decode(&sample.data)) else {
+            let Some(mut frame) = decoder.as_mut().and_then(|decoder| decoder.decode(&sample.data)) else {
                 continue;
             };
-            for element_id in &elements {
-                renderer.frame(*element_id, frame.clone());
+            // UNTESTED: Check delivery in element order and that the last element reuses the decoder's RGBA
+            // buffer when its capacity equals its length, saving a full picture copy.
+            if let Some((&last, others)) = elements.split_last() {
+                for &element_id in others {
+                    renderer.frame(element_id, frame.clone());
+                }
+                // Do not keep a custom decoder's spare capacity in the renderer's queue.
+                frame.rgba.shrink_to_fit();
+                renderer.frame(last, frame);
             }
         }
     }
