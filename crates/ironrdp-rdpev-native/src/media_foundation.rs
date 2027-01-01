@@ -495,20 +495,24 @@ impl MfDecoder {
                     data: &bytes,
                 }
                 .to_rgba()?;
-                if bottom_up {
-                    let row_size = columns * 4;
-                    rgba = rgba.chunks_exact(row_size).rev().flatten().copied().collect();
-                }
                 let (shown_width, shown_height) = display.unwrap_or((width, height));
-                if (shown_width, shown_height) != (width, height) {
-                    let shown_columns = usize::try_from(shown_width).ok()?;
-                    let shown_rows = usize::try_from(shown_height).ok()?;
-                    rgba = rgba
-                        .chunks_exact(columns * 4)
-                        .take(shown_rows)
-                        .flat_map(|row| &row[..shown_columns * 4])
-                        .copied()
-                        .collect();
+                let shown_columns = usize::try_from(shown_width).ok()?;
+                let shown_rows = usize::try_from(shown_height).ok()?;
+                // The aperture fits the converted frame, so its byte count also fits.
+                let shown_size = shown_columns * shown_rows * 4;
+                // Reuse a contiguous prefix unless that would retain more padding than picture data.
+                if !bottom_up && shown_width == width && rows.div_ceil(2) <= shown_rows {
+                    rgba.truncate(shown_size);
+                } else {
+                    // UNTESTED: the aperture starts at the visual top, so check that a padded bottom-up
+                    // sample drops the first rows in memory, not the last.
+                    let mut source = rgba.chunks_exact(columns * 4);
+                    let mut shown = Vec::with_capacity(shown_size);
+                    for _ in 0..shown_rows {
+                        let row = if bottom_up { source.next_back()? } else { source.next()? };
+                        shown.extend_from_slice(&row[..shown_columns * 4]);
+                    }
+                    rgba = shown;
                 }
                 Some(Decoded::Picture(Picture {
                     time: time.unwrap_or(0),
