@@ -62,7 +62,7 @@ const OUTLINE: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 /// The width of the outline a resize draws, in pixels.
 const OUTLINE_WIDTH: i32 = 2;
 
-/// Damage covering more than this share of the desktop is composed as one full rectangle.
+/// Compose the whole desktop when several damaged rectangles together exceed this share of its area.
 const FULL_DAMAGE_DIVISOR: usize = 2;
 
 // Extended window styles, as Windows defines them.
@@ -734,12 +734,14 @@ impl RailDesktop {
             return Vec::new();
         }
         let mut damage = core::mem::take(&mut self.damage);
-        let damaged_pixels: usize = damage.iter().map(area).sum();
-        if usize::from(self.width) * usize::from(self.height) / FULL_DAMAGE_DIVISOR < damaged_pixels {
-            damage = self.whole_desktop().into_iter().collect();
-        } else {
-            damage.sort_unstable_by_key(|rect| (rect.top, rect.left, rect.bottom, rect.right));
-            damage.dedup();
+        if 1 < damage.len() {
+            let damaged_pixels: usize = damage.iter().map(area).sum();
+            if usize::from(self.width) * usize::from(self.height) / FULL_DAMAGE_DIVISOR < damaged_pixels {
+                damage = self.whole_desktop().into_iter().collect();
+            } else {
+                damage.sort_unstable_by_key(|rect| (rect.top, rect.left, rect.bottom, rect.right));
+                damage.dedup();
+            }
         }
 
         let order = self.bottom_to_top();
@@ -1487,6 +1489,19 @@ mod tests {
         );
         assert_eq!(pixel(&desktop, 3, 3), BLUE);
         assert_eq!(pixel(&desktop, 2, 2), RED);
+    }
+
+    // oracle: mutant a single update covering more than half the desktop repaints the whole desktop.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_large_surface_update_repaints_only_its_visible_part() {
+        let mut desktop = RailDesktop::new(8, 8);
+        desktop.apply_orders(&[placed_at(1, -1, 1)]);
+        fill_surface(&mut desktop, 1, (7, 6), RED);
+        compose(&mut desktop);
+
+        fill_surface(&mut desktop, 1, (7, 6), BLUE);
+        assert_eq!(compose(&mut desktop), [rect(0, 1, 6, 7)]);
     }
 
     // oracle: reference crates/ironrdp-daemon/src/rail_desktop.rs blends straight alpha: (0x00 * 0x80 + 0xFF * 0x7F) / 0xFF.
