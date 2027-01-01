@@ -2154,6 +2154,82 @@ fn retained_scroll_keeps_independent_paints_and_small_corrections() {
     assert_eq!(&copy.data[at..at + 4], &FILL_RGBA);
 }
 
+// oracle: capture Windows 11 moves the scroll bar of Edge before the page in the same frame
+#[rstest]
+#[case::scroll_bar_first(true)]
+#[case::page_first(false)]
+fn the_larger_of_two_scrolls_keeps_its_rows(#[case] scroll_bar_first: bool) {
+    let mut client = setup_active_client_with_surface(None, 1, 512, 512);
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+    send_all(&mut client, &[map_to_window(1, 7, (512, 512)), end.clone()]);
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+    let scroll = |source, x, y| {
+        GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: source,
+            destination_points: vec![Point { x, y }],
+        })
+    };
+    let mark = GfxPdu::SolidFill(SolidFillPdu {
+        surface_id: 1,
+        fill_pixel: FILL_COLOR,
+        rectangles: vec![rect(500, 100, 512, 101)],
+    });
+    send_all(&mut client, &[mark, end.clone()]);
+    assert_eq!(client.drain_window_updates().len(), 1);
+
+    let bar = scroll(rect(500, 100, 512, 200), 500, 110);
+    let page = scroll(rect(0, 32, 490, 512), 0, 16);
+    let scrolls = if scroll_bar_first { [bar, page] } else { [page, bar] };
+    send_all(&mut client, &scrolls);
+    send_all(&mut client, &[end]);
+    let updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].region, rect(0, 16, 490, 496));
+    assert_eq!(updates[0].scroll_rows, (32..512).collect::<Vec<u16>>());
+    assert_eq!(updates[1].region, rect(500, 110, 512, 210));
+    assert_eq!(updates[1].data[..12 * 4], FILL_RGBA.repeat(12));
+}
+
+// oracle: mutant comparing what the window does not show
+#[rstest]
+#[case::outside(256, (200, 200), (256, 512))]
+#[case::lost_in_scaling(512, (2, 132), (3, 4))]
+fn a_larger_scroll_that_the_window_does_not_show_keeps_the_visible_one(
+    #[case] mapped_width: u32,
+    #[case] (right, bottom): (u16, u16),
+    #[case] hidden: (u16, u16),
+) {
+    let mut client = setup_active_client_with_surface(None, 1, 512, 512);
+    let end = GfxPdu::EndFrame(EndFramePdu { frame_id: 1 });
+    let map = GfxPdu::MapSurfaceToScaledWindow(MapSurfaceToScaledWindowPdu {
+        surface_id: 1,
+        window_id: 7,
+        mapped_width,
+        mapped_height: 512,
+        target_width: 256,
+        target_height: 512,
+    });
+    send_all(&mut client, &[map, end.clone()]);
+    let _subscription = client.drain_window_updates()[0].track_scrolls().expect("full paint");
+    let scroll = |left, right, bottom| {
+        GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: rect(left, 32, right, bottom),
+            destination_points: vec![Point { x: left, y: 16 }],
+        })
+    };
+    send_all(
+        &mut client,
+        &[scroll(0, right, bottom), scroll(hidden.0, hidden.1, 512), end],
+    );
+    let updates = client.drain_window_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].scroll_rows, (32..bottom).collect::<Vec<u16>>());
+}
+
 // oracle: mutant emitting one update per tile or overwriting the untouched column between runs
 #[test]
 fn shuffled_window_tiles_keep_the_gap_and_the_final_color() {

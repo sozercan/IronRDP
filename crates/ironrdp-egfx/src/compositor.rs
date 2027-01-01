@@ -1590,10 +1590,10 @@ impl Compositor {
                 src.data.copy_within(from..from + bytes, to);
             }
             // A toolbar repaint can precede a scroll without changing any of its source rows.
-            // Bound the scan and keep at most one row copy at the head of a frame.
+            // Bound the scan and keep at most one row copy at the head of a frame, the largest one:
+            // Windows can move a scroll bar before its page.
             let prior = self.frame.len();
-            let can_scroll = self.pending_scroll.is_none()
-                && prior <= MAX_SCROLL_PREFIX
+            let can_scroll = prior <= MAX_SCROLL_PREFIX
                 && point.x == src_rect.left
                 && point.y != src_rect.top
                 && self.frame.iter().all(|d| {
@@ -1604,8 +1604,22 @@ impl Compositor {
                             || src_rect.right <= d.rect.left)
                 })
                 && src.window.is_some_and(|m| {
+                    let shown = |rect: &ExclusiveRectangle| {
+                        let rect = m.target_rect(rect);
+                        u32::from(rect.right - rect.left) * u32::from(rect.bottom - rect.top)
+                    };
+                    let target = ExclusiveRectangle {
+                        left: point.x,
+                        top: point.y,
+                        right: point.x + w,
+                        bottom: point.y + h,
+                    };
+                    let is_largest = self
+                        .pending_scroll
+                        .is_none_or(|(index, _)| shown(&self.frame[index].rect) < shown(&target));
                     // Upscaling represents every source row at least once in the target.
-                    m.mapped_height <= m.target_height
+                    is_largest
+                        && m.mapped_height <= m.target_height
                         && src_rect.top + h <= m.mapped_height
                         && self
                             .scrolls
