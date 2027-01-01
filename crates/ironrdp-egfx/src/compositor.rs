@@ -1590,9 +1590,14 @@ impl Compositor {
                 src.data.copy_within(from..from + bytes, to);
             }
             // A toolbar repaint can precede a scroll without changing any of its source rows.
-            // Bound the scan and keep at most one row copy at the head of a frame.
+            // Bound the scan and keep at most one row copy at the head of a frame, the largest one:
+            // Windows can move a scroll bar before its page.
             let prior = self.frame.len();
-            let can_scroll = self.pending_scroll.is_none()
+            let is_largest = self.pending_scroll.is_none_or(|(index, _)| {
+                let old = &self.frame[index].rect;
+                u32::from(old.right - old.left) * u32::from(old.bottom - old.top) < u32::from(w) * u32::from(h)
+            });
+            let can_scroll = is_largest
                 && prior <= MAX_SCROLL_PREFIX
                 && point.x == src_rect.left
                 && point.y != src_rect.top
