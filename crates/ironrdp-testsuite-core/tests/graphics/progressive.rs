@@ -757,3 +757,44 @@ fn the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found() {
         }
     }
 }
+
+// oracle: mutant Appending every disjoint rectangle in a one-pixel-high band exhausts the clipping budget.
+#[test]
+fn progressive_clipping_keeps_the_union_budget_for_a_single_scanline() {
+    use ironrdp_graphics::progressive::ProgressiveDecoder;
+    use ironrdp_pdu::codecs::rfx::RfxRectangle;
+    use ironrdp_pdu::codecs::rfx::progressive::{
+        ProgressiveBlock, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu, ProgressiveRegion,
+        encode_progressive_stream,
+    };
+
+    // The surface clips these rectangles to one scanline, where Region::union_rectangle keeps just one entry.
+    // Charging for 1,500 separate entries instead would exceed the per-payload limit.
+    let rects = (0..1_500u16)
+        .map(|column| RfxRectangle {
+            x: column * 3,
+            y: 63,
+            width: 2,
+            height: 2,
+        })
+        .collect();
+    let stream = encode_progressive_stream(&[
+        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+            frame_index: 0,
+            region_count: 1,
+        }),
+        ProgressiveBlock::Region(ProgressiveRegion {
+            tile_size: 64,
+            rects,
+            quant_vals: vec![],
+            quant_prog_vals: vec![],
+            flags: 0,
+            tiles: vec![],
+        }),
+        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+    ])
+    .unwrap();
+    ProgressiveDecoder::new()
+        .decode_bitmap(1, 1, 8192, 64, &stream)
+        .unwrap();
+}
