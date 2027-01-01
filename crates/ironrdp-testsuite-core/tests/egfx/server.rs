@@ -815,6 +815,38 @@ fn first_segment_is_compressed(wrapped: &[u8]) -> bool {
     }
 }
 
+// oracle: mutant retaining the previous channel's history or losing the compression mode on close.
+#[rstest]
+fn zgfx_reopen_preserves_mode_but_starts_with_fresh_history(
+    #[values(CompressionMode::Never, CompressionMode::Auto, CompressionMode::Always)] mode: CompressionMode,
+) {
+    let mut server = GraphicsPipelineServer::with_compression(Box::new(TestHandler::new()), mode);
+    let caps = encode_pdu(&GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::empty(),
+        },
+    ])));
+
+    for channel in [7, 8] {
+        server.start(channel).expect("start channel");
+        let mut messages = server.process(channel, &caps).expect("process capabilities");
+        let surface_id = server.create_surface(64, 64).expect("create surface");
+        messages.extend(server.drain_output());
+
+        // Each channel has a fresh decoder.
+        // ResetGraphics contains enough padding to compress in Auto.
+        assert!(matches!(
+            decode_pdus(&messages).last(),
+            Some(GfxPdu::CreateSurface(pdu)) if pdu.surface_id == surface_id
+        ));
+        let compressed = messages
+            .iter()
+            .any(|message| first_segment_is_compressed(&encode_vec(message.as_ref()).expect("encode DVC message")));
+        assert_eq!(compressed, mode != CompressionMode::Never);
+        server.close(channel);
+    }
+}
+
 /// H.264 surface commands go out uncompressed in both compressing modes, for each of the three
 /// H.264 codecs, and the receiver's history stays in step with the sender's. 70,000 bytes is
 /// above the 65,535 of a single ZGFX segment, so that case is multipart and records one large push.
